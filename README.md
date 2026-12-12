@@ -4,7 +4,7 @@
   <h3>Asset viewer, exporter and organiser all-in-one for Zenless Zone Zero.</h3>
 
   <p>
-    Browse <code>.blk</code>, <code>.pck</code>, and <code>.bnk</code> archives locally or pull individual Agents, W-Engines, Maps, and English Subtitles on demand directly from HoYoverse CDN — zero 75 GB full install required, or from your own game copy!
+    Browse <code>.blk</code>, <code>.pck</code>, and <code>.bnk</code> archives locally or pull individual Agents, W-Engines, Maps, and English Subtitles on demand directly from HoYoverse CDN — zero 75 GB full install required!
   </p>
 
   <p>
