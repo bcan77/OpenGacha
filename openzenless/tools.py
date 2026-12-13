@@ -4878,7 +4878,7 @@ def ensure_extractor_tools(
     install_vgmstream: bool = True,
     cancel_event: threading.Event | None = None,
 ) -> dict:
-    """Install/build portable AnimeStudio.CLI, AnimeWwise, Wine, vgmstream, ADB, and Blender into TOOLS_DIR."""
+    """Install/build portable AnimeStudio.CLI, Wine, vgmstream, ADB, and Blender into TOOLS_DIR."""
     cfg.TOOLS_DIR.mkdir(parents=True, exist_ok=True)
     cfg._resolve_tool_paths()
 
@@ -4938,21 +4938,15 @@ def ensure_extractor_tools(
         except Exception as exc:
             _emit(log_cb, f"[WARN] Could not copy AnimeStudio.ACL.ZZZV2.dll: {exc}")
 
-    if not cfg.NAP_MAP_FILE.is_file():
-        ww_dir = cfg.TOOLS_DIR / "AnimeWwise"
-        _prog(80, "Fetching Escartem/AnimeWwise (nap.map)...")
-        try:
-            _fetch_github_repo("Escartem/AnimeWwise", ww_dir, branch="master", log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event)
-        except Exception as exc:
-            _emit(log_cb, f"[WARN] AnimeWwise fetch failed: {exc}")
-        cfg._resolve_tool_paths()
-
     _prog(100, "Tool check finished.")
+    has_audio_map = cfg.AUDIO_MAP_FILE.is_file() or cfg.NAP_MAP_FILE.is_file()
     return {
         "cli_exists": cfg.CLI_EXE.is_file(),
         "cli_path": str(cfg.CLI_EXE),
-        "nap_map_exists": cfg.NAP_MAP_FILE.is_file(),
-        "nap_map_path": str(cfg.NAP_MAP_FILE),
+        "audio_map_exists": cfg.AUDIO_MAP_FILE.is_file(),
+        "audio_map_path": str(cfg.AUDIO_MAP_FILE),
+        "nap_map_exists": has_audio_map,
+        "nap_map_path": str(cfg.AUDIO_MAP_FILE if cfg.AUDIO_MAP_FILE.is_file() else cfg.NAP_MAP_FILE),
         "wine_exists": True if cfg.is_windows() else (cfg.find_wine() is not None),
         "runtime_ok": True if cfg.is_windows() else (cfg.find_wine() is not None),
         "adb_exists": cfg.find_adb() is not None,
@@ -5069,13 +5063,21 @@ def get_environment_status() -> dict:
         },
         {
             "key": "nap_map",
-            "name": "AnimeWwise (nap.map)",
-            "required_for": "Voice bank auto-naming & character sorting",
-            "ok": cfg.NAP_MAP_FILE.is_file(),
-            "status": "OK" if cfg.NAP_MAP_FILE.is_file() else "Missing",
-            "path": str(cfg.NAP_MAP_FILE) if cfg.NAP_MAP_FILE.is_file() else "",
-            "auto_installable": True,
-            "hint": "Auto-downloaded from Escartem/AnimeWwise",
+            "name": "OpenZenless Audio Map (.ozam)",
+            "required_for": "Native voice & SoundBank auto-naming and sorting",
+            "ok": cfg.AUDIO_MAP_FILE.is_file() or cfg.NAP_MAP_FILE.is_file(),
+            "status": (
+                "OK (Native)"
+                if cfg.AUDIO_MAP_FILE.is_file()
+                else ("Legacy (nap.map)" if cfg.NAP_MAP_FILE.is_file() else "Not Built")
+            ),
+            "path": (
+                str(cfg.AUDIO_MAP_FILE)
+                if cfg.AUDIO_MAP_FILE.is_file()
+                else (str(cfg.NAP_MAP_FILE) if cfg.NAP_MAP_FILE.is_file() else "")
+            ),
+            "auto_installable": False,
+            "hint": "Built automatically from ZZZ Blocks (or run `openzenless build-audio-map`)",
         },
         {
             "key": "vgmstream",

@@ -138,6 +138,30 @@ def record_export_dir(path: Path) -> None:
     save_user_config({"recent_export_dirs": deduped})
 
 
+def get_default_export_dir() -> Path:
+    """Return user's persisted default export directory, falling back to `FINAL_ROOT / 'Exports'`."""
+    saved = load_user_config().get("default_export_dir")
+    if isinstance(saved, str) and saved.strip():
+        cand = Path(saved).expanduser()
+        if cand.exists() and cand.is_dir():
+            return cand
+        if cand.parent.exists() and cand.parent.is_dir():
+            return cand
+    return FINAL_ROOT / "Exports"
+
+
+def set_default_export_dir(path: Path) -> Path:
+    """Persist default export directory in user config and recent export search roots."""
+    p = Path(path).expanduser()
+    try:
+        resolved = p.resolve()
+    except Exception:
+        resolved = p
+    save_user_config({"default_export_dir": str(resolved)})
+    record_export_dir(resolved)
+    return resolved
+
+
 def get_export_search_roots() -> list[Path]:
     """Return deduplicated roots to search for exported models (FINAL_ROOT subdirs + recent export dirs)."""
     base = [
@@ -325,6 +349,7 @@ TOON_PRESETS_DIR = ASSETS_DIR / "toon_presets"
 LOGO_HEADER = ASSETS_DIR / "OpenZenless_Header.png"
 LOGO_ICON = ASSETS_DIR / "OpenZenless_AppLogo.png"
 SECTIONS_INDEX_FILE = APP_DIR / "texture_sections_index.json"
+AUDIO_MAP_FILE = CACHE_DIR / "asset_map" / "oz_audio_map.ozam"
 ANIMEWWISE_DIR = EXTRACTOR_ROOT / "tools" / "AnimeWwise"
 NAP_MAP_FILE = ANIMEWWISE_DIR / "maps" / "nap.map"
 VGMSTREAM_CLI = TOOLS_DIR / "vgmstream" / ("vgmstream-cli.exe" if is_windows() else "vgmstream-cli")
@@ -460,7 +485,7 @@ def find_vgmstream() -> Path | None:
 
 
 def _resolve_tool_paths():
-    global CLI_DIR, CLI_EXE, ANIMEWWISE_DIR, NAP_MAP_FILE, VGMSTREAM_CLI
+    global CLI_DIR, CLI_EXE, AUDIO_MAP_FILE, ANIMEWWISE_DIR, NAP_MAP_FILE, VGMSTREAM_CLI
     cli_cands = []
     if os.environ.get("ANIMESTUDIO_CLI"):
         cli_cands.append(Path(os.environ["ANIMESTUDIO_CLI"]))
@@ -486,6 +511,7 @@ def _resolve_tool_paths():
     ]
     ANIMEWWISE_DIR = next((p for p in ww_cands if (p / "maps" / "nap.map").is_file()), ww_cands[0])
     NAP_MAP_FILE = ANIMEWWISE_DIR / "maps" / "nap.map"
+    AUDIO_MAP_FILE = CACHE_DIR / "asset_map" / "oz_audio_map.ozam"
 
     vgm_exe = "vgmstream-cli.exe" if is_windows() else "vgmstream-cli"
     VGMSTREAM_CLI = find_vgmstream() or (TOOLS_DIR / "vgmstream" / vgm_exe)

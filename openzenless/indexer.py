@@ -9,7 +9,6 @@ import re
 import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -412,8 +411,10 @@ _PREBUILT_READ_CACHE: dict[str, dict] = {}
 
 def invalidate_index_cache() -> None:
     """Clear in-memory cached parsed asset indexes so updated files are re-read from disk."""
+    global _WWISE_MAPPER_CACHE
     _INDEX_JSON_CACHE.clear()
     _PREBUILT_READ_CACHE.clear()
+    _WWISE_MAPPER_CACHE = None
     cfg.invalidate_blk_cache()
 
 
@@ -785,17 +786,33 @@ def load_curated_map_index() -> dict[str, list[str]]:
     return curated
 
 
-def load_wwise_mapper():
+def load_wwise_mapper(game_root: Path | None = None, auto_build: bool = False, log_cb=None):
+    """Load native OpenZenless Audio Map (`.ozam`), optionally building it or falling back to legacy `.map`."""
     global _WWISE_MAPPER_CACHE
     if _WWISE_MAPPER_CACHE is not None:
         return _WWISE_MAPPER_CACHE
-    if not cfg.NAP_MAP_FILE.is_file():
-        return None
-    if str(cfg.ANIMEWWISE_DIR) not in sys.path:
-        sys.path.insert(0, str(cfg.ANIMEWWISE_DIR))
-    from mapper import Mapper
-    _WWISE_MAPPER_CACHE = Mapper(str(cfg.NAP_MAP_FILE))
-    return _WWISE_MAPPER_CACHE
+    from . import audio_map
+
+    if cfg.AUDIO_MAP_FILE.is_file():
+        _WWISE_MAPPER_CACHE = audio_map.load_ozam(cfg.AUDIO_MAP_FILE)
+        return _WWISE_MAPPER_CACHE
+    if auto_build and cfg.can_run_cli():
+        try:
+            _WWISE_MAPPER_CACHE = audio_map.build_audio_map(
+                game_root=game_root or cfg.GAME_ROOT,
+                out_path=cfg.AUDIO_MAP_FILE,
+                log_cb=log_cb,
+            )
+            return _WWISE_MAPPER_CACHE
+        except Exception as exc:
+            _emit(log_cb, f"[WARN] Native audio map build failed: {exc}")
+    if cfg.NAP_MAP_FILE.is_file():
+        try:
+            _WWISE_MAPPER_CACHE = audio_map.load_legacy_esfm_map(cfg.NAP_MAP_FILE)
+            return _WWISE_MAPPER_CACHE
+        except Exception as exc:
+            _emit(log_cb, f"[WARN] Legacy nap.map load failed: {exc}")
+    return None
 
 
 def load_character_names() -> dict[str, str]:
@@ -2104,6 +2121,7 @@ class _MediaCollector:
         }
         self.font_blks: set[str] = set()
         self.shader_blks: set[str] = set()
+        self.voice_data_blks: set[str] = set()
 
     def feed(self, atype: str, aname: str, blk: str, key: str = ""):
         if atype == "Font" and blk:
@@ -2113,6 +2131,9 @@ class _MediaCollector:
             self.shader_blks.add(blk)
             return
         if not aname:
+            return
+        if atype == "TextAsset" and aname == "VoiceData" and blk:
+            self.voice_data_blks.add(blk)
             return
         if atype == "TextAsset":
             sm = _SPINE_EXT_RE.search(aname)
@@ -2271,6 +2292,7 @@ class _MediaCollector:
             "spine": spine_out,
             "ui_sprites": sprites_out,
             "data_packs": data_out,
+            "voice_data_blocks": sorted(self.voice_data_blks, key=key_fn),
         }
         return media, sorted_fonts, sorted_shaders
 
@@ -2891,6 +2913,8 @@ def _build_oz_indexes_from_jsonl(
                 if isinstance(pre_sec, dict) and isinstance(cur_sec, dict):
                     for sk, sv in pre_sec.items():
                         cur_sec.setdefault(sk, sv)
+            if not media_dict.get("voice_data_blocks") and isinstance(pre_media.get("voice_data_blocks"), list):
+                media_dict["voice_data_blocks"] = list(pre_media["voice_data_blocks"])
 
         pre_fonts = _read_prebuilt_json("fonts_index_auto.json").get("blocks") or []
         font_seen = set(sorted_fonts)
@@ -3820,6 +3844,15 @@ def build_asset_map(
     }
     (map_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     invalidate_index_cache()
+    if not was_cancelled and cfg.can_run_cli():
+        try:
+            from . import audio_map
+
+            if audio_map.find_voicedata_blks(game_root):
+                _prog(96, "Building native OpenZenless Audio Map (.ozam)...")
+                audio_map.build_audio_map(game_root=game_root, out_path=cfg.AUDIO_MAP_FILE, log_cb=log_cb)
+        except Exception as exc:
+            _emit(log_cb, f"[WARN] Native audio map build skipped: {exc}")
     cfg.release_os_memory()
     _prog(
         100,

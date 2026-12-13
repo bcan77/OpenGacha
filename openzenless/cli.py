@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import __version__, config as cfg, error_reporting
+from . import __version__, audio_map, config as cfg, error_reporting
 cfg.configure_gpu_env()
 from .adb_import import (
     detect_remote_files_dir,
@@ -39,6 +39,7 @@ from .indexer import (
     build_asset_map,
     build_supplementary_indexes_from_asset_map,
     ensure_prebuilt_index_loaded,
+    invalidate_index_cache,
     load_oz_character_index,
     load_oz_entities_index,
     load_oz_map_index,
@@ -137,6 +138,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_idx.add_argument("--supplementary", action="store_true", help="Also upgrade supplementary entity/media indexes from zzz_assets_map.json")
     p_idx.add_argument("--validate", action="store_true", help="Validate and repair existing OZ indexes without full rescan")
 
+    p_amap = sub.add_parser("build-audio-map", help="Build or inspect OpenZenless native Wwise Audio Map (.ozam)")
+    p_amap.add_argument("--root", type=Path, default=cfg.GAME_ROOT, help="Path to ZZZ Android/PC build root")
+    p_amap.add_argument("--out", type=Path, default=None, help="Output .ozam path (defaults to cache/asset_map/oz_audio_map.ozam)")
+    p_amap.add_argument("--no-hirc", action="store_true", help="Skip SoundBank HIRC 32-bit WEM event scan")
+    p_amap.add_argument("--stats", action="store_true", help="Print existing Audio Map statistics without rebuilding")
+
     p_exp = sub.add_parser(
         "export",
         help="Batch/pipeline export: character, animations, monster, npc, weapon, prop, map, stage, spine, sprites, data, fonts, assets, audio, or full",
@@ -161,7 +168,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--no-resume", action="store_true", help="Disable resume for map/stage pipeline")
     p_exp.add_argument("--workers", type=int, default=1, help="Concurrent map workers")
     p_exp.add_argument("--limit", type=int, default=0, help="Max audio entries per .pck (0 = all)")
-    p_exp.add_argument("--no-wwise-map", action="store_true", help="Disable AnimeWwise nap.map auto-naming/sorting")
+    p_exp.add_argument("--no-wwise-map", action="store_true", help="Disable OpenZenless native Audio Map auto-naming/sorting")
     p_exp.add_argument("--wav", action="store_true", help="Decode extracted .wem audio to .wav via vgmstream-cli")
     p_exp.add_argument("--no-bnk", action="store_true", help="Do not extract embedded .wem entries from Wwise .bnk SoundBanks")
     p_exp.add_argument("--skip-chars", action="store_true", help="Skip characters in 'full' export")
@@ -452,6 +459,26 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(manifest, indent=2))
         return 0
 
+    if cmd == "build-audio-map":
+        if args.stats:
+            target_p = args.out or cfg.AUDIO_MAP_FILE
+            m = audio_map.load_audio_map(args.out) if args.out else audio_map.load_audio_map()
+            if m is None:
+                print(f"No Audio Map found at {target_p}", file=sys.stderr)
+                return 1
+            print(json.dumps(m.stats(), indent=2))
+            return 0
+        out_p = args.out or cfg.AUDIO_MAP_FILE
+        m = audio_map.build_audio_map(
+            game_root=args.root,
+            out_path=out_p,
+            include_hirc=not args.no_hirc,
+            log_cb=print,
+        )
+        invalidate_index_cache()
+        print(json.dumps(m.stats(), indent=2))
+        return 0
+
     if cmd == "export":
         if getattr(args, "no_cdn_pull", False):
             os.environ["OPENZENLESS_AUTO_CDN_PULL"] = "0"
@@ -505,6 +532,7 @@ def main(argv: list[str] | None = None) -> int:
                 use_wwise_map=not args.no_wwise_map,
                 decode_wav=args.wav,
                 extract_bnk=not args.no_bnk,
+                game_root=args.root,
             )
         if scope == "full":
             return export_full_game(

@@ -2248,15 +2248,17 @@ def _decode_wav_jobs(wav_jobs: list[tuple[Path, Path]]) -> None:
         list(pool.map(_decode_one, wav_jobs))
 
 
-def _ensure_audio_tools(need_map: bool, decode_wav: bool, log_cb=None) -> bool:
-    """Auto-install AnimeWwise nap.map / vgmstream-cli when needed and return effective decode_wav flag."""
-    if need_map and not cfg.NAP_MAP_FILE.is_file():
+def _ensure_audio_tools(need_map: bool, decode_wav: bool, log_cb=None, game_root: Path | None = None) -> bool:
+    """Build native OpenZenless Audio Map and install `vgmstream-cli` when needed."""
+    if need_map and not cfg.AUDIO_MAP_FILE.is_file():
         try:
-            from . import tools
+            from . import audio_map
 
-            tools.ensure_extractor_tools(log_cb=log_cb, install_wine=False, install_vgmstream=False)
+            if cfg.can_run_cli() and audio_map.find_voicedata_blks(game_root or cfg.GAME_ROOT):
+                _emit(log_cb, f"Building native OpenZenless Audio Map -> {cfg.AUDIO_MAP_FILE.name}...")
+                audio_map.build_audio_map(game_root=game_root or cfg.GAME_ROOT, out_path=cfg.AUDIO_MAP_FILE, log_cb=log_cb)
         except Exception as exc:
-            _emit(log_cb, f"[WARN] AnimeWwise auto-fetch note: {exc}")
+            _emit(log_cb, f"[WARN] Native audio map build note: {exc}")
     if decode_wav and not cfg.VGMSTREAM_CLI.is_file():
         try:
             from . import tools
@@ -2278,6 +2280,7 @@ def export_audio_pck(
     decode_wav: bool = False,
     extract_bnk: bool = True,
     log_cb=None,
+    game_root: Path | None = None,
 ) -> int:
     if not source_path.exists():
         raise FileNotFoundError(f"Audio source not found: {source_path}")
@@ -2285,13 +2288,19 @@ def export_audio_pck(
     pcks = [] if is_single_bnk else ([source_path] if source_path.is_file() else sorted(source_path.rglob("*.pck")))
     if not is_single_bnk and not pcks:
         raise FileNotFoundError(f"No .pck files found in {source_path}")
-    decode_wav = _ensure_audio_tools(use_wwise_map, decode_wav, log_cb=log_cb)
+    decode_wav = _ensure_audio_tools(use_wwise_map, decode_wav, log_cb=log_cb, game_root=game_root)
     mapper = None
     if use_wwise_map:
-        _emit(log_cb, f"Loading AnimeWwise map: {cfg.NAP_MAP_FILE.name}...")
-        mapper = load_wwise_mapper()
-        if mapper is None:
-            _emit(log_cb, "WARNING: nap.map not found; falling back to raw AKPK filenames.")
+        mapper = load_wwise_mapper(game_root=game_root, auto_build=True, log_cb=log_cb)
+        if mapper is not None:
+            st = mapper.stats() if hasattr(mapper, "stats") else {}
+            _emit(
+                log_cb,
+                f"Loaded OpenZenless Audio Map ({st.get('source_format', 'map')}: "
+                f"{int(st.get('ext_key_count') or 0):,} EXT, {int(st.get('wem_key_count') or 0):,} WEM)",
+            )
+        else:
+            _emit(log_cb, "WARNING: Audio Map not built; falling back to raw AKPK filenames.")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     total = 0
@@ -2374,7 +2383,7 @@ def export_audio_pck(
         )
     _emit(
         log_cb,
-        f"Total audio entries extracted: {total} (+{bnk_wem_count} embedded .bnk WEMs, AnimeWwise mapped: {mapped_count})",
+        f"Total audio entries extracted: {total} (+{bnk_wem_count} embedded .bnk WEMs, Audio Map matched: {mapped_count})",
     )
     return 130 if _EXPORT_CANCEL.is_set() else 0
 
@@ -2548,7 +2557,7 @@ def export_full_game(
     _emit(log_cb, f"Characters  : {_status_str(include_chars, chars_ready, f'{len(chars)} (GLB={convert_glb})', char_reason)}")
     _emit(log_cb, f"Curated Maps: {_status_str(include_scenes, scenes_ready, f'{len(maps)}', map_reason)}")
     _emit(log_cb, f"Fonts       : {_status_str(include_fonts, fonts_ready, 'Blocks/*.blk', font_reason)}")
-    _emit(log_cb, f"Audio (.pck): {_status_str(include_audio, audio_ready, f'AnimeWwise={use_wwise_map}, WAV={decode_wav}', 'no .pck files found')}")
+    _emit(log_cb, f"Audio (.pck): {_status_str(include_audio, audio_ready, f'AudioMap={use_wwise_map}, WAV={decode_wav}', 'no .pck files found')}")
     if dry_run:
         _emit(log_cb, "[DRY RUN] No files were modified.")
         return 0
@@ -2631,6 +2640,7 @@ def export_full_game(
                 rc = export_audio_pck(
                     audio_dir, out_dir / "Audio",
                     use_wwise_map=use_wwise_map, decode_wav=decode_wav, log_cb=log_cb,
+                    game_root=game_root,
                 )
                 if rc == 130 or _EXPORT_CANCEL.is_set():
                     return 130

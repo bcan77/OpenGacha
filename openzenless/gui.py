@@ -9,7 +9,8 @@ import sys
 import threading
 from pathlib import Path
 
-from . import __version__, catalog, cdn_downloader, config as cfg, error_reporting, portraits, vfx
+from . import __version__, audio_map, catalog, cdn_downloader, config as cfg, error_reporting, portraits, vfx
+from .task_queue import TaskQueueEngine
 from .adb_import import (
     adb_connect_wireless,
     detect_remote_files_dir,
@@ -65,6 +66,7 @@ from .indexer import (
     load_oz_media_index,
     load_stage_index,
     load_texture_sections,
+    load_wwise_mapper,
     validate_and_repair_indexes,
 )
 from .tools import (
@@ -83,7 +85,7 @@ except Exception as _viewer_exc:
 
 
 def launch_gui(root_path: Path):
-    from PySide6.QtCore import QObject, QSize, Qt, QThread, QUrl, Signal
+    from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, QUrl, Signal
     from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QKeySequence, QPainter, QPainterPath, QPixmap, QShortcut
     from PySide6.QtWidgets import (
         QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
@@ -310,6 +312,28 @@ def launch_gui(root_path: Path):
     QLabel#badgePill {
         border-radius: 5px; padding: 2px 7px; font-size: 10px; font-weight: 700;
     }
+    QLabel#countPill {
+        color: #94a3b8; font-size: 11px; font-weight: 600;
+        background-color: #131824; border: 1px solid #242e42; border-radius: 6px; padding: 3px 8px;
+    }
+    QPushButton#queueBtn {
+        background-color: #1a2130; border: 1px solid #2c364c; border-radius: 7px;
+        padding: 5px 11px; color: #cbd5e1; font-weight: 600;
+    }
+    QPushButton#queueBtn:hover { border-color: #f59e0b; color: #ffffff; }
+    QPushButton#queueBtnActive {
+        background-color: #2c2212; border: 1px solid #f59e0b; border-radius: 7px;
+        padding: 5px 11px; color: #fde68a; font-weight: 700;
+    }
+    QFrame#queueDrawer {
+        background-color: #0e121b; border-top: 2px solid #253047;
+    }
+    QFrame#outputStrip {
+        background-color: #101521; border: 1px solid #1f2739; border-radius: 7px;
+    }
+    QFrame#toastBanner {
+        background-color: #132033; border: 1px solid #2c466b; border-radius: 7px;
+    }
     QTreeWidget, QListWidget, QTableWidget, QPlainTextEdit, QTextBrowser {
         background-color: #0a0d13; border: 1px solid #1f2636; border-radius: 7px;
         alternate-background-color: #10141d; gridline-color: #1a202e;
@@ -432,7 +456,7 @@ def launch_gui(root_path: Path):
 
         def run(self):
             try:
-                if not cfg.CLI_EXE.is_file() or not cfg.NAP_MAP_FILE.is_file():
+                if not cfg.CLI_EXE.is_file():
                     ensure_extractor_tools(
                         log_cb=lambda line: self.log_line.emit(line),
                         progress_cb=lambda pct, msg: self.progress.emit(min(pct, 25), msg),
@@ -588,7 +612,7 @@ def launch_gui(root_path: Path):
             form.addRow("Source (.blk/.pck/Dir):", src_row)
 
             out_row = QHBoxLayout()
-            self.out_edit = QLineEdit(str(cfg.FINAL_ROOT / "Exports"))
+            self.out_edit = QLineEdit(str(cfg.get_default_export_dir()))
             self.btn_browse_out = QPushButton("Browse...")
             self.btn_browse_out.clicked.connect(self._browse_out)
             out_row.addWidget(self.out_edit, 1)
@@ -627,7 +651,7 @@ def launch_gui(root_path: Path):
             workers_row.addWidget(self.spin_workers)
             workers_row.addStretch()
 
-            self.chk_wwise_map = QCheckBox("Auto-name && Organize Voices via AnimeWwise (nap.map)")
+            self.chk_wwise_map = QCheckBox("Auto-name && Organize Voices (OpenZenless Audio Map)")
             self.chk_wwise_map.setChecked(True)
             self.chk_wav = QCheckBox("Decode .wem -> .wav (vgmstream-cli)")
             self.chk_wav.setChecked(cfg.VGMSTREAM_CLI.is_file())
@@ -668,6 +692,9 @@ def launch_gui(root_path: Path):
             lay.addWidget(self.log_box, 1)
 
             btns = QHBoxLayout()
+            self.btn_add_queue = QPushButton("Add to Queue")
+            self.btn_add_queue.setToolTip("Append this export job to the background queue without blocking the UI")
+            self.btn_add_queue.clicked.connect(lambda: self._add_to_queue(close_after=False))
             self.btn_run = QPushButton("Run Export")
             self.btn_run.setObjectName("primaryBtn")
             self.btn_run.clicked.connect(self._start_export)
@@ -678,6 +705,7 @@ def launch_gui(root_path: Path):
             self.btn_close.clicked.connect(self._safe_close)
             btns.addStretch()
             btns.addWidget(self.btn_cancel)
+            btns.addWidget(self.btn_add_queue)
             btns.addWidget(self.btn_run)
             btns.addWidget(self.btn_close)
             lay.addLayout(btns)
@@ -821,9 +849,7 @@ def launch_gui(root_path: Path):
                 self.log_box.appendPlainText("\n[Cancelling export...]")
                 cancel_active_exports()
 
-        def _start_export(self):
-            if self.worker is not None and self.worker.isRunning():
-                return
+        def _prepare_export_spec(self):
             scope = self.scope_combo.currentData()
             raw_txt = self.target_combo.currentText().strip()
             cur_idx = self.target_combo.currentIndex()
@@ -839,20 +865,20 @@ def launch_gui(root_path: Path):
             out_text = self.out_edit.text().strip()
             if not out_text:
                 QMessageBox.warning(self, "Export Error", "Please specify a Destination Folder.")
-                return
+                return None
             if scope in ("character", "animations", "monster", "npc", "weapon", "map", "stage", "sprites", "spine", "data") and not target:
                 QMessageBox.warning(self, "Export Error", f"Please select or enter a Target for '{scope}' export.")
-                return
+                return None
             if scope in ("assets", "audio") and (not src_text or not src.exists()):
                 QMessageBox.warning(self, "Export Error", f"Source path does not exist:\n{src_text}")
-                return
+                return None
             inc_chars = self.chk_inc_chars.isChecked()
             inc_scenes = self.chk_inc_scenes.isChecked()
             inc_fonts = self.chk_inc_fonts.isChecked()
             inc_audio = self.chk_inc_audio.isChecked()
             if scope == "full" and not any((inc_chars, inc_scenes, inc_fonts, inc_audio)):
                 QMessageBox.warning(self, "Export Error", "Select at least one Full Export scope.")
-                return
+                return None
 
             out = Path(out_text)
             cfg.record_export_dir(out)
@@ -868,11 +894,7 @@ def launch_gui(root_path: Path):
             types = [t for t in self.types_edit.text().split() if t]
             mode = self.mode_combo.currentText()
             flt = self.filter_edit.text().strip()
-
-            reset_export_cancel()
-            self.log_box.clear()
-            self.btn_run.setEnabled(False)
-            self.btn_cancel.setEnabled(True)
+            title = f"Batch {scope}: {target or src.name}"
 
             def task(cb):
                 if scope == "character":
@@ -897,7 +919,8 @@ def launch_gui(root_path: Path):
                 if scope == "audio":
                     return export_audio_pck(
                         src, out / "Audio",
-                        use_wwise_map=use_wwise, decode_wav=decode_wav, extract_bnk=extract_bnk, log_cb=cb,
+                        use_wwise_map=use_wwise, decode_wav=decode_wav, extract_bnk=extract_bnk,
+                        log_cb=cb, game_root=game_root,
                     )
                 return export_full_game(
                     game_root, out,
@@ -907,6 +930,35 @@ def launch_gui(root_path: Path):
                     dry_run=dry_run, log_cb=cb, export_shaders=export_shaders,
                 )
 
+            return title, scope, out, task
+
+        def _add_to_queue(self, close_after: bool = False):
+            spec = self._prepare_export_spec()
+            if spec is None:
+                return
+            title, scope, out, task = spec
+            self.parent_win._enqueue_export(title, task, category=scope, dest_dir=out, open_drawer=True)
+            self.log_box.appendPlainText(f"[Queued: {title} -> {out}]")
+            if close_after:
+                self.accept()
+
+        def _start_export(self):
+            if self.worker is not None and self.worker.isRunning():
+                return
+            if self.parent_win.task_queue.counts()["active"] > 0:
+                self._add_to_queue(close_after=True)
+                return
+            spec = self._prepare_export_spec()
+            if spec is None:
+                return
+            _, _, _, task = spec
+
+            reset_export_cancel()
+            self.log_box.clear()
+            self.btn_run.setEnabled(False)
+            self.btn_add_queue.setEnabled(False)
+            self.btn_cancel.setEnabled(True)
+
             self.worker = BatchExportWorker(task)
             self.worker.log_line.connect(self.log_box.appendPlainText)
             self.worker.finished_rc.connect(self._on_done)
@@ -915,6 +967,7 @@ def launch_gui(root_path: Path):
 
         def _on_done(self, rc: int):
             self.btn_run.setEnabled(True)
+            self.btn_add_queue.setEnabled(True)
             self.btn_cancel.setEnabled(False)
             self.log_box.appendPlainText(f"\n[Finished with exit code {rc}]")
             if rc == 0:
@@ -924,6 +977,7 @@ def launch_gui(root_path: Path):
 
         def _on_err(self, msg: str):
             self.btn_run.setEnabled(True)
+            self.btn_add_queue.setEnabled(True)
             self.btn_cancel.setEnabled(False)
             self.log_box.appendPlainText(f"\n[ERROR] {msg}")
             QMessageBox.warning(self, "Export Error", msg)
@@ -1048,7 +1102,7 @@ def launch_gui(root_path: Path):
             act_row = QHBoxLayout()
             self.btn_install_core = QPushButton("Auto-Install Core Tools")
             self.btn_install_core.setObjectName("primaryBtn")
-            self.btn_install_core.setToolTip("Install AnimeStudio.CLI, Wine (Linux x64), .NET 9, AnimeWwise, vgmstream & ADB into user tools folder")
+            self.btn_install_core.setToolTip("Install AnimeStudio.CLI, Wine (Linux x64), .NET 9, vgmstream & ADB into user tools folder")
             self.btn_install_core.clicked.connect(lambda: self._run_task(
                 "Installing Core Tools...",
                 lambda lcb, pcb, ce: ensure_extractor_tools(
@@ -2314,6 +2368,60 @@ def launch_gui(root_path: Path):
             error_reporting.clear_crash_reports()
             self._reload_list()
 
+    class _QueueSignals(QObject):
+        event_received = Signal(str, object)
+
+    class _ToastBanner(QFrame):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.setObjectName("toastBanner")
+            self.setVisible(False)
+            lay = QHBoxLayout(self)
+            lay.setContentsMargins(12, 6, 10, 6)
+            lay.setSpacing(10)
+            self.msg_lbl = QLabel("")
+            self.msg_lbl.setWordWrap(False)
+            self.action_btn = QPushButton("")
+            self.action_btn.setVisible(False)
+            self.dismiss_btn = QPushButton("✕")
+            self.dismiss_btn.setMaximumWidth(28)
+            self.dismiss_btn.clicked.connect(self.hide)
+            lay.addWidget(self.msg_lbl, 1)
+            lay.addWidget(self.action_btn)
+            lay.addWidget(self.dismiss_btn)
+            self._action_cb = None
+            self.action_btn.clicked.connect(self._on_action)
+            self._timer = QTimer(self)
+            self._timer.setSingleShot(True)
+            self._timer.timeout.connect(self.hide)
+
+        def _on_action(self):
+            cb = self._action_cb
+            self.hide()
+            if cb is not None:
+                cb()
+
+        def show_toast(self, text: str, *, kind: str = "info", action_text: str = "", action_cb=None, timeout_ms: int = 4500):
+            palette = {
+                "info": ("#132033", "#2c466b", "#bae6fd"),
+                "success": ("#0f2419", "#1e4631", "#86efac"),
+                "warn": ("#271d0f", "#593e18", "#fcd34d"),
+                "error": ("#2a1216", "#6b232c", "#fca5a5"),
+            }.get(kind, ("#132033", "#2c466b", "#bae6fd"))
+            self.setStyleSheet(f"QFrame#toastBanner {{ background-color: {palette[0]}; border: 1px solid {palette[1]}; border-radius: 7px; }}")
+            self.msg_lbl.setStyleSheet(f"color: {palette[2]}; font-weight: 600; font-size: 12px;")
+            self.msg_lbl.setText(text)
+            self._action_cb = action_cb
+            if action_text and action_cb is not None:
+                self.action_btn.setText(action_text)
+                self.action_btn.setVisible(True)
+            else:
+                self.action_btn.setVisible(False)
+            self.setVisible(True)
+            self._timer.stop()
+            if timeout_ms > 0:
+                self._timer.start(timeout_ms)
+
     class BlkExplorerWindow(QMainWindow):
         _ErrorReportDialog = ErrorReportDialog
         _CrashReportsDialog = CrashReportsDialog
@@ -2358,10 +2466,21 @@ def launch_gui(root_path: Path):
             self.portrait_sigs.catalog_ready.connect(self._on_portrait_catalog_ready)
             self.portrait_sigs.image_ready.connect(self._on_portrait_image_ready)
 
+            self._queue_sigs = _QueueSignals(self)
+            self._queue_sigs.event_received.connect(self._on_queue_event, Qt.QueuedConnection)
+            self.task_queue = TaskQueueEngine(
+                on_event=self._queue_sigs.event_received.emit,
+                cancel_active_cb=cancel_active_exports,
+                reset_cancel_cb=reset_export_cancel,
+            )
+            self._queue_done_callbacks: dict[str, object] = {}
+            self._queue_selected_id: str | None = None
+
             self._build_ui()
             self._populate_tree()
             self._populate_basic_categories()
             self._refresh_version_badge()
+            self._refresh_export_dir_ui()
             self.portrait_store.refresh_catalog_async(on_ready=self.portrait_sigs.catalog_ready.emit)
             if self.files_root.exists():
                 self.open_directory(self.files_root)
@@ -2439,6 +2558,12 @@ def launch_gui(root_path: Path):
             self.btn_batch_export.clicked.connect(self.open_batch_export_dialog)
             h_lay.addWidget(self.btn_batch_export)
 
+            self.btn_queue_toggle = QPushButton("Queue (0)")
+            self.btn_queue_toggle.setObjectName("queueBtn")
+            self.btn_queue_toggle.setToolTip("Toggle background export queue drawer (Ctrl+Shift+Q)")
+            self.btn_queue_toggle.clicked.connect(self._toggle_queue_drawer)
+            h_lay.addWidget(self.btn_queue_toggle)
+
             self.btn_more = QToolButton()
             self.btn_more.setObjectName("menuBtn")
             self.btn_more.setText("☰")
@@ -2452,6 +2577,9 @@ def launch_gui(root_path: Path):
             self.act_rebuild_map = QAction("Rebuild / Validate Asset Map...", self)
             self.act_rebuild_map.triggered.connect(self.rebuild_asset_map)
             more_menu.addAction(self.act_rebuild_map)
+            self.act_build_audio_map = QAction("Build / Refresh Audio Map (.ozam)...", self)
+            self.act_build_audio_map.triggered.connect(self.rebuild_audio_map)
+            more_menu.addAction(self.act_build_audio_map)
             self.act_tools = QAction("Tools && Dependencies...", self)
             self.act_tools.triggered.connect(self.show_version_dialog)
             more_menu.addAction(self.act_tools)
@@ -2483,8 +2611,18 @@ def launch_gui(root_path: Path):
 
             root_layout.addWidget(header)
 
+            self.main_vsplitter = QSplitter(Qt.Vertical)
             self.mode_stack = QStackedWidget()
-            root_layout.addWidget(self.mode_stack, 1)
+            self.main_vsplitter.addWidget(self.mode_stack)
+            self.queue_drawer = self._build_queue_drawer()
+            self.queue_drawer.setVisible(False)
+            self.main_vsplitter.addWidget(self.queue_drawer)
+            self.main_vsplitter.setStretchFactor(0, 4)
+            self.main_vsplitter.setStretchFactor(1, 1)
+            root_layout.addWidget(self.main_vsplitter, 1)
+
+            self.toast_banner = _ToastBanner(self)
+            root_layout.addWidget(self.toast_banner)
 
             self.basic_page = self._build_basic_page()
             self.mode_stack.addWidget(self.basic_page)
@@ -2532,6 +2670,7 @@ def launch_gui(root_path: Path):
             filter_row.setSpacing(6)
             self.search_box = QLineEdit()
             self.search_box.setPlaceholderText("Filter... (Ctrl+F)")
+            self.search_box.setClearButtonEnabled(True)
             self.search_box.textChanged.connect(self._apply_filter)
             filter_row.addWidget(self.search_box, 1)
 
@@ -2544,6 +2683,10 @@ def launch_gui(root_path: Path):
 
             QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search)
             QShortcut(QKeySequence("Ctrl+E"), self, activated=self.open_batch_export_dialog)
+            QShortcut(QKeySequence("Ctrl+Shift+Q"), self, activated=self._toggle_queue_drawer)
+            QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._shortcut_queue_selected)
+            QShortcut(QKeySequence("Ctrl+Enter"), self, activated=self._shortcut_queue_selected)
+            QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self._handle_escape_shortcut)
             QShortcut(QKeySequence("F5"), self, activated=self._refresh_current_view)
             QShortcut(QKeySequence(Qt.Key_F1), self, activated=self.show_quick_guide_dialog)
 
@@ -2625,6 +2768,11 @@ def launch_gui(root_path: Path):
             self.progress.setMaximumHeight(14)
             self.progress.setVisible(False)
             self.status.addPermanentWidget(self.progress)
+            self.status_out_pill = QPushButton("")
+            self.status_out_pill.setObjectName("statusPill")
+            self.status_out_pill.setCursor(Qt.PointingHandCursor)
+            self.status_out_pill.clicked.connect(self._choose_default_export_dir)
+            self.status.addPermanentWidget(self.status_out_pill)
             self.status_source_pill = QPushButton("Loading source...")
             self.status_source_pill.setObjectName("statusPill")
             self.status_source_pill.setCursor(Qt.PointingHandCursor)
@@ -2764,9 +2912,368 @@ def launch_gui(root_path: Path):
 
         def apply_output_root(self, new_root: Path):
             cfg.set_final_root(new_root)
+            self._refresh_export_dir_ui()
             self._reload_indexes()
             self.viewer_widget.refresh_catalog()
             self.status.showMessage(f"Output Root set to {cfg.FINAL_ROOT}")
+
+        def _refresh_export_dir_ui(self):
+            exp_dir = cfg.get_default_export_dir()
+            short = exp_dir.name or str(exp_dir)
+            if hasattr(self, "status_out_pill"):
+                self.status_out_pill.setText(f"Out: {short}")
+                self.status_out_pill.setToolTip(f"Default Export Folder:\n{exp_dir}\n\nClick to change default export folder")
+            if hasattr(self, "basic_out_lbl"):
+                self.basic_out_lbl.setText(f"Export To: {exp_dir}")
+                self.basic_out_lbl.setToolTip(str(exp_dir))
+
+        def _choose_default_export_dir(self):
+            cur = cfg.get_default_export_dir()
+            d = QFileDialog.getExistingDirectory(self, "Select Default Export Folder", str(cur))
+            if not d:
+                return
+            saved = cfg.set_default_export_dir(Path(d))
+            self._refresh_export_dir_ui()
+            self.toast_banner.show_toast(
+                f"Default export folder set: {saved}",
+                kind="info",
+                action_text="Open Folder",
+                action_cb=lambda p=saved: self._open_path_in_os(p),
+            )
+
+        def _open_default_export_dir(self):
+            d = cfg.get_default_export_dir()
+            d.mkdir(parents=True, exist_ok=True)
+            self._open_path_in_os(d)
+
+        @staticmethod
+        def _open_path_in_os(path: Path):
+            target = Path(path)
+            if not target.exists() and target.parent.exists():
+                target = target.parent
+            if target.exists():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.resolve())))
+
+        def _build_queue_drawer(self) -> QFrame:
+            drawer = QFrame()
+            drawer.setObjectName("queueDrawer")
+            drawer.setMinimumHeight(140)
+            lay = QVBoxLayout(drawer)
+            lay.setContentsMargins(10, 6, 10, 8)
+            lay.setSpacing(6)
+
+            bar = QHBoxLayout()
+            bar.setSpacing(6)
+            title = QLabel("Task Queue")
+            title.setStyleSheet("font-size: 13px; font-weight: 700; color: #f59e0b;")
+            self.queue_summary_lbl = QLabel("Idle")
+            self.queue_summary_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            bar.addWidget(title)
+            bar.addWidget(self.queue_summary_lbl, 1)
+
+            self.btn_q_pause = QPushButton("Pause")
+            self.btn_q_pause.clicked.connect(self._queue_pause_clicked)
+            self.btn_q_cancel = QPushButton("Cancel Task")
+            self.btn_q_cancel.clicked.connect(self._queue_cancel_clicked)
+            self.btn_q_up = QPushButton("Up")
+            self.btn_q_up.clicked.connect(lambda: self._queue_move_clicked(-1))
+            self.btn_q_down = QPushButton("Down")
+            self.btn_q_down.clicked.connect(lambda: self._queue_move_clicked(1))
+            self.btn_q_retry = QPushButton("Retry")
+            self.btn_q_retry.clicked.connect(self._queue_retry_clicked)
+            self.btn_q_remove = QPushButton("Remove")
+            self.btn_q_remove.clicked.connect(self._queue_remove_clicked)
+            self.btn_q_open = QPushButton("Open Output")
+            self.btn_q_open.clicked.connect(self._queue_open_clicked)
+            self.btn_q_clear = QPushButton("Clear Done")
+            self.btn_q_clear.clicked.connect(self._queue_clear_clicked)
+            self.btn_q_close = QPushButton("Hide")
+            self.btn_q_close.clicked.connect(lambda: self._toggle_queue_drawer(False))
+
+            for b in (
+                self.btn_q_pause, self.btn_q_cancel, self.btn_q_up, self.btn_q_down,
+                self.btn_q_retry, self.btn_q_remove, self.btn_q_open, self.btn_q_clear, self.btn_q_close,
+            ):
+                b.setObjectName("viewerBtn")
+                bar.addWidget(b)
+            lay.addLayout(bar)
+
+            qsplit = QSplitter(Qt.Horizontal)
+            self.queue_table = QTableWidget(0, 4)
+            self.queue_table.setHorizontalHeaderLabels(["Status", "Task", "Progress", "Destination"])
+            self.queue_table.setAlternatingRowColors(True)
+            self.queue_table.setSelectionBehavior(QTableWidget.SelectRows)
+            self.queue_table.setSelectionMode(QAbstractItemView.SingleSelection)
+            self.queue_table.setEditTriggers(QTableWidget.NoEditTriggers)
+            self.queue_table.verticalHeader().setVisible(False)
+            qhdr = self.queue_table.horizontalHeader()
+            qhdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+            qhdr.setSectionResizeMode(1, QHeaderView.Stretch)
+            qhdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+            qhdr.setSectionResizeMode(3, QHeaderView.Interactive)
+            self.queue_table.setColumnWidth(3, 210)
+            self.queue_table.itemSelectionChanged.connect(self._on_queue_table_selection)
+            qsplit.addWidget(self.queue_table)
+
+            self.queue_log = QPlainTextEdit()
+            self.queue_log.setReadOnly(True)
+            self.queue_log.setFont(QFont("JetBrains Mono, Consolas, monospace", 9))
+            self.queue_log.setPlaceholderText("Select a task on the left to inspect its live output log...")
+            qsplit.addWidget(self.queue_log)
+            qsplit.setSizes([640, 480])
+            lay.addWidget(qsplit, 1)
+            return drawer
+
+        def _toggle_queue_drawer(self, checked: bool | None = None):
+            show = (not self.queue_drawer.isVisible()) if checked is None else bool(checked)
+            self.queue_drawer.setVisible(show)
+            if show:
+                self._refresh_queue_drawer()
+                sizes = self.main_vsplitter.sizes()
+                tot = sum(sizes) or max(600, self.height())
+                if len(sizes) == 2 and sizes[1] < 120:
+                    self.main_vsplitter.setSizes([max(260, int(tot * 0.72)), max(180, int(tot * 0.28))])
+
+        def _show_queue_drawer(self):
+            self._toggle_queue_drawer(True)
+
+        def _enqueue_export(self, title: str, fn, *, category: str = "", dest_dir: Path | None = None, on_done=None, open_drawer: bool = False):
+            self._release_viewer_before_heavy_task("starting export")
+            error_reporting.record_breadcrumb(f"Queue export: {title}")
+            dest_str = str(dest_dir) if dest_dir is not None else ""
+            task = self.task_queue.enqueue(title, fn, category=category, dest_dir=dest_str)
+            if on_done is not None:
+                self._queue_done_callbacks[task.task_id] = on_done
+            self._queue_selected_id = task.task_id
+            if open_drawer:
+                self._show_queue_drawer()
+            else:
+                self._refresh_queue_drawer()
+            self.toast_banner.show_toast(
+                f"Queued: {title}",
+                kind="info",
+                action_text="Show Queue",
+                action_cb=self._show_queue_drawer,
+            )
+            return task
+
+        def _update_queue_header_badge(self):
+            c = self.task_queue.counts()
+            active = c.get("active", 0)
+            paused = self.task_queue.is_paused()
+            label = f"Queue ({active})" if not paused else f"Queue ({active} • Paused)"
+            self.btn_queue_toggle.setText(label)
+            obj = "queueBtnActive" if active > 0 else "queueBtn"
+            if self.btn_queue_toggle.objectName() != obj:
+                self.btn_queue_toggle.setObjectName(obj)
+                self.btn_queue_toggle.style().unpolish(self.btn_queue_toggle)
+                self.btn_queue_toggle.style().polish(self.btn_queue_toggle)
+            self.btn_q_pause.setText("Resume" if paused else "Pause")
+            self.queue_summary_lbl.setText(
+                f"Running: {c.get('running', 0)}  •  Queued: {c.get('queued', 0)}  •  "
+                f"Done: {c.get('done', 0)}  •  Failed: {c.get('failed', 0)}"
+            )
+
+        def _queue_selected_task_id(self) -> str | None:
+            row = self.queue_table.currentRow()
+            if row >= 0:
+                it = self.queue_table.item(row, 0)
+                if it is not None:
+                    return it.data(Qt.UserRole)
+            return self._queue_selected_id
+
+        def _on_queue_table_selection(self):
+            row = self.queue_table.currentRow()
+            if row >= 0:
+                it = self.queue_table.item(row, 0)
+                if it is not None:
+                    self._queue_selected_id = it.data(Qt.UserRole)
+            self._refresh_queue_log()
+
+        def _refresh_queue_log(self):
+            tid = self._queue_selected_id
+            snaps = self.task_queue.snapshot()
+            if not tid and snaps:
+                running = next((s for s in snaps if s["status"] == "running"), None)
+                tid = (running or snaps[-1])["task_id"]
+                self._queue_selected_id = tid
+            if not tid:
+                self.queue_log.clear()
+                return
+            lines = self.task_queue.get_logs(tid)
+            self.queue_log.setPlainText("\n".join(lines))
+            sb = self.queue_log.verticalScrollBar()
+            if sb is not None:
+                sb.setValue(sb.maximum())
+
+        def _refresh_queue_drawer(self):
+            self._update_queue_header_badge()
+            snaps = self.task_queue.snapshot()
+            sel_id = self._queue_selected_task_id()
+            self.queue_table.blockSignals(True)
+            self.queue_table.setRowCount(len(snaps))
+            status_colors = {
+                "queued": "#94a3b8",
+                "running": "#fbbf24",
+                "done": "#4ade80",
+                "failed": "#fca5a5",
+                "cancelled": "#cbd5e1",
+            }
+            sel_row = -1
+            for row, s in enumerate(snaps):
+                st = s["status"]
+                prog = f"{s['progress']}%" if s["progress"] >= 0 else "Working..."
+                if st == "done":
+                    prog = "100%"
+                it0 = QTableWidgetItem(st.upper())
+                it0.setData(Qt.UserRole, s["task_id"])
+                it0.setForeground(QColor(status_colors.get(st, "#e2e8f0")))
+                it1 = QTableWidgetItem(s["title"])
+                it2 = QTableWidgetItem(prog)
+                it3 = QTableWidgetItem(Path(s["dest_dir"]).name if s["dest_dir"] else "—")
+                if s["dest_dir"]:
+                    it3.setToolTip(s["dest_dir"])
+                for col, item in enumerate((it0, it1, it2, it3)):
+                    self.queue_table.setItem(row, col, item)
+                if s["task_id"] == sel_id:
+                    sel_row = row
+            if sel_row >= 0:
+                self.queue_table.selectRow(sel_row)
+            elif snaps:
+                self.queue_table.selectRow(len(snaps) - 1)
+            self.queue_table.blockSignals(False)
+            self._refresh_queue_log()
+
+        def _on_queue_event(self, event_name: str, payload):
+            if self._closing_app:
+                return
+            if event_name == "log" and isinstance(payload, dict):
+                self._update_queue_header_badge()
+                if payload.get("task_id") == self._queue_selected_task_id():
+                    self.queue_log.appendPlainText(str(payload.get("line") or ""))
+                # Update status bar progress text quietly
+                self.status.showMessage(str(payload.get("line") or "")[:120])
+                return
+
+            self._refresh_queue_drawer()
+            if event_name == "started" and isinstance(payload, dict):
+                self.progress.setRange(0, 0)
+                self.progress.setVisible(True)
+                self.status.showMessage(f"Running: {payload.get('title', '')}")
+            elif event_name == "idle":
+                self.progress.setVisible(False)
+                self.status.showMessage("Queue idle")
+            elif event_name == "finished" and isinstance(payload, dict):
+                tid = str(payload.get("task_id") or "")
+                cb = self._queue_done_callbacks.pop(tid, None)
+                cat = str(payload.get("category") or "")
+                if cat in ("audio_map", "map"):
+                    if cat == "audio_map":
+                        invalidate_index_cache()
+                        self.audio_groups_cache = None
+                    elif payload.get("status") == "done":
+                        self.curated_maps = load_curated_map_index()
+                if payload.get("status") == "done":
+                    self.viewer_widget.refresh_catalog()
+                    self._refresh_version_badge()
+                    self._on_basic_item_selected()
+                    dest = payload.get("dest_dir") or ""
+                    self.toast_banner.show_toast(
+                        f"Finished: {payload.get('title', '')}",
+                        kind="success",
+                        action_text="Open Folder" if dest else "Show Queue",
+                        action_cb=(lambda p=Path(dest): self._open_path_in_os(p)) if dest else self._show_queue_drawer,
+                    )
+                elif payload.get("status") == "failed":
+                    err = str(payload.get("error") or "Export failed")
+                    self._queue_selected_id = tid
+                    self.toast_banner.show_toast(
+                        f"Failed: {payload.get('title', '')} — {err}",
+                        kind="error",
+                        action_text="View Log",
+                        action_cb=self._show_queue_drawer,
+                        timeout_ms=8000,
+                    )
+                    rep = error_reporting.capture_error_report(
+                        title=f"Export failed: {payload.get('title', '')}",
+                        message=err,
+                        context="export",
+                        details="\n".join(self.task_queue.get_logs(tid)),
+                    )
+                    if not rep.get("deduplicated") and cfg.is_auto_error_reporting_enabled() and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                        self._present_error_report(rep)
+                elif payload.get("status") == "cancelled":
+                    self.toast_banner.show_toast(f"Cancelled: {payload.get('title', '')}", kind="warn")
+                if callable(cb):
+                    try:
+                        cb(payload)
+                    except Exception:
+                        pass
+
+        def _queue_pause_clicked(self):
+            self.task_queue.set_paused(not self.task_queue.is_paused())
+            self._update_queue_header_badge()
+
+        def _queue_cancel_clicked(self):
+            tid = self._queue_selected_task_id()
+            if tid:
+                self.task_queue.cancel_task(tid)
+
+        def _queue_move_clicked(self, delta: int):
+            tid = self._queue_selected_task_id()
+            if tid:
+                self.task_queue.move_task(tid, delta)
+
+        def _queue_retry_clicked(self):
+            tid = self._queue_selected_task_id()
+            if tid:
+                nt = self.task_queue.retry_task(tid)
+                if nt is not None:
+                    self._queue_selected_id = nt.task_id
+                    self._refresh_queue_drawer()
+
+        def _queue_remove_clicked(self):
+            tid = self._queue_selected_task_id()
+            if tid:
+                self.task_queue.remove_task(tid)
+                self._refresh_queue_drawer()
+
+        def _queue_open_clicked(self):
+            tid = self._queue_selected_task_id()
+            if not tid:
+                return
+            snap = next((s for s in self.task_queue.snapshot() if s["task_id"] == tid), None)
+            if snap and snap.get("dest_dir"):
+                self._open_path_in_os(Path(snap["dest_dir"]))
+
+        def _queue_clear_clicked(self):
+            self.task_queue.clear_finished()
+            self._refresh_queue_drawer()
+
+        def _shortcut_queue_selected(self):
+            if hasattr(self, "mode_stack") and self.mode_stack.currentIndex() == 0:
+                self._basic_export_primary()
+
+        def _handle_escape_shortcut(self):
+            idx = self.mode_stack.currentIndex() if hasattr(self, "mode_stack") else 0
+            if idx == 0 and hasattr(self, "basic_search") and self.basic_search.text():
+                self.basic_search.clear()
+                return
+            if idx == 1 and hasattr(self, "search_box") and self.search_box.text():
+                self.search_box.clear()
+                return
+            if hasattr(self, "queue_drawer") and self.queue_drawer.isVisible():
+                self._toggle_queue_drawer(False)
+
+        def rebuild_audio_map(self):
+            """Enqueue native `.ozam` Audio Map generation from ZZZ Blocks/ + Audio/."""
+            self._enqueue_export(
+                "Build Native Audio Map (.ozam)",
+                lambda cb: (audio_map.build_audio_map(self.game_root, cfg.AUDIO_MAP_FILE, log_cb=cb), 0)[1],
+                category="audio_map",
+                dest_dir=cfg.AUDIO_MAP_FILE.parent,
+                open_drawer=True,
+            )
 
         def _build_basic_page(self) -> QWidget:
             page = QSplitter(Qt.Horizontal)
@@ -2786,6 +3293,7 @@ def launch_gui(root_path: Path):
             top_filter_row.setSpacing(6)
             self.basic_search = QLineEdit()
             self.basic_search.setPlaceholderText("Search items... (Ctrl+F)")
+            self.basic_search.setClearButtonEnabled(True)
             self.basic_search.textChanged.connect(self._filter_basic_items)
             top_filter_row.addWidget(self.basic_search, 3)
 
@@ -2794,6 +3302,17 @@ def launch_gui(root_path: Path):
             self.basic_kind_combo.setToolTip("Filter by detected type / category")
             self.basic_kind_combo.currentIndexChanged.connect(self._on_basic_kind_changed)
             top_filter_row.addWidget(self.basic_kind_combo, 2)
+
+            self.basic_count_lbl = QLabel("0")
+            self.basic_count_lbl.setObjectName("countPill")
+            top_filter_row.addWidget(self.basic_count_lbl)
+
+            self.btn_basic_reset = QPushButton("Reset")
+            self.btn_basic_reset.setObjectName("viewerBtn")
+            self.btn_basic_reset.setToolTip("Clear search text and filter (Esc)")
+            self.btn_basic_reset.setVisible(False)
+            self.btn_basic_reset.clicked.connect(self._reset_basic_filters)
+            top_filter_row.addWidget(self.btn_basic_reset)
             mid_lay.addLayout(top_filter_row)
 
             self.basic_tree = QTreeWidget()
@@ -2802,7 +3321,9 @@ def launch_gui(root_path: Path):
             self.basic_tree.setAlternatingRowColors(True)
             self.basic_tree.setRootIsDecorated(True)
             self.basic_tree.setUniformRowHeights(True)
-            self.basic_tree.setSelectionMode(QAbstractItemView.SingleSelection)
+            self.basic_tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+            self.basic_tree.setContextMenuPolicy(Qt.CustomContextMenu)
+            self.basic_tree.customContextMenuRequested.connect(self._show_basic_tree_context_menu)
             self.basic_tree.setSortingEnabled(False)
             hdr = self.basic_tree.header()
             hdr.setSectionResizeMode(0, QHeaderView.Interactive)
@@ -2893,10 +3414,15 @@ def launch_gui(root_path: Path):
             self.btn_basic_view3d = QPushButton("3D Viewer")
             self.btn_basic_view3d.clicked.connect(self._basic_view_in_3d)
             self.btn_basic_view3d.setVisible(False)
-            self.btn_basic_export1 = QPushButton("Export...")
+            self.btn_basic_export1 = QPushButton("Queue Export")
             self.btn_basic_export1.setObjectName("primaryBtn")
-            self.btn_basic_export1.clicked.connect(self._basic_export_primary)
+            self.btn_basic_export1.setToolTip("Queue export immediately to Default Export Folder (Ctrl+Enter)")
+            self.btn_basic_export1.clicked.connect(lambda: self._basic_export_primary(prompt_dir=False))
             self.btn_basic_export1.setEnabled(False)
+            self.btn_basic_export_to = QPushButton("Export To...")
+            self.btn_basic_export_to.setToolTip("Pick a custom destination folder and queue export")
+            self.btn_basic_export_to.clicked.connect(lambda: self._basic_export_primary(prompt_dir=True))
+            self.btn_basic_export_to.setEnabled(False)
             self.btn_basic_export2 = QPushButton("Animations Only")
             self.btn_basic_export2.clicked.connect(self._basic_export_secondary)
             self.btn_basic_export2.setVisible(False)
@@ -2907,6 +3433,10 @@ def launch_gui(root_path: Path):
             self.btn_basic_export_fx.clicked.connect(self._basic_export_fx)
             self.btn_basic_export_fx.setToolTip("Extract character/scene VFX prefabs and trigger events")
             self.btn_basic_export_fx.setVisible(False)
+            self.btn_basic_audio_map = QPushButton("Build Audio Map")
+            self.btn_basic_audio_map.setToolTip("Build/refresh OpenZenless native .ozam audio map from ZZZ Blocks")
+            self.btn_basic_audio_map.clicked.connect(self.rebuild_audio_map)
+            self.btn_basic_audio_map.setVisible(False)
             self.chk_basic_shaders = QCheckBox("Export Shaders && Materials")
             self.chk_basic_toon_blend = QCheckBox("Blender Toon Shader")
             self.chk_basic_toon_blend.setChecked(True)
@@ -2915,9 +3445,29 @@ def launch_gui(root_path: Path):
             self.chk_basic_bnk.setChecked(True)
             self.chk_basic_bnk.setVisible(False)
 
+            out_strip = QFrame()
+            out_strip.setObjectName("outputStrip")
+            out_lay = QHBoxLayout(out_strip)
+            out_lay.setContentsMargins(8, 5, 8, 5)
+            out_lay.setSpacing(6)
+            self.basic_out_lbl = QLabel("")
+            self.basic_out_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            self.basic_out_lbl.setMinimumWidth(0)
+            self.btn_out_change = QPushButton("Change...")
+            self.btn_out_change.setObjectName("viewerBtn")
+            self.btn_out_change.clicked.connect(self._choose_default_export_dir)
+            self.btn_out_open = QPushButton("Open")
+            self.btn_out_open.setObjectName("viewerBtn")
+            self.btn_out_open.clicked.connect(self._open_default_export_dir)
+            out_lay.addWidget(self.basic_out_lbl, 1)
+            out_lay.addWidget(self.btn_out_change)
+            out_lay.addWidget(self.btn_out_open)
+            d_lay.addWidget(out_strip)
+
             btn_row1 = QHBoxLayout()
             btn_row1.setSpacing(6)
             btn_row1.addWidget(self.btn_basic_export1, 1)
+            btn_row1.addWidget(self.btn_basic_export_to)
             btn_row1.addWidget(self.btn_basic_view3d)
             d_lay.addLayout(btn_row1)
 
@@ -2926,6 +3476,7 @@ def launch_gui(root_path: Path):
             btn_row2.addWidget(self.btn_basic_export2)
             btn_row2.addWidget(self.btn_basic_export_group)
             btn_row2.addWidget(self.btn_basic_export_fx)
+            btn_row2.addWidget(self.btn_basic_audio_map)
             btn_row2.addWidget(self.btn_basic_inspect)
             btn_row2.addStretch()
             d_lay.addLayout(btn_row2)
@@ -3682,7 +4233,7 @@ def launch_gui(root_path: Path):
             elif cat == "audio":
                 for label, key in (
                     ("Audio Archives (.pck)", "pck"),
-                    ("Mapped Voices, Music & SoundBanks (nap.map)", "mapped"),
+                    ("Mapped Voices, Music & SoundBanks (Audio Map)", "mapped"),
                 ):
                     self.basic_kind_combo.addItem(label, key)
                 self.basic_kind_combo.setVisible(True)
@@ -3921,11 +4472,34 @@ def launch_gui(root_path: Path):
                 exp_node.setExpanded(True)
             if first_item is not None:
                 self.basic_tree.setCurrentItem(first_item)
+            if hasattr(self, "basic_count_lbl"):
+                self.basic_count_lbl.setText(f"{shown_count:,} / {len(self.basic_all_items):,}")
+            if hasattr(self, "btn_basic_reset"):
+                has_flt = bool(q) or (self.basic_kind_combo.isVisible() and self.basic_kind_combo.currentIndex() > 0)
+                self.btn_basic_reset.setVisible(has_flt)
             self._on_basic_item_selected()
+
+        def _reset_basic_filters(self):
+            self.basic_search.clear()
+            if self.basic_kind_combo.isVisible() and self.basic_kind_combo.count() > 0:
+                self.basic_kind_combo.setCurrentIndex(0)
 
         def _selected_basic_item(self) -> dict | None:
             it = self.basic_tree.currentItem()
             return it.data(0, Qt.UserRole) if it else None
+
+        def _selected_basic_items(self) -> list[dict]:
+            out: list[dict] = []
+            seen_ids: set[tuple[str, str]] = set()
+            for it in self.basic_tree.selectedItems():
+                r = it.data(0, Qt.UserRole)
+                if not isinstance(r, dict) or r.get("is_folder"):
+                    continue
+                k = (str(r.get("cat") or ""), str(r.get("id") or ""))
+                if k not in seen_ids:
+                    seen_ids.add(k)
+                    out.append(r)
+            return out
 
         def _set_hero_badges(self, badges: list[tuple[str, str, str]]):
             shown = list(badges[:len(self.basic_badge_labels)])
@@ -3951,6 +4525,45 @@ def launch_gui(root_path: Path):
                 frame.setToolTip(f"{title}: {val}")
 
         def _on_basic_item_selected(self):
+            sel_items = self._selected_basic_items()
+            if len(sel_items) > 1:
+                self._selected_portrait_url = ""
+                self.basic_avatar_lbl.setPixmap(_make_fallback_avatar(str(len(sel_items)), 70, "#f59e0b"))
+                self.basic_hero.setStyleSheet("QFrame#detailHero { background-color: #131824; border: 1px solid #f59e0b; border-radius: 10px; }")
+                self.basic_title.setText(f"{len(sel_items)} items selected")
+                cats = sorted({str(x.get("cat") or "").upper() for x in sel_items})
+                self.basic_subtitle.setText("  •  ".join(cats))
+                self._set_hero_badges([(f"{len(sel_items)} Selected", "#251d10", "#f59e0b")])
+                self._set_stat_cards([
+                    ("Queued Batch", f"{len(sel_items)} items"),
+                    ("Categories", ", ".join(cats)),
+                    ("Destination", cfg.get_default_export_dir().name or str(cfg.get_default_export_dir())),
+                    ("Order", "Sequential FIFO"),
+                ])
+                li = "".join(f"<li><b>{_esc(x.get('name'))}</b> <span style='color:#64748b;'>({_esc(x.get('id'))})</span></li>" for x in sel_items[:25])
+                more = f"<div style='color:#64748b;margin-top:4px;'>... and {len(sel_items) - 25} more</div>" if len(sel_items) > 25 else ""
+                self.basic_info.setHtml(
+                    "<div style='color:#cbd5e1;font-size:12px;'>"
+                    "<p>Click <b>Queue Selected</b> to append all selected items sequentially to the background export queue.</p>"
+                    f"<ul style='margin:4px 0 0 16px;padding:0;'>{li}</ul>{more}</div>"
+                )
+                has_3d = any(x.get("cat") in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps") for x in sel_items)
+                has_char_ent = any(x.get("cat") in ("characters", "bangboo", "monsters", "npcs", "weapons") for x in sel_items)
+                has_audio = any(x.get("cat") == "audio" for x in sel_items)
+                self.btn_basic_inspect.setEnabled(False)
+                self.btn_basic_view3d.setVisible(False)
+                self.btn_basic_export1.setEnabled(True)
+                self.btn_basic_export1.setText(f"Queue Selected ({len(sel_items)})")
+                self.btn_basic_export_to.setEnabled(True)
+                self.btn_basic_export2.setVisible(False)
+                self.btn_basic_export_group.setVisible(False)
+                self.btn_basic_export_fx.setVisible(False)
+                self.btn_basic_audio_map.setVisible(has_audio)
+                self.chk_basic_shaders.setVisible(has_3d)
+                self.chk_basic_toon_blend.setVisible(has_char_ent)
+                self.chk_basic_bnk.setVisible(has_audio)
+                return
+
             r = self._selected_basic_item()
             if not r:
                 self._selected_portrait_url = ""
@@ -3964,9 +4577,11 @@ def launch_gui(root_path: Path):
                 self.btn_basic_inspect.setEnabled(False)
                 self.btn_basic_view3d.setVisible(False)
                 self.btn_basic_export1.setEnabled(False)
+                self.btn_basic_export_to.setEnabled(False)
                 self.btn_basic_export2.setVisible(False)
                 self.btn_basic_export_group.setVisible(False)
                 self.btn_basic_export_fx.setVisible(False)
+                self.btn_basic_audio_map.setVisible(False)
                 self.chk_basic_shaders.setVisible(False)
                 self.chk_basic_toon_blend.setVisible(False)
                 self.chk_basic_bnk.setVisible(False)
@@ -3982,10 +4597,12 @@ def launch_gui(root_path: Path):
             self.btn_basic_view3d.setVisible((not is_folder) and cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps", "vfx"))
             self.btn_basic_view3d.setText("Preview in 3D Viewer" if cat == "vfx" else "3D Viewer")
             self.btn_basic_export1.setEnabled(not is_folder)
+            self.btn_basic_export_to.setEnabled(not is_folder)
             self.btn_basic_export2.setVisible((not is_folder) and cat in ("characters", "bangboo", "monsters", "npcs", "maps"))
             mem_ids = r.get("family_member_ids") or []
             self.btn_basic_export_group.setVisible(cat == "characters" and len(mem_ids) > 1)
             self.btn_basic_export_fx.setVisible((not is_folder) and cat in ("characters", "maps"))
+            self.btn_basic_audio_map.setVisible(cat == "audio")
             self.chk_basic_shaders.setVisible(cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps") and (not is_folder or is_group_ctr))
             self.chk_basic_toon_blend.setVisible(cat in ("characters", "bangboo", "monsters", "npcs", "weapons") and (not is_folder or is_group_ctr))
             self.chk_basic_bnk.setVisible(cat == "audio")
@@ -4176,6 +4793,17 @@ def launch_gui(root_path: Path):
                         ("Extract SFX", ".bnk WEM enabled" if self.chk_basic_bnk.isChecked() else "Direct"),
                     ]
                     extra_rows.append(("File Path", str(pck_p)))
+                am = load_wwise_mapper(game_root=self.game_root, auto_build=False)
+                if am is not None and hasattr(am, "stats"):
+                    ams = am.stats()
+                    meta = ams.get("meta") or {}
+                    cov = f" ({meta['coverage_pct']:.1f}% local match)" if meta.get("total_local_ext") else ""
+                    extra_rows.append((
+                        "Audio Map",
+                        f"{ams.get('source_format', 'native')}: {ams.get('path_count', 0):,} paths{cov}",
+                    ))
+                else:
+                    extra_rows.append(("Audio Map", "Not built — click 'Build Audio Map' below"))
             else:
                 stats = [
                     ("Subcategory", str(r.get("subkind") or cat).replace("_", " ").title()),
@@ -4187,36 +4815,36 @@ def launch_gui(root_path: Path):
 
             if cat in ("characters", "bangboo", "monsters", "npcs", "weapons"):
                 btn_lbls = {
-                    "characters": "Export Character",
-                    "bangboo": "Export Bangboo",
-                    "monsters": "Export Monster",
-                    "npcs": "Export NPC",
-                    "weapons": "Export 3D Model",
+                    "characters": "Queue Character",
+                    "bangboo": "Queue Bangboo",
+                    "monsters": "Queue Monster",
+                    "npcs": "Queue NPC",
+                    "weapons": "Queue 3D Model",
                 }
                 self.btn_basic_export1.setText(btn_lbls[cat])
                 self.btn_basic_export2.setText("Animations Only")
                 if len(mem_ids) > 1:
                     self.btn_basic_export_group.setText(f"Family ({len(mem_ids)})")
             elif cat == "maps":
-                self.btn_basic_export1.setText("Export Map (GLB)")
+                self.btn_basic_export1.setText("Queue Map (GLB)")
                 self.btn_basic_export2.setText("Export Lights")
             elif cat == "vfx":
-                self.btn_basic_export1.setText("Export Effect")
+                self.btn_basic_export1.setText("Queue Effect")
             elif cat == "media2d":
                 sk = r.get("subkind")
                 self.btn_basic_export1.setText(
-                    "Export Sprite Pack" if sk == "sprite_pack"
-                    else "Export Spine 2D Rig" if sk == "spine"
-                    else "Export Texture2Ds"
+                    "Queue Sprite Pack" if sk == "sprite_pack"
+                    else "Queue Spine 2D Rig" if sk == "spine"
+                    else "Queue Texture2Ds"
                 )
             elif cat == "audio":
-                self.btn_basic_export1.setText("Extract Mapped Group" if r.get("subkind") == "mapped_group" else "Unpack .pck Audio")
+                self.btn_basic_export1.setText("Queue Mapped Group" if r.get("subkind") == "mapped_group" else "Queue .pck Audio")
             elif cat == "fonts":
                 sk = r.get("subkind")
                 self.btn_basic_export1.setText(
-                    "Export All Shaders" if sk == "shaders_all"
-                    else "Export Data Pack" if sk == "data_pack"
-                    else "Export All Fonts"
+                    "Queue All Shaders" if sk == "shaders_all"
+                    else "Queue Data Pack" if sk == "data_pack"
+                    else "Queue All Fonts"
                 )
 
             exp_dir = {
@@ -4459,245 +5087,319 @@ def launch_gui(root_path: Path):
             cat = r["cat"]
             if cat == "vfx":
                 bundle_p = self._find_exported_sidecar("vfx", r["id"])
-                if bundle_p is None:
-                    out_dir = cfg.FINAL_ROOT
-                    rc = self._run_basic_export(
-                        f"Exporting VFX {r['id']}",
-                        lambda cb: export_vfx_prefab(
-                            r["id"], game_root=self.game_root, out_root=out_dir, log_cb=cb,
-                        ),
-                    )
-                    if rc == 0:
-                        bundle_p = self._find_exported_sidecar("vfx", r["id"])
                 if bundle_p is not None and bundle_p.is_file():
                     self._switch_mode(2)
                     self.viewer_widget.load_vfx_preview(bundle_p)
-                else:
-                    QMessageBox.information(self, "3D Viewer", f"Could not export VFX {r['id']}.")
+                    return
+                out_dir = cfg.FINAL_ROOT
+
+                def _on_vfx_done(snap, item_id=r["id"]):
+                    if snap.get("status") != "done":
+                        return
+                    bp = self._find_exported_sidecar("vfx", item_id)
+                    if bp is not None and bp.is_file():
+                        self._switch_mode(2)
+                        self.viewer_widget.load_vfx_preview(bp)
+                    else:
+                        QMessageBox.information(self, "3D Viewer", f"Could not export VFX {item_id}.")
+
+                self._enqueue_export(
+                    f"Exporting VFX {r['id']}",
+                    lambda cb, item_id=r["id"], odir=out_dir: export_vfx_prefab(
+                        item_id, game_root=self.game_root, out_root=odir, log_cb=cb,
+                    ),
+                    category="vfx",
+                    dest_dir=out_dir,
+                    on_done=_on_vfx_done,
+                    open_drawer=True,
+                )
                 return
+
             if cat not in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps"):
                 return
             glb_p = catalog.find_exported_glb(r["id"], cfg.get_export_search_roots())
-            if glb_p is None:
-                out_dir = cfg.FINAL_ROOT / "Exports"
-                cfg.record_export_dir(out_dir)
-                export_shaders = self.chk_basic_shaders.isChecked()
-                if cat in ("characters", "bangboo"):
-                    rc = self._run_basic_export(
-                        f"Exporting {r['name']} for 3D Viewer",
-                        lambda cb: export_character_full(
-                            r["id"], out_dir=out_dir, convert_glb=True, log_cb=cb,
-                            game_root=self.game_root, export_shaders=export_shaders,
-                        ),
-                    )
-                elif cat in ("monsters", "npcs", "weapons"):
-                    ent_cat = r.get("category_src") if cat == "weapons" else cat
-                    rc = self._run_basic_export(
-                        f"Exporting {r['name']} for 3D Viewer",
-                        lambda cb: export_entity_full(
-                            r["id"], category=ent_cat, out_dir=out_dir, convert_glb=True, log_cb=cb,
-                            game_root=self.game_root, export_shaders=export_shaders,
-                        ),
-                    )
-                else:
-                    rc = self._run_basic_export(
-                        f"Exporting Map {r['id']} for 3D Viewer",
-                        lambda cb: export_scene_map(
-                            r["id"], resume=True, workers=cfg.default_worker_count(4),
-                            out_dir=out_dir, log_cb=cb, game_root=self.game_root, export_shaders=export_shaders,
-                        ),
-                    )
-                if rc == 0:
-                    glb_p = catalog.find_exported_glb(r["id"], cfg.get_export_search_roots())
             if glb_p is not None and glb_p.is_file():
                 self._switch_mode(2)
                 self.viewer_widget.load_model(glb_p)
-            else:
-                QMessageBox.information(
-                    self, "3D Viewer",
-                    f"Could not find an exported .glb for {r['name']}. Ensure Blender is installed so FBX/OBJ converts to GLB.",
-                )
+                return
 
-        def _basic_export_primary(self):
-            r = self._selected_basic_item()
-            if not r or r.get("is_folder"):
-                return
-            cat = r["cat"]
-            out = QFileDialog.getExistingDirectory(self, "Select Export Destination", str(cfg.FINAL_ROOT / "Exports"))
-            if not out:
-                return
-            out_dir = Path(out)
+            out_dir = cfg.get_default_export_dir()
             cfg.record_export_dir(out_dir)
             export_shaders = self.chk_basic_shaders.isChecked()
             toon_blend = self.chk_basic_toon_blend.isChecked()
-            extract_bnk = self.chk_basic_bnk.isChecked()
+            title, fn = self._make_basic_primary_task(
+                r, out_dir, export_shaders=export_shaders, toon_blend=toon_blend, extract_bnk=True,
+                title_prefix="Viewer Export",
+            )
+
+            def _on_3d_done(snap, item_id=r["id"], item_name=r["name"]):
+                if snap.get("status") != "done":
+                    return
+                gp = catalog.find_exported_glb(item_id, cfg.get_export_search_roots())
+                if gp is not None and gp.is_file():
+                    self._switch_mode(2)
+                    self.viewer_widget.load_model(gp)
+                else:
+                    QMessageBox.information(
+                        self, "3D Viewer",
+                        f"Could not find an exported .glb for {item_name}. Ensure Blender is installed so FBX/OBJ converts to GLB.",
+                    )
+
+            self._enqueue_export(title, fn, category=cat, dest_dir=out_dir, on_done=_on_3d_done, open_drawer=True)
+
+        def _resolve_basic_export_dir(self, prompt: str, prompt_dir: bool = False, default_dir: Path | None = None) -> Path | None:
+            base = default_dir or cfg.get_default_export_dir()
+            if not prompt_dir:
+                cfg.record_export_dir(base)
+                return base
+            out = QFileDialog.getExistingDirectory(self, prompt, str(base))
+            if not out:
+                return None
+            out_dir = Path(out)
+            cfg.record_export_dir(out_dir)
+            return out_dir
+
+        def _make_basic_primary_task(
+            self,
+            r: dict,
+            out_dir: Path,
+            *,
+            export_shaders: bool,
+            toon_blend: bool,
+            extract_bnk: bool,
+            title_prefix: str = "Export",
+        ):
+            cat = r["cat"]
+            item_id = r["id"]
+            item_name = r["name"]
             if cat in ("characters", "bangboo"):
-                self._run_basic_export(
-                    f"Exporting {r['name']}",
+                return (
+                    f"{title_prefix}: {item_name}",
                     lambda cb: export_character_full(
-                        r["id"], out_dir=out_dir, convert_glb=True, log_cb=cb,
+                        item_id, out_dir=out_dir, convert_glb=True, log_cb=cb,
                         game_root=self.game_root, export_shaders=export_shaders,
                         blender_toon_shader=toon_blend,
                     ),
                 )
-            elif cat in ("monsters", "npcs", "weapons"):
+            if cat in ("monsters", "npcs", "weapons"):
                 ent_cat = r.get("category_src") if cat == "weapons" else cat
-                self._run_basic_export(
-                    f"Exporting {r['name']}",
+                return (
+                    f"{title_prefix}: {item_name}",
                     lambda cb: export_entity_full(
-                        r["id"], category=ent_cat, out_dir=out_dir, convert_glb=True,
+                        item_id, category=ent_cat, out_dir=out_dir, convert_glb=True,
                         log_cb=cb, game_root=self.game_root, export_shaders=export_shaders,
                         blender_toon_shader=toon_blend,
                     ),
                 )
-            elif cat == "maps":
-                self._run_basic_export(
-                    f"Exporting Map {r['id']}",
+            if cat == "maps":
+                return (
+                    f"{title_prefix} Map: {item_id}",
                     lambda cb: export_scene_map(
-                        r["id"], resume=True, workers=cfg.default_worker_count(4),
+                        item_id, resume=True, workers=cfg.default_worker_count(4),
                         out_dir=out_dir, log_cb=cb, game_root=self.game_root, export_shaders=export_shaders,
                     ),
                 )
-            elif cat == "vfx":
-                self._run_basic_export(
-                    f"Exporting Effect {r['id']}",
+            if cat == "vfx":
+                return (
+                    f"{title_prefix} Effect: {item_id}",
                     lambda cb: export_vfx_prefab(
-                        r["id"], game_root=self.game_root, out_root=out_dir, log_cb=cb,
+                        item_id, game_root=self.game_root, out_root=out_dir, log_cb=cb,
                     ),
                 )
-            elif cat == "media2d":
+            if cat == "media2d":
                 sk = r.get("subkind")
                 if sk == "sprite_pack":
-                    self._run_basic_export(
-                        f"Exporting UI Pack: {r['name']}",
-                        lambda cb: export_ui_sprite_group(r["id"], self.game_root, out_dir, log_cb=cb),
+                    return (
+                        f"{title_prefix} UI Pack: {item_name}",
+                        lambda cb: export_ui_sprite_group(item_id, self.game_root, out_dir, log_cb=cb),
                     )
-                elif sk == "spine":
-                    self._run_basic_export(
-                        f"Exporting Spine 2D: {r['name']}",
-                        lambda cb: export_spine_rig(r["id"], self.game_root, out_dir, log_cb=cb),
+                if sk == "spine":
+                    return (
+                        f"{title_prefix} Spine 2D: {item_name}",
+                        lambda cb: export_spine_rig(item_id, self.game_root, out_dir, log_cb=cb),
                     )
-                else:
-                    self._run_basic_export(
-                        f"Exporting Texture2D: {r['name']}",
-                        lambda cb: export_texture_section(r["id"], r.get("blocks", []), self.game_root, out_dir, log_cb=cb),
-                    )
-            elif cat == "audio":
+                blocks = list(r.get("blocks", ()))
+                return (
+                    f"{title_prefix} Texture2D: {item_name}",
+                    lambda cb: export_texture_section(item_id, blocks, self.game_root, out_dir, log_cb=cb),
+                )
+            if cat == "audio":
                 if r.get("subkind") == "mapped_group":
-                    self._run_basic_export(
-                        f"Extracting Audio: {r['name']}",
+                    entries = list(r.get("entries", ()))
+                    return (
+                        f"Extract Audio: {item_name}",
                         lambda cb: export_audio_entries(
-                            r.get("entries", []), out_dir / "Audio",
+                            entries, out_dir / "Audio",
                             decode_wav=cfg.VGMSTREAM_CLI.is_file(), extract_bnk=extract_bnk, log_cb=cb,
                         ),
                     )
-                else:
-                    self._run_basic_export(
-                        f"Unpacking {r['name']} (AnimeWwise Auto-Named)",
-                        lambda cb: export_audio_pck(
-                            Path(r["path"]), out_dir / "Audio",
-                            use_wwise_map=True, decode_wav=cfg.VGMSTREAM_CLI.is_file(),
-                            extract_bnk=extract_bnk, log_cb=cb,
-                        ),
-                    )
-            elif cat == "fonts":
-                sk = r.get("subkind")
-                if sk == "shaders_all":
-                    self._run_basic_export(
-                        "Exporting In-Game Shaders (.shader)",
-                        lambda cb: export_game_shaders(out_dir / "Shaders", game_root=self.game_root, log_cb=cb),
-                    )
-                elif sk == "data_pack":
-                    self._run_basic_export(
-                        f"Exporting {r['name']}",
-                        lambda cb: export_data_pack(r["pack_key"], self.game_root, out_dir, log_cb=cb),
-                    )
-                else:
-                    self._run_basic_export(
-                        "Exporting Fonts",
-                        lambda cb: export_fonts(self.game_root, out_dir / "Fonts", log_cb=cb),
-                    )
+                pck_path = Path(r["path"])
+                return (
+                    f"Unpack {item_name} (Audio Map)",
+                    lambda cb: export_audio_pck(
+                        pck_path, out_dir / "Audio",
+                        use_wwise_map=True, decode_wav=cfg.VGMSTREAM_CLI.is_file(),
+                        extract_bnk=extract_bnk, log_cb=cb, game_root=self.game_root,
+                    ),
+                )
+            sk = r.get("subkind")
+            if sk == "shaders_all":
+                return (
+                    "Export Shaders (.shader)",
+                    lambda cb: export_game_shaders(out_dir / "Shaders", game_root=self.game_root, log_cb=cb),
+                )
+            if sk == "data_pack":
+                pkey = r["pack_key"]
+                return (
+                    f"{title_prefix}: {item_name}",
+                    lambda cb: export_data_pack(pkey, self.game_root, out_dir, log_cb=cb),
+                )
+            return (
+                "Export Fonts",
+                lambda cb: export_fonts(self.game_root, out_dir / "Fonts", log_cb=cb),
+            )
 
-        def _basic_export_secondary(self):
+        def _basic_export_primary(self, prompt_dir: bool = False):
+            items = self._selected_basic_items()
+            if not items:
+                r = self._selected_basic_item()
+                if r and not r.get("is_folder"):
+                    items = [r]
+            if not items:
+                return
+            out_dir = self._resolve_basic_export_dir("Select Export Destination", prompt_dir=prompt_dir)
+            if out_dir is None:
+                return
+            export_shaders = self.chk_basic_shaders.isChecked()
+            toon_blend = self.chk_basic_toon_blend.isChecked()
+            extract_bnk = self.chk_basic_bnk.isChecked()
+            for r in items:
+                title, fn = self._make_basic_primary_task(
+                    r, out_dir, export_shaders=export_shaders, toon_blend=toon_blend, extract_bnk=extract_bnk,
+                )
+                self._enqueue_export(title, fn, category=r["cat"], dest_dir=out_dir)
+
+        def _basic_export_secondary(self, prompt_dir: bool = False):
             r = self._selected_basic_item()
             if not r or r.get("is_folder") or r["cat"] not in ("characters", "bangboo", "monsters", "npcs", "maps"):
                 return
             cat = r["cat"]
             prompt = "Select Map Lights Destination" if cat == "maps" else "Select Animations Destination"
-            out = QFileDialog.getExistingDirectory(self, prompt, str(cfg.FINAL_ROOT / "Exports"))
-            if not out:
+            out_dir = self._resolve_basic_export_dir(prompt, prompt_dir=prompt_dir)
+            if out_dir is None:
                 return
-            out_dir = Path(out)
-            cfg.record_export_dir(out_dir)
+            item_id = r["id"]
+            item_name = r["name"]
             if cat == "maps":
-                glb_p = catalog.find_exported_glb(r["id"], [out_dir, *cfg.get_export_search_roots()])
-                map_dir = glb_p.parent if glb_p is not None else (out_dir / r["id"])
-                self._run_basic_export(
-                    f"Exporting Map Lights: {r['name']}",
-                    lambda cb: export_map_lights(r["id"], map_dir, game_root=self.game_root, log_cb=cb),
+                glb_p = catalog.find_exported_glb(item_id, [out_dir, *cfg.get_export_search_roots()])
+                map_dir = glb_p.parent if glb_p is not None else (out_dir / item_id)
+                self._enqueue_export(
+                    f"Export Map Lights: {item_name}",
+                    lambda cb: export_map_lights(item_id, map_dir, game_root=self.game_root, log_cb=cb),
+                    category=cat, dest_dir=out_dir,
                 )
             elif cat in ("characters", "bangboo"):
-                self._run_basic_export(
-                    f"Exporting Animations: {r['name']}",
-                    lambda cb: export_character_animations_only(r["id"], self.game_root, out_dir, log_cb=cb),
+                self._enqueue_export(
+                    f"Export Animations: {item_name}",
+                    lambda cb: export_character_animations_only(item_id, self.game_root, out_dir, log_cb=cb),
+                    category=cat, dest_dir=out_dir,
                 )
             else:
-                self._run_basic_export(
-                    f"Exporting Animations: {r['name']}",
-                    lambda cb: export_entity_animations_only(r["id"], self.game_root, out_dir, category=cat, log_cb=cb),
+                self._enqueue_export(
+                    f"Export Animations: {item_name}",
+                    lambda cb: export_entity_animations_only(item_id, self.game_root, out_dir, category=cat, log_cb=cb),
+                    category=cat, dest_dir=out_dir,
                 )
 
-        def _basic_export_group(self):
+        def _basic_export_group(self, prompt_dir: bool = False):
             r = self._selected_basic_item()
             if not r or r["cat"] != "characters":
                 return
-            mem_ids = r.get("family_member_ids") or []
+            mem_ids = list(r.get("family_member_ids") or ())
             if len(mem_ids) <= 1:
                 return
-            out = QFileDialog.getExistingDirectory(self, "Select Family Export Destination", str(cfg.FINAL_ROOT / "Exports"))
-            if not out:
+            out_dir = self._resolve_basic_export_dir("Select Family Export Destination", prompt_dir=prompt_dir)
+            if out_dir is None:
                 return
-            out_dir = Path(out)
-            cfg.record_export_dir(out_dir)
             export_shaders = self.chk_basic_shaders.isChecked()
             toon_blend = self.chk_basic_toon_blend.isChecked()
-            self._run_basic_export(
-                f"Exporting Family: {r['name']} ({len(mem_ids)} members)",
+            item_name = r["name"]
+            self._enqueue_export(
+                f"Export Family: {item_name} ({len(mem_ids)} members)",
                 lambda cb: export_character_family(
                     mem_ids, out_dir, convert_glb=True, log_cb=cb,
                     game_root=self.game_root, export_shaders=export_shaders,
                     blender_toon_shader=toon_blend,
                 ),
+                category="characters", dest_dir=out_dir,
             )
 
-        def _basic_export_fx(self):
+        def _basic_export_fx(self, prompt_dir: bool = False):
             r = self._selected_basic_item()
             if not r or r.get("is_folder") or r["cat"] not in ("characters", "maps"):
                 return
-            out = QFileDialog.getExistingDirectory(self, "Select FX Destination", str(cfg.FINAL_ROOT))
-            if not out:
+            out_dir = self._resolve_basic_export_dir("Select FX Destination", prompt_dir=prompt_dir)
+            if out_dir is None:
                 return
-            out_dir = Path(out)
-            cfg.record_export_dir(out_dir)
             cat = r["cat"]
+            item_id = r["id"]
+            item_name = r["name"]
+            glb_p = catalog.find_exported_glb(item_id, [out_dir, *cfg.get_export_search_roots()])
+            target_dir = glb_p.parent if glb_p is not None else (out_dir / item_id)
             if cat == "characters":
-                glb_p = catalog.find_exported_glb(r["id"], [out_dir, *cfg.get_export_search_roots()])
-                char_dir = glb_p.parent if glb_p is not None else (out_dir / r["id"])
-                self._run_basic_export(
-                    f"Exporting Character FX: {r['name']}",
+                self._enqueue_export(
+                    f"Export Character FX: {item_name}",
                     lambda cb: export_character_effects(
-                        r["id"], char_dir, game_root=self.game_root, out_root=out_dir, log_cb=cb,
+                        item_id, target_dir, game_root=self.game_root, out_root=out_dir, log_cb=cb,
                     ),
+                    category=cat, dest_dir=out_dir,
                 )
             else:
-                glb_p = catalog.find_exported_glb(r["id"], [out_dir, *cfg.get_export_search_roots()])
-                map_dir = glb_p.parent if glb_p is not None else (out_dir / r["id"])
-                self._run_basic_export(
-                    f"Exporting Scene FX: {r['name']}",
+                self._enqueue_export(
+                    f"Export Scene FX: {item_name}",
                     lambda cb: export_scene_effects(
-                        r["id"], map_dir, game_root=self.game_root, out_root=out_dir, log_cb=cb,
+                        item_id, target_dir, game_root=self.game_root, out_root=out_dir, log_cb=cb,
                     ),
+                    category=cat, dest_dir=out_dir,
                 )
+
+        def _show_basic_tree_context_menu(self, pos):
+            sel_items = self._selected_basic_items()
+            cur = self._selected_basic_item()
+            menu = QMenu(self)
+            if len(sel_items) > 1:
+                menu.addAction(f"Queue Selected ({len(sel_items)})", lambda: self._basic_export_primary(prompt_dir=False))
+                menu.addAction(f"Export Selected ({len(sel_items)}) To...", lambda: self._basic_export_primary(prompt_dir=True))
+            elif cur and cur.get("is_group_container") and len(cur.get("family_member_ids") or ()) > 1:
+                menu.addAction(
+                    f"Queue Entire Family ({len(cur['family_member_ids'])} models)",
+                    lambda: self._basic_export_group(prompt_dir=False),
+                )
+            elif cur and not cur.get("is_folder"):
+                cat = cur["cat"]
+                menu.addAction("Queue Export", lambda: self._basic_export_primary(prompt_dir=False))
+                menu.addAction("Export To Folder...", lambda: self._basic_export_primary(prompt_dir=True))
+                if cat in ("characters", "bangboo", "monsters", "npcs", "maps"):
+                    lbl2 = "Queue Map Lights" if cat == "maps" else "Queue Animations Only"
+                    menu.addAction(lbl2, lambda: self._basic_export_secondary(prompt_dir=False))
+                if cat == "characters" and len(cur.get("family_member_ids") or ()) > 1:
+                    menu.addAction("Queue Entire Family", lambda: self._basic_export_group(prompt_dir=False))
+                if cat in ("characters", "maps"):
+                    menu.addAction("Queue FX", lambda: self._basic_export_fx(prompt_dir=False))
+                if cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps", "vfx"):
+                    menu.addSeparator()
+                    menu.addAction("Preview in 3D Viewer", self._basic_view_in_3d)
+                glb_p = catalog.find_exported_glb(cur["id"], cfg.get_export_search_roots())
+                if glb_p is not None and glb_p.parent.exists():
+                    menu.addAction("Open Exported Folder", lambda p=glb_p.parent: self._open_path_in_os(p))
+                if cat == "audio":
+                    menu.addSeparator()
+                    menu.addAction("Build / Refresh Audio Map (.ozam)", self.rebuild_audio_map)
+                menu.addSeparator()
+                menu.addAction("Inspect in Advanced Mode", self._basic_inspect_in_advanced)
+                menu.addAction("Copy Identifier", lambda txt=cur["id"]: QApplication.clipboard().setText(str(txt)))
+            if not menu.isEmpty():
+                menu.exec(self.basic_tree.viewport().mapToGlobal(pos))
 
         def _refresh_current_view(self):
             self._refresh_version_badge()
@@ -5458,8 +6160,22 @@ def launch_gui(root_path: Path):
             dlg.exec()
 
         def closeEvent(self, event):
+            counts = self.task_queue.counts() if hasattr(self, "task_queue") else {"active": 0}
+            if counts.get("active", 0) > 0 and not self._closing_app:
+                reply = QMessageBox.question(
+                    self,
+                    "Exports in Progress",
+                    f"{counts['active']} queued/running export task(s) are still active.\n\nCancel active tasks and exit OpenZenless?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if reply != QMessageBox.Yes:
+                    event.ignore()
+                    return
             self._closing_app = True
             cancel_active_exports()
+            if hasattr(self, "task_queue"):
+                self.task_queue.shutdown(wait_timeout=3.0)
             for w in list(self.workers):
                 _retire_thread(w, wait_ms=2500)
             if hasattr(self, "viewer_widget"):
