@@ -11,6 +11,7 @@ from openzenless.audio_map import (
     OpenZenlessAudioMap,
     build_audio_map_from_records,
     ext_hash_hex,
+    index_local_voice_lines,
     load_ozam,
     parse_bnk_hirc,
     parse_voicedata_text,
@@ -167,6 +168,53 @@ class AudioMapTests(unittest.TestCase):
         self.assertEqual(parsed["actions"][act_id], cntr_id)
         self.assertEqual(parsed["sounds"][snd_id], (wem_id, cntr_id))
         self.assertIn(wem_id, parsed["didx"])
+
+    def test_index_local_voice_lines_multi_lang(self):
+        rel = r"Ex\VO_GalGame\Ver3_4\VO_Sunbringer\Gal_001"
+        fid_en = int(ext_hash_hex(rel, "English(EN)"), 16)
+        fid_jp = int(ext_hash_hex(rel, "Japanese(JP)"), 16)
+        amap = OpenZenlessAudioMap(
+            paths=[rel],
+            ext_keys={
+                fid_en: (0, 1),
+                fid_jp: (0, 2),
+            },
+            languages=WWISE_LANGUAGES,
+        )
+
+        def _make_ext_pck(fid: int, payload: bytes) -> tuple[bytes, int]:
+            lang_map = b"\x00\x00\x00\x00"
+            ext_tbl = struct.pack("<I", 1) + struct.pack("<QIIII", fid, 1, len(payload), 128, 0)
+            hdr_size = 24 + len(lang_map) + len(ext_tbl)
+            buf = bytearray(128 + len(payload))
+            buf[:28] = b"AKPK" + struct.pack("<IIIIII", hdr_size, 1, len(lang_map), 0, 0, len(ext_tbl))
+            pos = 28
+            buf[pos : pos + len(lang_map)] = lang_map
+            pos += len(lang_map)
+            buf[pos : pos + len(ext_tbl)] = ext_tbl
+            buf[128 : 128 + len(payload)] = payload
+            return bytes(buf), 128
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pck_en = root / "Audio" / "English(EN)" / "Voice.pck"
+            pck_jp = root / "Audio" / "Japanese(JP)" / "Voice.pck"
+            pck_en.parent.mkdir(parents=True, exist_ok=True)
+            pck_jp.parent.mkdir(parents=True, exist_ok=True)
+            raw_en, off_en = _make_ext_pck(fid_en, b"RIFF_EN_DATA")
+            raw_jp, off_jp = _make_ext_pck(fid_jp, b"RIFF_JP_DATA_LONGER")
+            pck_en.write_bytes(raw_en)
+            pck_jp.write_bytes(raw_jp)
+
+            rows = index_local_voice_lines(root, amap)
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row["rel_path"], rel)
+            self.assertEqual(row["stem"], "Gal_001")
+            self.assertEqual(row["folder"], "Ex/VO_GalGame/Ver3_4/VO_Sunbringer")
+            self.assertEqual(set(row["langs"].keys()), {"EN", "JP"})
+            self.assertEqual(row["langs"]["EN"], (str(pck_en), off_en, 12, f"{fid_en:016x}"))
+            self.assertEqual(row["langs"]["JP"], (str(pck_jp), off_jp, 19, f"{fid_jp:016x}"))
 
 
 if __name__ == "__main__":

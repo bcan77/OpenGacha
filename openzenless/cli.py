@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import __version__, audio_map, config as cfg, error_reporting
+from . import __version__, audio_map, config as cfg, diff, error_reporting, telemetry, updater
 cfg.configure_gpu_env()
 from .adb_import import (
     detect_remote_files_dir,
@@ -143,6 +143,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_amap.add_argument("--out", type=Path, default=None, help="Output .ozam path (defaults to cache/asset_map/oz_audio_map.ozam)")
     p_amap.add_argument("--no-hirc", action="store_true", help="Skip SoundBank HIRC 32-bit WEM event scan")
     p_amap.add_argument("--stats", action="store_true", help="Print existing Audio Map statistics without rebuilding")
+
+    p_diff = sub.add_parser("diff", help="Compare two Res.dat manifests and map newly added assets")
+    p_diff.add_argument("--old", type=Path, required=True, help="Baseline older Res.dat file")
+    p_diff.add_argument("--new", type=Path, required=True, help="Newer Res.dat file")
+    p_diff.add_argument("--limit", type=int, default=20, help="Max items shown per category (0 = all)")
+    p_diff.add_argument("--json", action="store_true", help="Print structured JSON output")
+
+    p_upd = sub.add_parser("check-update", help="Check GitHub Releases for a newer version of OpenZenless")
+    p_upd.add_argument("--prerelease", action="store_true", help="Include pre-release tags when checking GitHub Releases")
+    p_upd.add_argument("--json", action="store_true", help="Print structured JSON output")
+
+    p_tel = sub.add_parser("telemetry", help="Inspect or configure the anonymous Daily Active Users counter")
+    p_tel.add_argument("--status", action="store_true", help="Print current daily counter configuration and last ping date")
+    p_tel.add_argument("--enable", action="store_true", help="Enable the anonymous daily active user counter")
+    p_tel.add_argument("--disable", action="store_true", help="Disable the anonymous daily active user counter")
+    p_tel.add_argument("--ping", action="store_true", help="Send a test daily active user ping immediately")
+    p_tel.add_argument("--json", action="store_true", help="Print structured JSON output")
 
     p_exp = sub.add_parser(
         "export",
@@ -477,6 +494,106 @@ def main(argv: list[str] | None = None) -> int:
         )
         invalidate_index_cache()
         print(json.dumps(m.stats(), indent=2))
+        return 0
+
+    if cmd == "diff":
+        if not args.old.is_file():
+            print(f"Old Res.dat not found: {args.old}", file=sys.stderr)
+            return 1
+        if not args.new.is_file():
+            print(f"New Res.dat not found: {args.new}", file=sys.stderr)
+            return 1
+        report = diff.diff_res_dat_files(args.old, args.new)
+        mapped = diff.map_blocks_to_catalog_assets(
+            report["added_blocks"],
+            added_asset_hashes=report.get("added_asset_hashes"),
+            added_bundle_hashes=report.get("added_bundle_hashes"),
+            shared_blocks_count=report.get("shared_blocks_count"),
+        )
+        if args.json:
+            json_diff = {k: v for k, v in report.items() if k not in ("added_asset_hashes", "added_bundle_hashes")}
+            print(json.dumps({"diff": json_diff, "added_assets": mapped}, indent=2))
+            return 0
+        os_st, ns_st = report["old_stats"], report["new_stats"]
+        print(f"Old Res.dat : {args.old} (stride={os_st['bundle_stride']}, assets={os_st['n_assets']:,}, blocks={os_st['n_blocks']:,})")
+        print(f"New Res.dat : {args.new} (stride={ns_st['bundle_stride']}, assets={ns_st['n_assets']:,}, blocks={ns_st['n_blocks']:,})")
+        print(
+            f"Delta       : +{len(report['added_blocks']):,} / -{len(report['removed_blocks']):,} .blk | "
+            f"+{report['added_asset_hashes_count']:,} / -{report['removed_asset_hashes_count']:,} asset hashes | "
+            f"+{report['added_bundle_hashes_count']:,} / -{report['removed_bundle_hashes_count']:,} bundles"
+        )
+        lim = int(args.limit or 0)
+        for label, key in (
+            ("Characters", "characters"),
+            ("Maps", "maps"),
+            ("Monsters", "monsters"),
+            ("NPCs", "npcs"),
+            ("Weapons", "weapons"),
+            ("Props", "props"),
+            ("Spine Rigs", "spine"),
+            ("UI Sprites", "ui_sprites"),
+        ):
+            rows = mapped.get(key) or []
+            if rows:
+                shown = rows if lim <= 0 else rows[:lim]
+                names = ", ".join(r.get("label") or r["id"] for r in shown)
+                extra = f" ... (+{len(rows) - len(shown)} more)" if len(rows) > len(shown) else ""
+                print(f"  {label:14s} ({len(rows):3d}): {names}{extra}")
+        unm = mapped.get("unmapped_blocks") or []
+        print(f"  Unmapped .blk ({len(unm):4d})")
+        return 0
+
+    if cmd == "check-update":
+        res = updater.check_for_updates(
+            current_version=__version__,
+            force=True,
+            include_prereleases=bool(args.prerelease),
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("status") != "error" else 1
+        st = res.get("status")
+        if st == "update_available":
+            print(f"Update available: OpenZenless v{res['latest_version']} (installed: v{res['current_version']})")
+            print(f"Release : {res.get('release_url')}")
+            asset = res.get("asset")
+            if isinstance(asset, dict):
+                print(f"Download: {asset.get('name')} -> {asset.get('download_url')}")
+            return 0
+        if st == "error":
+            print(f"Update check failed: {res.get('error')}", file=sys.stderr)
+            return 1
+        print(f"OpenZenless v{res['current_version']} is up to date (latest: v{res['latest_version']}).")
+        return 0
+
+    if cmd == "telemetry":
+        if args.enable and args.disable:
+            print("Specify only one of --enable or --disable", file=sys.stderr)
+            return 2
+        if args.enable:
+            cfg.set_daily_counter_enabled(True)
+        elif args.disable:
+            cfg.set_daily_counter_enabled(False)
+        ping_res = None
+        if args.ping:
+            ping_res = telemetry.send_daily_active_ping(app_version=__version__, force=True)
+        info = {
+            "enabled": cfg.is_daily_counter_enabled(),
+            "endpoint": cfg.get_dau_endpoint(),
+            "last_ping_day": cfg.get_last_dau_ping_day(),
+            "ping_result": ping_res,
+        }
+        if args.json:
+            print(json.dumps(info, indent=2))
+        else:
+            state_txt = "enabled" if info["enabled"] else "disabled"
+            print(f"Daily Active Users counter: {state_txt}")
+            print(f"Endpoint                  : {info['endpoint'] or '(unconfigured)'}")
+            print(f"Last UTC ping day         : {info['last_ping_day'] or 'never'}")
+            if ping_res is not None:
+                print(f"Ping result               : {ping_res}")
+        if ping_res is not None and ping_res.get("status") == "error":
+            return 1
         return 0
 
     if cmd == "export":

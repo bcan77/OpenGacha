@@ -2506,6 +2506,50 @@ def export_audio_entries(
     return 0
 
 
+def decode_single_pck_wem_to_wav(
+    pck_path: Path,
+    offset: int,
+    size: int,
+    cache_key: str,
+) -> Path:
+    """Extract a single `.wem` slice from a `.pck` archive and decode to `.wav` for instant preview."""
+    pck = Path(pck_path)
+    if not pck.is_file():
+        raise FileNotFoundError(f"Audio archive not found: {pck}")
+    safe_key = re.sub(r"[^A-Za-z0-9._-]+", "_", str(cache_key or "clip")).strip("._") or "clip"
+    preview_dir = cfg.CACHE_DIR / "audio_preview"
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    wav_path = preview_dir / f"{safe_key}.wav"
+    if wav_path.is_file() and wav_path.stat().st_size > 44:
+        return wav_path
+
+    if not _ensure_audio_tools(False, True):
+        raise RuntimeError(
+            "vgmstream-cli is not installed (Tools & Dependencies -> Install vgmstream)."
+        )
+
+    wem_path = preview_dir / f"{safe_key}.wem"
+    with pck.open("rb") as src:
+        src.seek(max(0, int(offset)))
+        raw = src.read(max(0, int(size)))
+    if not raw:
+        raise ValueError(f"Empty audio slice in {pck.name} at offset {offset}")
+    wem_path.write_bytes(raw)
+    proc = subprocess.run(
+        [str(cfg.VGMSTREAM_CLI), "-o", str(wav_path), str(wem_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **cfg.subprocess_no_window_kwargs(),
+    )
+    wem_path.unlink(missing_ok=True)
+    if proc.returncode != 0 or not wav_path.is_file():
+        err_tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-400:]
+        raise RuntimeError(f"vgmstream failed ({proc.returncode}): {err_tail}")
+    return wav_path
+
+
 def export_full_game(
     game_root: Path,
     out_dir: Path,

@@ -9,7 +9,7 @@ import sys
 import threading
 from pathlib import Path
 
-from . import __version__, audio_map, catalog, cdn_downloader, config as cfg, error_reporting, portraits, vfx
+from . import __version__, audio_map, catalog, cdn_downloader, config as cfg, diff, error_reporting, portraits, telemetry, updater, vfx
 from .task_queue import TaskQueueEngine
 from .adb_import import (
     adb_connect_wireless,
@@ -29,6 +29,7 @@ from .exporters import (
     cancel_active_exports,
     collect_entry_required_blks,
     collect_map_required_blks,
+    decode_single_pck_wem_to_wav,
     export_audio_entries,
     export_audio_pck,
     export_blk_asset_types,
@@ -91,7 +92,7 @@ def launch_gui(root_path: Path):
         QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
         QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
         QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
-        QProgressBar, QPushButton, QSizePolicy, QSpinBox, QSplitter, QStackedWidget,
+        QProgressBar, QPushButton, QSizePolicy, QSlider, QSpinBox, QSplitter, QStackedWidget,
         QStatusBar, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser,
         QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
     )
@@ -2371,6 +2372,241 @@ def launch_gui(root_path: Path):
     class _QueueSignals(QObject):
         event_received = Signal(str, object)
 
+    class _AudioPreviewSignals(QObject):
+        decoded = Signal(int, str, str)
+
+    class _UpdateCheckSignals(QObject):
+        result_ready = Signal(dict, bool)
+
+    class UpdateAvailableDialog(QDialog):
+        def __init__(self, info: dict, parent=None):
+            super().__init__(parent)
+            self.info = dict(info or {})
+            self.setWindowTitle("OpenZenless Update Available")
+            self.resize(580, 440)
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(16, 14, 16, 14)
+            lay.setSpacing(10)
+
+            latest = str(self.info.get("latest_version") or "?")
+            cur = str(self.info.get("current_version") or __version__)
+            pub = str(self.info.get("published_at") or "")[:10]
+            hdr = QLabel(f"OpenZenless v{latest} is available!")
+            hdr.setStyleSheet("font-size: 16px; font-weight: 700; color: #f59e0b;")
+            lay.addWidget(hdr)
+
+            sub_txt = f"Installed: v{cur}  •  Latest: v{latest}"
+            if pub:
+                sub_txt += f"  •  Released: {pub}"
+            sub = QLabel(sub_txt)
+            sub.setStyleSheet("color: #94a3b8; font-size: 12px;")
+            lay.addWidget(sub)
+
+            asset = self.info.get("asset")
+            if isinstance(asset, dict) and asset.get("name"):
+                sz_s = f" ({human_size(asset['size'])})" if asset.get("size") else ""
+                albl = QLabel(f"Recommended download for this OS: {asset['name']}{sz_s}")
+                albl.setStyleSheet("color: #7dd3fc; font-size: 12px; font-weight: 600;")
+                lay.addWidget(albl)
+
+            notes_view = QTextBrowser()
+            notes_view.setOpenExternalLinks(True)
+            notes = str(self.info.get("release_notes") or "").strip()
+            if notes:
+                notes_view.setMarkdown(notes)
+            else:
+                notes_view.setPlainText("No release notes provided.")
+            lay.addWidget(notes_view, 1)
+
+            foot = QHBoxLayout()
+            dl_url = asset.get("download_url") if isinstance(asset, dict) else ""
+            if dl_url:
+                btn_dl = QPushButton(f"Download {asset.get('name', 'Release')}")
+                btn_dl.setObjectName("primaryBtn")
+                btn_dl.clicked.connect(lambda _=False, u=dl_url: QDesktopServices.openUrl(QUrl(u)))
+                foot.addWidget(btn_dl)
+            rel_url = str(self.info.get("release_url") or cfg.GITHUB_RELEASES_URL)
+            btn_rel = QPushButton("View on GitHub")
+            btn_rel.clicked.connect(lambda _=False, u=rel_url: QDesktopServices.openUrl(QUrl(u)))
+            foot.addWidget(btn_rel)
+            foot.addStretch()
+            btn_skip = QPushButton("Skip This Version")
+            btn_skip.clicked.connect(self._skip_version)
+            foot.addWidget(btn_skip)
+            btn_later = QPushButton("Later")
+            btn_later.clicked.connect(self.accept)
+            foot.addWidget(btn_later)
+            lay.addLayout(foot)
+
+        def _skip_version(self):
+            ver = str(self.info.get("latest_version") or "").strip()
+            if ver:
+                cfg.set_skipped_update_version(ver)
+            self.reject()
+
+    class PatchDiffDialog(QDialog):
+        def __init__(self, parent_win):
+            super().__init__(parent_win)
+            self.parent_win = parent_win
+            self.setWindowTitle("Patch Diff / What's New")
+            self.resize(840, 620)
+            self._last_report: dict | None = None
+            self._last_mapped: dict | None = None
+
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(14, 14, 14, 14)
+            lay.setSpacing(10)
+
+            form = QFormLayout()
+            form.setSpacing(6)
+            cached = diff.discover_cached_res_dats()
+            old_row = QHBoxLayout()
+            self.old_edit = QLineEdit(str(cached[1]) if len(cached) >= 2 else "")
+            self.old_edit.setPlaceholderText("Path to older Res.dat (e.g. nap_res_global_3.3.0.dat)")
+            btn_old = QPushButton("Browse...")
+            btn_old.clicked.connect(lambda: self._browse_dat(self.old_edit, "Select Older Baseline Res.dat"))
+            old_row.addWidget(self.old_edit, 1)
+            old_row.addWidget(btn_old)
+            form.addRow("Old Res.dat:", old_row)
+
+            new_row = QHBoxLayout()
+            self.new_edit = QLineEdit(str(cached[0]) if cached else "")
+            self.new_edit.setPlaceholderText("Path to newer Res.dat (e.g. local_res.dat)")
+            btn_new = QPushButton("Browse...")
+            btn_new.clicked.connect(lambda: self._browse_dat(self.new_edit, "Select Newer Target Res.dat"))
+            new_row.addWidget(self.new_edit, 1)
+            new_row.addWidget(btn_new)
+            form.addRow("New Res.dat:", new_row)
+            lay.addLayout(form)
+
+            act_row = QHBoxLayout()
+            self.btn_compare = QPushButton("Compare Manifests")
+            self.btn_compare.setObjectName("primaryBtn")
+            self.btn_compare.clicked.connect(self._run_compare)
+            self.summary_lbl = QLabel("Choose two Res.dat files (3.3 / 3.4+) and click Compare.")
+            self.summary_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            self.summary_lbl.setWordWrap(True)
+            act_row.addWidget(self.btn_compare)
+            act_row.addWidget(self.summary_lbl, 1)
+            lay.addLayout(act_row)
+
+            self.diff_tree = QTreeWidget()
+            self.diff_tree.setHeaderLabels(["Asset / Group", "Category", "Matched .blk"])
+            self.diff_tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+            self.diff_tree.setAlternatingRowColors(True)
+            hdr = self.diff_tree.header()
+            hdr.setSectionResizeMode(0, QHeaderView.Stretch)
+            hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+            hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+            lay.addWidget(self.diff_tree, 1)
+
+            foot = QHBoxLayout()
+            self.btn_queue_sel = QPushButton("Queue Selected Assets")
+            self.btn_queue_sel.setObjectName("primaryBtn")
+            self.btn_queue_sel.setEnabled(False)
+            self.btn_queue_sel.clicked.connect(self._queue_selected)
+            btn_close = QPushButton("Close")
+            btn_close.clicked.connect(self.accept)
+            foot.addWidget(self.btn_queue_sel)
+            foot.addStretch()
+            foot.addWidget(btn_close)
+            lay.addLayout(foot)
+
+            if self.old_edit.text().strip() and self.new_edit.text().strip():
+                self._run_compare()
+
+        def _browse_dat(self, edit: QLineEdit, title: str):
+            start = edit.text().strip() or str(cfg.CACHE_DIR / "cdn_manifests")
+            p, _ = QFileDialog.getOpenFileName(self, title, start, "Res.dat (*.dat);;All Files (*)")
+            if p:
+                edit.setText(p)
+
+        def _run_compare(self):
+            old_p = Path(self.old_edit.text().strip())
+            new_p = Path(self.new_edit.text().strip())
+            if not old_p.is_file() or not new_p.is_file():
+                self.summary_lbl.setText("Both Old and New Res.dat paths must exist on disk.")
+                return
+            try:
+                report = diff.diff_res_dat_files(old_p, new_p)
+                mapped = diff.map_blocks_to_catalog_assets(
+                    report["added_blocks"],
+                    added_asset_hashes=report.get("added_asset_hashes"),
+                    added_bundle_hashes=report.get("added_bundle_hashes"),
+                    shared_blocks_count=report.get("shared_blocks_count"),
+                )
+            except Exception as exc:
+                self.summary_lbl.setText(f"Diff failed: {exc}")
+                return
+            self._last_report = report
+            self._last_mapped = mapped
+            self.diff_tree.clear()
+            buckets = [
+                ("Characters & Bangboo", "characters"),
+                ("Maps / Scenes", "maps"),
+                ("Monsters & Bosses", "monsters"),
+                ("NPCs", "npcs"),
+                ("Weapons", "weapons"),
+                ("Props", "props"),
+                ("Spine 2D Rigs", "spine"),
+                ("UI Sprite Packs", "ui_sprites"),
+            ]
+            total_mapped = 0
+            for grp_label, key in buckets:
+                rows = mapped.get(key) or []
+                if not rows:
+                    continue
+                total_mapped += len(rows)
+                grp_node = QTreeWidgetItem([f"{grp_label} ({len(rows)})", key, ""])
+                for row in rows:
+                    rid = str(row.get("id") or "")
+                    rlbl = str(row.get("label") or rid)
+                    blks = ", ".join((row.get("matched_blocks") or ())[:3])
+                    child = QTreeWidgetItem([rlbl, key, blks])
+                    child.setData(0, Qt.UserRole, {"cat": key, "id": rid, "name": rlbl, "src": row})
+                    grp_node.addChild(child)
+                self.diff_tree.addTopLevelItem(grp_node)
+                grp_node.setExpanded(True)
+
+            unmapped = mapped.get("unmapped_blocks") or []
+            if unmapped:
+                unm_node = QTreeWidgetItem([f"Unmapped .blk ({len(unmapped)})", "blk", ""])
+                for bn in unmapped[:300]:
+                    unm_node.addChild(QTreeWidgetItem([bn, "blk", bn]))
+                self.diff_tree.addTopLevelItem(unm_node)
+
+            self.summary_lbl.setText(
+                f"Matched {total_mapped} new catalog asset(s) • "
+                f"+{report['added_asset_hashes_count']:,} / -{report['removed_asset_hashes_count']:,} asset hashes • "
+                f"+{len(report['added_blocks']):,} / -{len(report['removed_blocks']):,} .blk"
+            )
+            self.btn_queue_sel.setEnabled(total_mapped > 0)
+
+        def _queue_selected(self):
+            items: list[dict] = []
+            seen: set[tuple[str, str]] = set()
+            for it in self.diff_tree.selectedItems():
+                data = it.data(0, Qt.UserRole)
+                if not isinstance(data, dict):
+                    for ci in range(it.childCount()):
+                        cdata = it.child(ci).data(0, Qt.UserRole)
+                        if isinstance(cdata, dict):
+                            k = (cdata["cat"], cdata["id"])
+                            if k not in seen:
+                                seen.add(k)
+                                items.append(cdata)
+                    continue
+                k = (data["cat"], data["id"])
+                if k not in seen:
+                    seen.add(k)
+                    items.append(data)
+            if not items:
+                self.parent_win.toast_banner.show_toast("Select one or more mapped items to queue.", kind="warn")
+                return
+            queued = self.parent_win._enqueue_diff_assets(items)
+            if queued:
+                self.parent_win.toast_banner.show_toast(f"Queued {queued} new patch asset(s).", kind="success")
+
     class _ToastBanner(QFrame):
         def __init__(self, parent=None):
             super().__init__(parent)
@@ -2425,6 +2661,8 @@ def launch_gui(root_path: Path):
     class BlkExplorerWindow(QMainWindow):
         _ErrorReportDialog = ErrorReportDialog
         _CrashReportsDialog = CrashReportsDialog
+        _PatchDiffDialog = PatchDiffDialog
+        _UpdateAvailableDialog = UpdateAvailableDialog
         def __init__(self, initial_root: Path):
             super().__init__()
             self.setWindowTitle("OpenZenless — ZZZ Proprietary File Explorer")
@@ -2452,6 +2690,20 @@ def launch_gui(root_path: Path):
             self.media_index = load_oz_media_index()
             self.texture_sections = load_texture_sections()
             self.audio_groups_cache: list[dict] | None = None
+            self.audio_voices_cache: list[dict] | None = None
+            self._favorites: set[str] = cfg.get_favorites()
+            self._active_voice_lang: str = ""
+            self._active_voice_id: str = ""
+            self._active_voice_wav: str = ""
+            self._active_voice_wav_key: tuple[str, str] | None = None
+            self._media_player = None
+            self._audio_output = None
+            self._audio_decode_id: int = 0
+            self._audio_sigs = _AudioPreviewSignals(self)
+            self._audio_sigs.decoded.connect(self._on_voice_decoded, Qt.QueuedConnection)
+            self._latest_update_info: dict | None = None
+            self._update_sigs = _UpdateCheckSignals(self)
+            self._update_sigs.result_ready.connect(self._on_update_check_result, Qt.QueuedConnection)
             self.basic_all_items: list[dict] = []
 
             self.portrait_store = portraits.get_portrait_store()
@@ -2484,6 +2736,8 @@ def launch_gui(root_path: Path):
             self.portrait_store.refresh_catalog_async(on_ready=self.portrait_sigs.catalog_ready.emit)
             if self.files_root.exists():
                 self.open_directory(self.files_root)
+            if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                QTimer.singleShot(1500, self._run_startup_background_checks)
 
         def _load_stage_blocks(self) -> dict[str, list[str]]:
             return load_stage_index()
@@ -2580,6 +2834,9 @@ def launch_gui(root_path: Path):
             self.act_build_audio_map = QAction("Build / Refresh Audio Map (.ozam)...", self)
             self.act_build_audio_map.triggered.connect(self.rebuild_audio_map)
             more_menu.addAction(self.act_build_audio_map)
+            self.act_patch_diff = QAction("Patch Diff / What's New...", self)
+            self.act_patch_diff.triggered.connect(self.show_patch_diff_dialog)
+            more_menu.addAction(self.act_patch_diff)
             self.act_tools = QAction("Tools && Dependencies...", self)
             self.act_tools.triggered.connect(self.show_version_dialog)
             more_menu.addAction(self.act_tools)
@@ -2594,6 +2851,16 @@ def launch_gui(root_path: Path):
             self.act_docs.triggered.connect(self.show_docs_dialog)
             more_menu.addAction(self.act_docs)
             more_menu.addSeparator()
+            self.act_auto_update = QAction("Auto Check for Updates", self)
+            self.act_auto_update.setCheckable(True)
+            self.act_auto_update.setChecked(cfg.is_auto_update_check_enabled())
+            self.act_auto_update.toggled.connect(self._toggle_auto_update_check)
+            more_menu.addAction(self.act_auto_update)
+            self.act_daily_counter = QAction("Anonymous Daily User Counter", self)
+            self.act_daily_counter.setCheckable(True)
+            self.act_daily_counter.setChecked(cfg.is_daily_counter_enabled())
+            self.act_daily_counter.toggled.connect(self._toggle_daily_counter)
+            more_menu.addAction(self.act_daily_counter)
             self.act_auto_error_report = QAction("Auto Error Reporting", self)
             self.act_auto_error_report.setCheckable(True)
             self.act_auto_error_report.setChecked(cfg.is_auto_error_reporting_enabled())
@@ -2603,6 +2870,9 @@ def launch_gui(root_path: Path):
             self.act_crash_reports.triggered.connect(self.show_crash_reports_dialog)
             more_menu.addAction(self.act_crash_reports)
             more_menu.addSeparator()
+            self.act_check_updates = QAction("Check for Updates...", self)
+            self.act_check_updates.triggered.connect(self.check_for_updates_manual)
+            more_menu.addAction(self.act_check_updates)
             self.act_about = QAction("About OpenZenless", self)
             self.act_about.triggered.connect(self.show_about_dialog)
             more_menu.addAction(self.act_about)
@@ -3171,6 +3441,7 @@ def launch_gui(root_path: Path):
                     if cat == "audio_map":
                         invalidate_index_cache()
                         self.audio_groups_cache = None
+                        self.audio_voices_cache = None
                     elif payload.get("status") == "done":
                         self.curated_maps = load_curated_map_index()
                 if payload.get("status") == "done":
@@ -3275,6 +3546,276 @@ def launch_gui(root_path: Path):
                 open_drawer=True,
             )
 
+        def show_patch_diff_dialog(self):
+            """Open the Patch Diff / What's New dialog."""
+            dlg = PatchDiffDialog(self)
+            dlg.exec()
+
+        def _enqueue_diff_assets(self, items: list[dict]) -> int:
+            """Convert mapped Patch Diff entries into export queue tasks and return count queued."""
+            if not items:
+                return 0
+            out_dir = cfg.get_default_export_dir()
+            cfg.record_export_dir(out_dir)
+            export_shaders = self.chk_basic_shaders.isChecked() if hasattr(self, "chk_basic_shaders") else False
+            toon_blend = self.chk_basic_toon_blend.isChecked() if hasattr(self, "chk_basic_toon_blend") else True
+            extract_bnk = self.chk_basic_bnk.isChecked() if hasattr(self, "chk_basic_bnk") else True
+
+            task_rows: list[dict] = []
+            for item in items:
+                cat = str(item.get("cat") or "")
+                rid = str(item.get("id") or "")
+                name = str(item.get("name") or rid)
+                src = item.get("src") if isinstance(item.get("src"), dict) else {}
+                if not rid:
+                    continue
+                if cat in ("characters", "maps", "monsters", "npcs"):
+                    task_rows.append({"cat": cat, "id": rid, "name": name})
+                elif cat in ("weapons", "props"):
+                    task_rows.append({
+                        "cat": "weapons",
+                        "id": rid,
+                        "name": name,
+                        "category_src": src.get("category_src") or cat,
+                    })
+                elif cat == "spine":
+                    task_rows.append({"cat": "media2d", "subkind": "spine", "id": rid, "name": name})
+                elif cat == "ui_sprites":
+                    task_rows.append({"cat": "media2d", "subkind": "sprite_pack", "id": rid, "name": name})
+
+            for idx, r in enumerate(task_rows):
+                title, fn = self._make_basic_primary_task(
+                    r,
+                    out_dir,
+                    export_shaders=export_shaders,
+                    toon_blend=toon_blend,
+                    extract_bnk=extract_bnk,
+                )
+                self._enqueue_export(
+                    title,
+                    fn,
+                    category=r["cat"],
+                    dest_dir=out_dir,
+                    open_drawer=(idx == len(task_rows) - 1),
+                )
+            return len(task_rows)
+
+        def _is_row_favorite(self, row_d: dict | None) -> bool:
+            if not isinstance(row_d, dict) or row_d.get("is_folder"):
+                return False
+            cat = str(row_d.get("cat") or "").strip()
+            rid = str(row_d.get("id") or "").strip()
+            if not cat or not rid:
+                return False
+            return cfg.favorite_key(cat, rid) in self._favorites
+
+        def _update_fav_button(self, r: dict | None):
+            if not hasattr(self, "btn_basic_fav"):
+                return
+            can_fav = bool(isinstance(r, dict) and not r.get("is_folder") and r.get("id"))
+            self.btn_basic_fav.setEnabled(can_fav)
+            is_fav = can_fav and self._is_row_favorite(r)
+            self.btn_basic_fav.setText("★ Favorited" if is_fav else "☆ Favorite")
+
+        def _refresh_tree_fav_labels(self):
+            def _walk(item: QTreeWidgetItem):
+                row_d = item.data(0, Qt.UserRole)
+                if isinstance(row_d, dict) and not row_d.get("is_folder"):
+                    base = str(row_d.get("name") or "")
+                    item.setText(0, f"★ {base}" if self._is_row_favorite(row_d) else base)
+                for i in range(item.childCount()):
+                    _walk(item.child(i))
+
+            for i in range(self.basic_tree.topLevelItemCount()):
+                _walk(self.basic_tree.topLevelItem(i))
+
+        def _toggle_selected_favorite(self):
+            r = self._selected_basic_item()
+            if not r or r.get("is_folder") or not r.get("id"):
+                return
+            now_fav = cfg.toggle_favorite(r["cat"], r["id"])
+            self._favorites = cfg.get_favorites()
+            if hasattr(self, "btn_basic_fav_only") and self.btn_basic_fav_only.isChecked() and not now_fav:
+                self._filter_basic_items()
+                return
+            self._refresh_tree_fav_labels()
+            self._update_fav_button(r)
+
+        @staticmethod
+        def _voice_row_dict(v: dict) -> dict:
+            langs = v.get("langs") or {}
+            order = [lg for lg in ("EN", "JP", "CN", "KR") if lg in langs]
+            for lg in sorted(langs):
+                if lg not in order:
+                    order.append(lg)
+            rel_path = str(v.get("rel_path") or "")
+            folder = str(v.get("folder") or "")
+            return {
+                "cat": "audio",
+                "subkind": "voice_line",
+                "kind_key": "voices",
+                "name": str(v.get("stem") or rel_path),
+                "status": " / ".join(order) if order else "—",
+                "id": rel_path,
+                "rel_path": rel_path,
+                "folder": folder,
+                "langs": langs,
+                "search_extra": f"{rel_path} {folder} {' '.join(order)}".lower(),
+            }
+
+        @staticmethod
+        def _fmt_audio_ms(ms: int) -> str:
+            sec = max(0, int(ms) // 1000)
+            return f"{sec // 60}:{sec % 60:02d}"
+
+        def _is_voice_playing(self) -> bool:
+            if self._media_player is None:
+                return False
+            try:
+                st = self._media_player.playbackState() if hasattr(self._media_player, "playbackState") else self._media_player.state()
+                val = int(st.value) if hasattr(st, "value") else int(st)
+                return val == 1
+            except Exception:
+                return False
+
+        def _stop_audio_preview(self):
+            self._audio_decode_id += 1
+            if self._media_player is not None:
+                try:
+                    self._media_player.stop()
+                except Exception:
+                    pass
+            if hasattr(self, "btn_audio_play"):
+                self.btn_audio_play.setEnabled(True)
+                self.btn_audio_play.setText("▶ Play")
+            if hasattr(self, "audio_seek_slider"):
+                self.audio_seek_slider.setRange(0, 0)
+                self.audio_seek_slider.setValue(0)
+            if hasattr(self, "audio_time_lbl"):
+                self.audio_time_lbl.setText("0:00 / 0:00")
+
+        def _ensure_media_player(self) -> bool:
+            if self._media_player is not None:
+                return True
+            try:
+                from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+            except Exception as exc:
+                self.audio_status_lbl.setText(f"Audio playback unavailable ({exc}); WAV cached on disk.")
+                return False
+            try:
+                player = QMediaPlayer(self)
+                out = QAudioOutput(self)
+                out.setVolume(0.85)
+                player.setAudioOutput(out)
+                player.positionChanged.connect(self._on_audio_position_changed)
+                player.durationChanged.connect(self._on_audio_duration_changed)
+                if hasattr(player, "playbackStateChanged"):
+                    player.playbackStateChanged.connect(self._on_audio_playback_state_changed)
+                elif hasattr(player, "stateChanged"):
+                    player.stateChanged.connect(self._on_audio_playback_state_changed)
+                self._audio_output = out
+                self._media_player = player
+                return True
+            except Exception as exc:
+                self.audio_status_lbl.setText(f"Audio output init failed: {exc}")
+                return False
+
+        def _select_voice_lang(self, lang: str):
+            r = self._selected_basic_item()
+            if not r or r.get("subkind") != "voice_line" or lang not in (r.get("langs") or {}):
+                return
+            was_playing = self._is_voice_playing()
+            self._active_voice_lang = lang
+            for lg, btn in self.voice_lang_btns.items():
+                btn.setChecked(lg == lang and btn.isEnabled())
+            self._stop_audio_preview()
+            self._active_voice_wav = ""
+            self._active_voice_wav_key = None
+            if was_playing:
+                self._toggle_voice_playback()
+            else:
+                self.audio_status_lbl.setText(f"Selected {lang} — click ▶ Play to preview")
+
+        def _toggle_voice_playback(self):
+            r = self._selected_basic_item()
+            if not r or r.get("subkind") != "voice_line":
+                return
+            langs = r.get("langs") or {}
+            lang = self._active_voice_lang if self._active_voice_lang in langs else next(iter(langs), "")
+            if not lang:
+                return
+            if self._is_voice_playing():
+                try:
+                    self._media_player.pause()
+                except Exception:
+                    self._stop_audio_preview()
+                return
+            key = (str(r.get("id") or ""), lang)
+            if self._active_voice_wav and self._active_voice_wav_key == key and Path(self._active_voice_wav).is_file():
+                if self._ensure_media_player():
+                    if self._media_player.source() != QUrl.fromLocalFile(self._active_voice_wav):
+                        self._media_player.setSource(QUrl.fromLocalFile(self._active_voice_wav))
+                    self._media_player.play()
+                return
+
+            spec = langs[lang]
+            pck_s, off, sz, stem_hex = spec[0], int(spec[1]), int(spec[2]), str(spec[3])
+            self._audio_decode_id += 1
+            req_id = self._audio_decode_id
+            self.btn_audio_play.setEnabled(False)
+            self.audio_status_lbl.setText(f"Decoding {lang} preview...")
+
+            def _worker():
+                try:
+                    wav_p = decode_single_pck_wem_to_wav(Path(pck_s), off, sz, f"{lang}_{stem_hex}_{off}")
+                    self._audio_sigs.decoded.emit(req_id, str(wav_p), "")
+                except Exception as exc:
+                    self._audio_sigs.decoded.emit(req_id, "", str(exc))
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _on_voice_decoded(self, req_id: int, wav_path: str, err: str):
+            if hasattr(self, "btn_audio_play"):
+                self.btn_audio_play.setEnabled(True)
+            if req_id != self._audio_decode_id or self._closing_app:
+                return
+            if err:
+                self.audio_status_lbl.setText(f"Preview decode failed: {err}")
+                return
+            r = self._selected_basic_item()
+            cur_id = str((r or {}).get("id") or "")
+            self._active_voice_wav = wav_path
+            self._active_voice_wav_key = (cur_id, self._active_voice_lang)
+            self.audio_status_lbl.setText(f"Ready ({self._active_voice_lang}): {Path(wav_path).name}")
+            if self._ensure_media_player():
+                self._media_player.setSource(QUrl.fromLocalFile(wav_path))
+                self._media_player.play()
+
+        def _seek_voice_ms(self, pos_ms: int):
+            if self._media_player is not None:
+                try:
+                    self._media_player.setPosition(int(pos_ms))
+                except Exception:
+                    pass
+
+        def _on_audio_position_changed(self, pos_ms: int):
+            if hasattr(self, "audio_seek_slider") and not self.audio_seek_slider.isSliderDown():
+                self.audio_seek_slider.setValue(int(pos_ms))
+            if hasattr(self, "audio_time_lbl") and hasattr(self, "audio_seek_slider"):
+                dur_ms = self.audio_seek_slider.maximum()
+                self.audio_time_lbl.setText(f"{self._fmt_audio_ms(pos_ms)} / {self._fmt_audio_ms(dur_ms)}")
+
+        def _on_audio_duration_changed(self, dur_ms: int):
+            if hasattr(self, "audio_seek_slider"):
+                self.audio_seek_slider.setRange(0, max(0, int(dur_ms)))
+            if hasattr(self, "audio_time_lbl") and self._media_player is not None:
+                pos_ms = self._media_player.position()
+                self.audio_time_lbl.setText(f"{self._fmt_audio_ms(pos_ms)} / {self._fmt_audio_ms(dur_ms)}")
+
+        def _on_audio_playback_state_changed(self, _state=None):
+            if hasattr(self, "btn_audio_play"):
+                self.btn_audio_play.setText("⏸ Pause" if self._is_voice_playing() else "▶ Play")
+
         def _build_basic_page(self) -> QWidget:
             page = QSplitter(Qt.Horizontal)
             page.setContentsMargins(8, 8, 8, 8)
@@ -3302,6 +3843,13 @@ def launch_gui(root_path: Path):
             self.basic_kind_combo.setToolTip("Filter by detected type / category")
             self.basic_kind_combo.currentIndexChanged.connect(self._on_basic_kind_changed)
             top_filter_row.addWidget(self.basic_kind_combo, 2)
+
+            self.btn_basic_fav_only = QPushButton("★ Favorites")
+            self.btn_basic_fav_only.setCheckable(True)
+            self.btn_basic_fav_only.setObjectName("viewerBtn")
+            self.btn_basic_fav_only.setToolTip("Show starred favorites only")
+            self.btn_basic_fav_only.toggled.connect(self._filter_basic_items)
+            top_filter_row.addWidget(self.btn_basic_fav_only)
 
             self.basic_count_lbl = QLabel("0")
             self.basic_count_lbl.setObjectName("countPill")
@@ -3441,9 +3989,53 @@ def launch_gui(root_path: Path):
             self.chk_basic_toon_blend = QCheckBox("Blender Toon Shader")
             self.chk_basic_toon_blend.setChecked(True)
             self.chk_basic_toon_blend.setToolTip("Apply ZZZ_Toon_Shader node group and organized Bone Collections to the exported .blend file")
+            self.btn_basic_fav = QPushButton("☆ Favorite")
+            self.btn_basic_fav.setObjectName("viewerBtn")
+            self.btn_basic_fav.setEnabled(False)
+            self.btn_basic_fav.setToolTip("Pin or unpin this item in Favorites")
+            self.btn_basic_fav.clicked.connect(self._toggle_selected_favorite)
             self.chk_basic_bnk = QCheckBox("Extract .bnk SFX")
             self.chk_basic_bnk.setChecked(True)
             self.chk_basic_bnk.setVisible(False)
+
+            self.audio_preview_frame = QFrame()
+            self.audio_preview_frame.setObjectName("outputStrip")
+            self.audio_preview_frame.setVisible(False)
+            ap_lay = QVBoxLayout(self.audio_preview_frame)
+            ap_lay.setContentsMargins(10, 8, 10, 8)
+            ap_lay.setSpacing(6)
+            ap_top = QHBoxLayout()
+            ap_top.setSpacing(5)
+            self.voice_lang_btns: dict[str, QPushButton] = {}
+            for _lg in ("EN", "JP", "CN", "KR"):
+                _lbtn = QPushButton(_lg)
+                _lbtn.setCheckable(True)
+                _lbtn.setObjectName("viewerBtn")
+                _lbtn.setEnabled(False)
+                _lbtn.clicked.connect(lambda _chk=False, lg=_lg: self._select_voice_lang(lg))
+                self.voice_lang_btns[_lg] = _lbtn
+                ap_top.addWidget(_lbtn)
+            ap_top.addStretch()
+            self.btn_audio_play = QPushButton("▶ Play")
+            self.btn_audio_play.setObjectName("primaryBtn")
+            self.btn_audio_play.clicked.connect(self._toggle_voice_playback)
+            ap_top.addWidget(self.btn_audio_play)
+            ap_lay.addLayout(ap_top)
+            ap_seek = QHBoxLayout()
+            ap_seek.setSpacing(8)
+            self.audio_seek_slider = QSlider(Qt.Horizontal)
+            self.audio_seek_slider.setRange(0, 0)
+            self.audio_seek_slider.sliderMoved.connect(self._seek_voice_ms)
+            self.audio_time_lbl = QLabel("0:00 / 0:00")
+            self.audio_time_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            ap_seek.addWidget(self.audio_seek_slider, 1)
+            ap_seek.addWidget(self.audio_time_lbl)
+            ap_lay.addLayout(ap_seek)
+            self.audio_status_lbl = QLabel("")
+            self.audio_status_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            self.audio_status_lbl.setWordWrap(True)
+            ap_lay.addWidget(self.audio_status_lbl)
+            d_lay.addWidget(self.audio_preview_frame)
 
             out_strip = QFrame()
             out_strip.setObjectName("outputStrip")
@@ -3477,6 +4069,7 @@ def launch_gui(root_path: Path):
             btn_row2.addWidget(self.btn_basic_export_group)
             btn_row2.addWidget(self.btn_basic_export_fx)
             btn_row2.addWidget(self.btn_basic_audio_map)
+            btn_row2.addWidget(self.btn_basic_fav)
             btn_row2.addWidget(self.btn_basic_inspect)
             btn_row2.addStretch()
             d_lay.addLayout(btn_row2)
@@ -3681,6 +4274,21 @@ def launch_gui(root_path: Path):
                             "count": grp["count"],
                             "bnk_count": grp["bnk_count"],
                         })
+                elif kf == "voices" and self.audio_voices_cache is None:
+                    amap = load_wwise_mapper(game_root=self.game_root, auto_build=False)
+                    if amap is None:
+                        if hasattr(self, "toast_banner"):
+                            self.toast_banner.show_toast(
+                                "Audio Map (.ozam) not built yet — click 'Build Audio Map' first.",
+                                kind="warn",
+                            )
+                    else:
+                        self.audio_voices_cache = audio_map.index_local_voice_lines(self.files_root, amap)
+                        existing_vids = {(r.get("subkind"), r["id"]) for r in self.basic_all_items}
+                        for v in self.audio_voices_cache:
+                            row = self._voice_row_dict(v)
+                            if ("voice_line", row["id"]) not in existing_vids:
+                                self.basic_all_items.append(row)
             self._filter_basic_items()
 
         def _on_basic_category_changed(self, row: int):
@@ -4234,6 +4842,7 @@ def launch_gui(root_path: Path):
                 for label, key in (
                     ("Audio Archives (.pck)", "pck"),
                     ("Mapped Voices, Music & SoundBanks (Audio Map)", "mapped"),
+                    ("All Voice Lines (Global Search)", "voices"),
                 ):
                     self.basic_kind_combo.addItem(label, key)
                 self.basic_kind_combo.setVisible(True)
@@ -4264,6 +4873,9 @@ def launch_gui(root_path: Path):
                             "count": grp["count"],
                             "bnk_count": grp["bnk_count"],
                         })
+                if self.audio_voices_cache:
+                    for v in self.audio_voices_cache:
+                        items.append(self._voice_row_dict(v))
 
             elif cat == "fonts":
                 font_blks = []
@@ -4319,6 +4931,7 @@ def launch_gui(root_path: Path):
         def _filter_basic_items(self):
             q = self.basic_search.text().strip().lower()
             kf = self.basic_kind_combo.currentData() if self.basic_kind_combo.isVisible() else "all"
+            fav_only = hasattr(self, "btn_basic_fav_only") and self.btn_basic_fav_only.isChecked()
 
             def _row_matches_q(row_d: dict, include_extra: bool = True) -> bool:
                 if not q:
@@ -4340,6 +4953,11 @@ def launch_gui(root_path: Path):
                 if match_fn(row_d):
                     return True
                 return any(_has_kind_recursive(c, match_fn) for c in row_d.get("children", ()))
+
+            def _row_tree_has_fav(row_d: dict) -> bool:
+                if self._is_row_favorite(row_d):
+                    return True
+                return any(_row_tree_has_fav(c) for c in row_d.get("children", ()))
 
             def _kind_ok(r: dict) -> bool:
                 if kf in (None, "all"):
@@ -4398,9 +5016,15 @@ def launch_gui(root_path: Path):
                     ch_list = [c for c in ch_list if c.get("kind_key") in ("tex_clean", "tex_noise")]
                 elif parent_r.get("is_folder") and not parent_r.get("is_group_container") and kf not in (None, "all", "gear", "curated2d", "tex_all"):
                     ch_list = [c for c in ch_list if c.get("kind_key") == kf]
-                auto_expand = (bool(parent_r.get("is_folder")) and not parent_r.get("is_group_container")) and (
-                    len(ch_list) <= 45
-                    or kf in ("sprite_pack", "wengine", "char_weapon", "accessory", "item", "device", "destruction")
+                if fav_only:
+                    ch_list = [c for c in ch_list if _row_tree_has_fav(c)]
+                auto_expand = (
+                    (bool(parent_r.get("is_folder")) and not parent_r.get("is_group_container"))
+                    and (
+                        fav_only
+                        or len(ch_list) <= 45
+                        or kf in ("sprite_pack", "wengine", "char_weapon", "accessory", "item", "device", "destruction")
+                    )
                 )
                 if not q:
                     return ch_list, auto_expand
@@ -4431,7 +5055,8 @@ def launch_gui(root_path: Path):
                         self.portrait_store.fetch_image_async(url, on_ready=self.portrait_sigs.image_ready.emit)
 
             def _build_tree_node(row_d: dict) -> QTreeWidgetItem:
-                node = QTreeWidgetItem([row_d["name"], row_d["status"], row_d["id"]])
+                title0 = f"★ {row_d['name']}" if self._is_row_favorite(row_d) else row_d["name"]
+                node = QTreeWidgetItem([title0, row_d["status"], row_d["id"]])
                 node.setData(0, Qt.UserRole, row_d)
                 _apply_node_icon(node, row_d)
                 vis_children, expand_node = _visible_children(row_d)
@@ -4442,25 +5067,34 @@ def launch_gui(root_path: Path):
                 return node
 
             shown_count = 0
-            truncated_vfx = False
+            truncated_kind = ""
             for r in self.basic_all_items:
                 if not _kind_ok(r):
+                    continue
+                if fav_only and not _row_tree_has_fav(r):
                     continue
                 if q and not _row_tree_matches_q(r):
                     continue
                 if r.get("cat") == "vfx" and shown_count >= 500:
-                    truncated_vfx = True
+                    truncated_kind = "vfx"
+                    continue
+                if r.get("subkind") == "voice_line" and shown_count >= 500:
+                    truncated_kind = "voice_line"
                     continue
                 top = _build_tree_node(r)
                 self.basic_tree.addTopLevelItem(top)
                 shown_count += 1
                 if first_item is None:
                     first_item = top
-            if truncated_vfx:
+            if truncated_kind:
                 hint_row = {
-                    "cat": "vfx",
+                    "cat": "audio" if truncated_kind == "voice_line" else "vfx",
                     "is_folder": True,
-                    "name": "Showing first 500 matches — type in Search to filter all 70k+ VFX",
+                    "name": (
+                        "Showing first 500 voice lines — type in Search to filter all voice clips"
+                        if truncated_kind == "voice_line"
+                        else "Showing first 500 matches — type in Search to filter all 70k+ VFX"
+                    ),
                     "status": f"500 / {len(self.basic_all_items):,}",
                     "id": "",
                     "blocks": [],
@@ -4475,14 +5109,24 @@ def launch_gui(root_path: Path):
             if hasattr(self, "basic_count_lbl"):
                 self.basic_count_lbl.setText(f"{shown_count:,} / {len(self.basic_all_items):,}")
             if hasattr(self, "btn_basic_reset"):
-                has_flt = bool(q) or (self.basic_kind_combo.isVisible() and self.basic_kind_combo.currentIndex() > 0)
+                has_flt = bool(q) or fav_only or (self.basic_kind_combo.isVisible() and self.basic_kind_combo.currentIndex() > 0)
                 self.btn_basic_reset.setVisible(has_flt)
             self._on_basic_item_selected()
 
         def _reset_basic_filters(self):
+            changed_fav = False
+            if hasattr(self, "btn_basic_fav_only") and self.btn_basic_fav_only.isChecked():
+                self.btn_basic_fav_only.blockSignals(True)
+                self.btn_basic_fav_only.setChecked(False)
+                self.btn_basic_fav_only.blockSignals(False)
+                changed_fav = True
+            had_q = bool(self.basic_search.text())
+            had_idx = self.basic_kind_combo.isVisible() and self.basic_kind_combo.currentIndex() > 0
             self.basic_search.clear()
-            if self.basic_kind_combo.isVisible() and self.basic_kind_combo.count() > 0:
+            if had_idx and self.basic_kind_combo.count() > 0:
                 self.basic_kind_combo.setCurrentIndex(0)
+            if changed_fav and not had_q and not had_idx:
+                self._filter_basic_items()
 
         def _selected_basic_item(self) -> dict | None:
             it = self.basic_tree.currentItem()
@@ -4550,6 +5194,7 @@ def launch_gui(root_path: Path):
                 has_3d = any(x.get("cat") in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps") for x in sel_items)
                 has_char_ent = any(x.get("cat") in ("characters", "bangboo", "monsters", "npcs", "weapons") for x in sel_items)
                 has_audio = any(x.get("cat") == "audio" for x in sel_items)
+                has_audio_bnk = any(x.get("cat") == "audio" and x.get("subkind") != "voice_line" for x in sel_items)
                 self.btn_basic_inspect.setEnabled(False)
                 self.btn_basic_view3d.setVisible(False)
                 self.btn_basic_export1.setEnabled(True)
@@ -4561,7 +5206,12 @@ def launch_gui(root_path: Path):
                 self.btn_basic_audio_map.setVisible(has_audio)
                 self.chk_basic_shaders.setVisible(has_3d)
                 self.chk_basic_toon_blend.setVisible(has_char_ent)
-                self.chk_basic_bnk.setVisible(has_audio)
+                self.chk_basic_bnk.setVisible(has_audio_bnk)
+                self._update_fav_button(None)
+                if hasattr(self, "audio_preview_frame"):
+                    self.audio_preview_frame.setVisible(False)
+                self._active_voice_id = ""
+                self._stop_audio_preview()
                 return
 
             r = self._selected_basic_item()
@@ -4585,6 +5235,11 @@ def launch_gui(root_path: Path):
                 self.chk_basic_shaders.setVisible(False)
                 self.chk_basic_toon_blend.setVisible(False)
                 self.chk_basic_bnk.setVisible(False)
+                self._update_fav_button(None)
+                if hasattr(self, "audio_preview_frame"):
+                    self.audio_preview_frame.setVisible(False)
+                self._active_voice_id = ""
+                self._stop_audio_preview()
                 return
 
             cat = r["cat"]
@@ -4605,7 +5260,13 @@ def launch_gui(root_path: Path):
             self.btn_basic_audio_map.setVisible(cat == "audio")
             self.chk_basic_shaders.setVisible(cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps") and (not is_folder or is_group_ctr))
             self.chk_basic_toon_blend.setVisible(cat in ("characters", "bangboo", "monsters", "npcs", "weapons") and (not is_folder or is_group_ctr))
-            self.chk_basic_bnk.setVisible(cat == "audio")
+            self.chk_basic_bnk.setVisible(cat == "audio" and r.get("subkind") != "voice_line")
+            self._update_fav_button(r)
+            if not (cat == "audio" and r.get("subkind") == "voice_line"):
+                if hasattr(self, "audio_preview_frame"):
+                    self.audio_preview_frame.setVisible(False)
+                self._active_voice_id = ""
+                self._stop_audio_preview()
 
             vis = self._resolve_item_visual(r)
             accent = vis.get("accent") or "#f59e0b"
@@ -4774,7 +5435,41 @@ def launch_gui(root_path: Path):
                 if vrec.get("cab"):
                     extra_rows.append(("Root CAB", str(vrec["cab"])))
             elif cat == "audio":
-                if r.get("subkind") == "mapped_group":
+                if r.get("subkind") == "voice_line":
+                    langs = r.get("langs") or {}
+                    cur_vid = str(r.get("id") or "")
+                    if self._active_voice_id != cur_vid:
+                        self._stop_audio_preview()
+                        self._active_voice_id = cur_vid
+                        self._active_voice_wav = ""
+                        self._active_voice_wav_key = None
+                        for _cand in ("EN", "JP", "CN", "KR", *sorted(langs)):
+                            if _cand in langs:
+                                self._active_voice_lang = _cand
+                                break
+                    elif self._active_voice_lang not in langs:
+                        self._active_voice_lang = next(iter(langs), "")
+                    for _lg, _lbtn in self.voice_lang_btns.items():
+                        _avail = _lg in langs
+                        _lbtn.setEnabled(_avail)
+                        _lbtn.setChecked(_avail and _lg == self._active_voice_lang)
+                    self.audio_preview_frame.setVisible(True)
+                    if not self._is_voice_playing() and not self._active_voice_wav:
+                        self.audio_status_lbl.setText(
+                            f"Language: {self._active_voice_lang} — click ▶ Play to preview"
+                            if self._active_voice_lang else "No playable audio stream found"
+                        )
+                    lang_list = ", ".join(lg for lg in ("EN", "JP", "CN", "KR") if lg in langs) or "—"
+                    stats = [
+                        ("Container", "Wwise EXT Voice"),
+                        ("Languages", f"{len(langs)} ({lang_list})"),
+                        ("Folder", r.get("folder") or "Root"),
+                        ("Clip ID", r["name"]),
+                    ]
+                    extra_rows.append(("Canonical Path", r.get("rel_path") or r["id"]))
+                    for _lg, (_ps, _off, _sz, _st) in sorted(langs.items()):
+                        extra_rows.append((f"{_lg} Source", f"{Path(_ps).name} @ {human_size(_sz)} ({_st}.wem)"))
+                elif r.get("subkind") == "mapped_group":
                     pcks = r.get("pck_paths") or []
                     stats = [
                         ("Audio Entries", f"{r.get('count', 0):,}"),
@@ -4838,7 +5533,12 @@ def launch_gui(root_path: Path):
                     else "Queue Texture2Ds"
                 )
             elif cat == "audio":
-                self.btn_basic_export1.setText("Queue Mapped Group" if r.get("subkind") == "mapped_group" else "Queue .pck Audio")
+                sk = r.get("subkind")
+                self.btn_basic_export1.setText(
+                    "Queue Voice Line" if sk == "voice_line"
+                    else "Queue Mapped Group" if sk == "mapped_group"
+                    else "Queue .pck Audio"
+                )
             elif cat == "fonts":
                 sk = r.get("subkind")
                 self.btn_basic_export1.setText(
@@ -5224,6 +5924,19 @@ def launch_gui(root_path: Path):
                     lambda cb: export_texture_section(item_id, blocks, self.game_root, out_dir, log_cb=cb),
                 )
             if cat == "audio":
+                if r.get("subkind") == "voice_line":
+                    rel_unix = str(r.get("rel_path") or item_id).replace("\\", "/").lstrip("/")
+                    entries = [
+                        (pck_s, int(off), int(sz), f"{lg}/{rel_unix}.wem", False)
+                        for lg, (pck_s, off, sz, _stem) in sorted((r.get("langs") or {}).items())
+                    ]
+                    return (
+                        f"Extract Voice: {item_name}",
+                        lambda cb: export_audio_entries(
+                            entries, out_dir / "Audio",
+                            decode_wav=cfg.VGMSTREAM_CLI.is_file(), extract_bnk=False, log_cb=cb,
+                        ),
+                    )
                 if r.get("subkind") == "mapped_group":
                     entries = list(r.get("entries", ()))
                     return (
@@ -5396,6 +6109,10 @@ def launch_gui(root_path: Path):
                     menu.addSeparator()
                     menu.addAction("Build / Refresh Audio Map (.ozam)", self.rebuild_audio_map)
                 menu.addSeparator()
+                menu.addAction(
+                    "Remove from Favorites" if self._is_row_favorite(cur) else "Add to Favorites",
+                    self._toggle_selected_favorite,
+                )
                 menu.addAction("Inspect in Advanced Mode", self._basic_inspect_in_advanced)
                 menu.addAction("Copy Identifier", lambda txt=cur["id"]: QApplication.clipboard().setText(str(txt)))
             if not menu.isEmpty():
@@ -5585,6 +6302,77 @@ def launch_gui(root_path: Path):
                 self.act_auto_error_report.setChecked(cfg.is_auto_error_reporting_enabled())
                 self.act_auto_error_report.blockSignals(False)
 
+        def _run_startup_background_checks(self):
+            if self._closing_app:
+                return
+            telemetry.send_daily_active_ping_async(app_version=__version__)
+            updater.check_for_updates_async(
+                lambda res: self._update_sigs.result_ready.emit(res, False),
+                current_version=__version__,
+                force=False,
+            )
+
+        def check_for_updates_manual(self):
+            if hasattr(self, "status"):
+                self.status.showMessage("Checking GitHub Releases for updates...")
+            updater.check_for_updates_async(
+                lambda res: self._update_sigs.result_ready.emit(res, True),
+                current_version=__version__,
+                force=True,
+            )
+
+        def _on_update_check_result(self, res: dict, manual: bool):
+            if self._closing_app or not isinstance(res, dict):
+                return
+            status = res.get("status")
+            if status == "update_available":
+                self._latest_update_info = res
+                latest = str(res.get("latest_version") or "")
+                if hasattr(self, "status_ver_lbl") and latest:
+                    self.status_ver_lbl.setText(f"v{__version__} → v{latest}")
+                    self.status_ver_lbl.setToolTip(f"OpenZenless v{latest} is available on GitHub Releases")
+                if hasattr(self, "status"):
+                    self.status.showMessage(f"Update available: OpenZenless v{latest}")
+                if manual:
+                    if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                        UpdateAvailableDialog(res, self).exec()
+                elif hasattr(self, "toast_banner"):
+                    self.toast_banner.show_toast(
+                        f"Update available: OpenZenless v{latest}",
+                        kind="success",
+                        action_text="View Update",
+                        action_cb=lambda r=res: UpdateAvailableDialog(r, self).exec(),
+                        timeout_ms=9000,
+                    )
+            elif manual:
+                if status == "error":
+                    if hasattr(self, "status"):
+                        self.status.showMessage("Update check failed")
+                    if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                        QMessageBox.warning(
+                            self,
+                            "Update Check Failed",
+                            f"Could not reach GitHub Releases:\n{res.get('error') or 'Unknown error'}\n\n"
+                            f"You can check manually at:\n{cfg.GITHUB_RELEASES_URL}",
+                        )
+                else:
+                    latest = str(res.get("latest_version") or __version__)
+                    if hasattr(self, "status"):
+                        self.status.showMessage(f"OpenZenless v{__version__} is up to date")
+                    if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                        QMessageBox.information(
+                            self,
+                            "No Updates Available",
+                            f"You're running the latest release of OpenZenless (v{__version__}).\n"
+                            f"Latest GitHub Release: v{latest}",
+                        )
+
+        def _toggle_auto_update_check(self, checked: bool):
+            cfg.set_auto_update_check(checked)
+
+        def _toggle_daily_counter(self, checked: bool):
+            cfg.set_daily_counter_enabled(checked)
+
         def show_about_dialog(self):
             v = cfg.collect_game_version(self.game_root)
             QMessageBox.about(
@@ -5680,6 +6468,7 @@ def launch_gui(root_path: Path):
             self.entities_index = load_oz_entities_index()
             self.media_index = load_oz_media_index()
             self.audio_groups_cache = None
+            self.audio_voices_cache = None
             self._populate_tree()
             self._populate_basic_categories()
             self._refresh_version_badge()
@@ -6173,6 +6962,7 @@ def launch_gui(root_path: Path):
                     event.ignore()
                     return
             self._closing_app = True
+            self._stop_audio_preview()
             cancel_active_exports()
             if hasattr(self, "task_queue"):
                 self.task_queue.shutdown(wait_timeout=3.0)

@@ -1,13 +1,16 @@
 """OpenZenless — OpenIV-style ZZZ proprietary file viewer & batch exporter."""
 from __future__ import annotations
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 from . import config
 config.configure_gpu_env()
 from .audio_map import build_audio_map, load_audio_map
 from .cli import build_parser, main
 from .containers import detect_magic, format_hex_dump, human_size, parse_akpk, scan_blk_json
+from .diff import diff_res_dat_bytes, diff_res_dat_files, map_blocks_to_catalog_assets
+from .telemetry import compute_daily_client_id, send_daily_active_ping
+from .updater import check_for_updates, is_newer_version, parse_version
 from .exporters import (
     export_audio_pck,
     export_blk_asset_types,
@@ -38,6 +41,14 @@ __all__ = [
     "format_hex_dump",
     "parse_akpk",
     "scan_blk_json",
+    "diff_res_dat_bytes",
+    "diff_res_dat_files",
+    "map_blocks_to_catalog_assets",
+    "parse_version",
+    "is_newer_version",
+    "check_for_updates",
+    "compute_daily_client_id",
+    "send_daily_active_ping",
     "load_character_index",
     "load_stage_index",
     "load_curated_map_index",

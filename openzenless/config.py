@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 
@@ -68,6 +69,9 @@ CRASH_REPORTS_DIR = DATA_DIR / "crash_reports"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 GITHUB_REPO = "bcan77/OpenZenless"
 GITHUB_ISSUES_URL = f"https://github.com/{GITHUB_REPO}/issues/new"
+GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
+GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+DEFAULT_DAU_ENDPOINT = "https://openzenless-dau.dau-counter.workers.dev"
 
 
 _STDIO_LOG_FH = None
@@ -162,6 +166,37 @@ def set_default_export_dir(path: Path) -> Path:
     return resolved
 
 
+def favorite_key(cat: str, item_id: str) -> str:
+    """Return canonical persisted favorite identifier `<cat>:<item_id>`."""
+    return f"{str(cat).strip()}:{str(item_id).strip()}"
+
+
+def get_favorites() -> set[str]:
+    """Return persisted set of favorited `<cat>:<item_id>` keys."""
+    raw = load_user_config().get("favorites")
+    if not isinstance(raw, list):
+        return set()
+    return {str(k).strip() for k in raw if isinstance(k, str) and ":" in k and str(k).strip()}
+
+
+def is_favorite(cat: str, item_id: str) -> bool:
+    """Return True if `(cat, item_id)` is marked as a favorite."""
+    return favorite_key(cat, item_id) in get_favorites()
+
+
+def toggle_favorite(cat: str, item_id: str) -> bool:
+    """Toggle favorite state for `(cat, item_id)`, persist sorted list, and return new boolean."""
+    key = favorite_key(cat, item_id)
+    favs = get_favorites()
+    now_fav = key not in favs
+    if now_fav:
+        favs.add(key)
+    else:
+        favs.discard(key)
+    save_user_config({"favorites": sorted(favs)})
+    return now_fav
+
+
 def get_export_search_roots() -> list[Path]:
     """Return deduplicated roots to search for exported models (FINAL_ROOT subdirs + recent export dirs)."""
     base = [
@@ -233,6 +268,93 @@ def is_auto_error_reporting_enabled() -> bool:
 def set_auto_error_reporting(enabled: bool) -> None:
     """Persist the automatic error reporting preference."""
     save_user_config({"auto_error_reporting": bool(enabled)})
+
+
+def is_auto_update_check_enabled() -> bool:
+    """Return True when automatic GitHub Release update checks on startup are enabled."""
+    env = os.environ.get("OPENZENLESS_AUTO_UPDATE_CHECK", "").strip().lower()
+    if env in ("0", "false", "no", "off"):
+        return False
+    if env in ("1", "true", "yes", "on"):
+        return True
+    val = load_user_config().get("auto_update_check")
+    return True if val is None else bool(val)
+
+
+def set_auto_update_check(enabled: bool) -> None:
+    """Persist the automatic startup update check preference."""
+    save_user_config({"auto_update_check": bool(enabled)})
+
+
+def get_skipped_update_version() -> str:
+    """Return the version tag string explicitly skipped by the user."""
+    return str(load_user_config().get("skipped_update_version") or "").strip().lstrip("vV")
+
+
+def set_skipped_update_version(version: str) -> None:
+    """Persist a release version string so startup checks remain silent for it."""
+    save_user_config({"skipped_update_version": str(version or "").strip().lstrip("vV")})
+
+
+def get_last_update_check_ts() -> float:
+    """Return POSIX timestamp of the last successful release check."""
+    try:
+        return float(load_user_config().get("last_update_check_ts") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def set_last_update_check_ts(ts: float) -> None:
+    """Persist POSIX timestamp of the last successful release check."""
+    save_user_config({"last_update_check_ts": float(ts)})
+
+
+def is_daily_counter_enabled() -> bool:
+    """Return True unless user opted out via config, OPENZENLESS_DAILY_COUNTER=0, or DO_NOT_TRACK=1."""
+    dnt = os.environ.get("DO_NOT_TRACK", "").strip().lower()
+    if dnt in ("1", "true", "yes", "on"):
+        return False
+    env = os.environ.get("OPENZENLESS_DAILY_COUNTER", "").strip().lower()
+    if env in ("0", "false", "no", "off"):
+        return False
+    if env in ("1", "true", "yes", "on"):
+        return True
+    val = load_user_config().get("daily_counter_enabled")
+    return True if val is None else bool(val)
+
+
+def set_daily_counter_enabled(enabled: bool) -> None:
+    """Persist the anonymous daily active user ping preference."""
+    save_user_config({"daily_counter_enabled": bool(enabled)})
+
+
+def get_dau_endpoint() -> str:
+    """Return configured Cloudflare Worker DAU endpoint URL (no trailing slash)."""
+    env = os.environ.get("OPENZENLESS_DAU_ENDPOINT", "").strip()
+    if env:
+        return env.rstrip("/")
+    cfg_url = str(load_user_config().get("dau_endpoint") or "").strip()
+    return (cfg_url or DEFAULT_DAU_ENDPOINT).rstrip("/")
+
+
+def get_or_create_anonymous_salt() -> str:
+    """Return or lazily generate a local-only random salt for daily-rotated DAU hashing."""
+    existing = str(load_user_config().get("anonymous_client_salt") or "").strip()
+    if existing:
+        return existing
+    salt = uuid.uuid4().hex
+    save_user_config({"anonymous_client_salt": salt})
+    return salt
+
+
+def get_last_dau_ping_day() -> str:
+    """Return UTC date string (`YYYY-MM-DD`) of the last acknowledged daily counter ping."""
+    return str(load_user_config().get("last_dau_ping_day") or "").strip()
+
+
+def set_last_dau_ping_day(day: str) -> None:
+    """Persist UTC date string (`YYYY-MM-DD`) after a successful DAU ping."""
+    save_user_config({"last_dau_ping_day": str(day or "").strip()})
 
 
 def is_cdn_workspace_root(game_root: Path) -> bool:

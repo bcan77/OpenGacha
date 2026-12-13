@@ -1,0 +1,17 @@
+name = "openzenless-dau"
+main = "src/index.js"
+compatibility_date = "2026-12-13"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "openzenless-dau"
+database_id = "697fe92a-5174-43a7-9340-b39a9cdfff0a"
+
+[triggers]
+crons = ["15 0 * * *"]
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true

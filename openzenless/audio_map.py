@@ -959,3 +959,63 @@ def load_audio_map(path: Path | None = None) -> OpenZenlessAudioMap | None:
     if path is None and cfg.NAP_MAP_FILE.is_file():
         return load_legacy_esfm_map(cfg.NAP_MAP_FILE)
     return None
+
+
+def normalize_voice_lang(lang: str) -> str:
+    """Normalize Wwise language labels (e.g. `English(EN)`) to short codes (`EN`/`JP`/`CN`/`KR`)."""
+    low = str(lang or "").strip().lower()
+    if "english" in low or "(en)" in low or low == "en":
+        return "EN"
+    if "japanese" in low or "(jp)" in low or low in ("jp", "ja"):
+        return "JP"
+    if "chinese" in low or "(prc)" in low or "(cn)" in low or low in ("cn", "zh"):
+        return "CN"
+    if "korean" in low or "(kr)" in low or low in ("kr", "ko"):
+        return "KR"
+    return str(lang or "").strip() or "Other"
+
+
+def index_local_voice_lines(files_root: Path, amap: OpenZenlessAudioMap | None) -> list[dict]:
+    """Index all local `.pck` `Wwise EXT` voice clips grouped by canonical path across EN/JP/CN/KR."""
+    if amap is None:
+        return []
+    audio_dir = Path(files_root) / "Audio"
+    if not audio_dir.is_dir():
+        return []
+
+    grouped: dict[str, dict] = {}
+    for pck in sorted(audio_dir.rglob("*.pck")):
+        ak = parse_akpk(pck)
+        if ak.get("error"):
+            continue
+        pck_str = str(pck)
+        for e in ak.get("entries") or ():
+            if e.get("type") != "Wwise EXT":
+                continue
+            stem = Path(str(e.get("name") or "")).stem.lower()
+            res = amap.get_key(stem, addLang=True)
+            if not isinstance(res, list) or len(res) < 2:
+                continue
+            rel_path, lang = str(res[0] or ""), str(res[1] or "")
+            if not rel_path:
+                continue
+            rel_unix = rel_path.replace("\\", "/").lstrip("/")
+            rel_p = Path(rel_unix)
+            grp = grouped.get(rel_path.lower())
+            if grp is None:
+                folder = str(rel_p.parent).replace("\\", "/")
+                grp = {
+                    "rel_path": rel_path,
+                    "stem": rel_p.name or stem,
+                    "folder": "" if folder == "." else folder,
+                    "langs": {},
+                }
+                grouped[rel_path.lower()] = grp
+            grp["langs"][normalize_voice_lang(lang)] = (
+                pck_str,
+                int(e.get("offset") or 0),
+                int(e.get("size") or 0),
+                stem,
+            )
+
+    return sorted(grouped.values(), key=lambda d: d["rel_path"].lower())
