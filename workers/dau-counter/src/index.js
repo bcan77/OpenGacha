@@ -328,44 +328,70 @@ pre{background:#090d16;padding:10px;border-radius:6px;overflow-x:auto;font-size:
 .open{background:#3b1820;color:#fca5a5}.res{background:#123020;color:#86efac}
 </style></head><body><div class="wrap">
 <div class="top"><div><h1>OpenZenless Private Telemetry</h1><div class="muted" id="meta">Loading...</div></div>
-<div class="btns"><button class="pri" onclick="loadData()">Refresh</button><form method="POST" action="/admin/logout" style="margin:0"><button type="submit">Log Out</button></form></div></div>
+<div class="btns"><button class="pri" id="btnRefresh" type="button">Refresh</button><form method="POST" action="/admin/logout" style="margin:0"><button type="submit">Log Out</button></form></div></div>
 <div class="grid" id="cards"></div>
 <div class="panel"><h3>Exports by Category (Last 7 Days)</h3><table id="expTbl"><thead><tr><th>Category</th><th>Total</th><th>Success %</th><th>Failed</th><th>Avg</th><th>p95</th></tr></thead><tbody></tbody></table></div>
-<div class="panel"><h3>OS &amp; Version Split (Last 7 Days)</h3><div id="split" class="muted"></div></div>
+<div class="panel"><h3>OS, Version &amp; Daily Activity</h3><div id="split" class="muted"></div></div>
 <div class="panel"><h3>Automatic Crash &amp; Error Reports</h3><div id="crashes"></div></div>
 <div class="panel"><h3>Recent Failed Exports</h3><table id="failTbl"><thead><tr><th>Day</th><th>Category</th><th>Version</th><th>OS</th><th>Duration</th><th>Error</th></tr></thead><tbody></tbody></table></div>
 </div><script>
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const fmtMs=ms=>ms>=1000?(ms/1000).toFixed(2)+"s":ms+"ms";
+const NL=String.fromCharCode(10,10);
 async function resolveCrash(fp,ver,resolved){
-  await fetch("/admin/api/crashes/resolve",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({fingerprint:fp,version:ver,resolved})});
-  loadData();
+  try{
+    const r=await fetch("/admin/api/crashes/resolve",{
+      method:"POST",
+      credentials:"same-origin",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({fingerprint:fp,version:ver,resolved})
+    });
+    if(r.status===401){location.reload();return;}
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    await loadData();
+  }catch(err){
+    document.getElementById("meta").textContent="Failed to update crash state: "+err.message;
+  }
 }
 async function loadData(){
-  const r=await fetch("/admin/api/overview"); if(r.status===401){location.reload();return;}
-  const d=await r.json();
-  const openCrashes=(d.crashes||[]).filter(c=>!c.resolved).length;
-  document.getElementById("meta").textContent="UTC Day: "+d.day+" | Daily pings + export & crash telemetry";
-  document.getElementById("cards").innerHTML=[
-    ["Active Today",d.dau_today],["Active User-Days (7d)",d.user_days_7d],["Active User-Days (30d)",d.user_days_30d],
-    ["Open Crash Groups",openCrashes],["Export Categories (7d)",(d.exports_by_category||[]).length]
-  ].map(([k,v])=>'<div class="card"><div class="k">'+esc(k)+'</div><div class="v">'+esc(v)+'</div></div>').join("");
-  document.querySelector("#expTbl tbody").innerHTML=(d.exports_by_category||[]).map(x=>
-    '<tr><td><b>'+esc(x.category)+'</b></td><td>'+x.total+'</td><td>'+x.success_pct+'%</td><td>'+x.failed+'</td><td>'+fmtMs(x.avg_ms)+'</td><td>'+fmtMs(x.p95_ms)+'</td></tr>'
-  ).join("")||'<tr><td colspan="6" class="muted">No export events recorded in last 7 days.</td></tr>';
-  const osTxt=(d.os_7d||[]).map(x=>esc(x.os)+": "+x.cnt).join(" | ")||"none";
-  const verTxt=(d.versions_7d||[]).map(x=>"v"+esc(x.version||"?")+": "+x.cnt).join(" | ")||"none";
-  document.getElementById("split").innerHTML="<b>OS:</b> "+osTxt+"<br/><b>Versions:</b> "+verTxt;
-  document.getElementById("crashes").innerHTML=(d.crashes||[]).map(c=>{
-    const cls=c.resolved?"res":"open"; const lbl=c.resolved?"Resolved":"Open";
-    const btnLbl=c.resolved?"Reopen":"Mark Resolved"; const nextVal=c.resolved?0:1;
-    const fp=JSON.stringify(c.fingerprint); const ver=JSON.stringify(c.version);
-    return '<details style="border-bottom:1px solid #1f293b;padding:8px 0"><summary style="cursor:pointer"><span class="pill '+cls+'">'+lbl+'</span> <b>'+esc(c.title)+'</b> <span class="muted">v'+esc(c.version)+' | '+esc(c.os)+' | x'+c.count+'</span> <button style="float:right" onclick=\'event.preventDefault();resolveCrash('+fp+','+ver+','+nextVal+')\'>'+btnLbl+'</button></summary><div class="muted" style="margin:6px 0">'+esc(c.message)+'</div><pre>'+esc(c.traceback||"(no traceback)")+'\n\nBreadcrumbs: '+esc(c.breadcrumbs)+'</pre></details>';
-  }).join("")||'<div class="muted">Zero crash reports logged.</div>';
-  document.querySelector("#failTbl tbody").innerHTML=(d.recent_failures||[]).map(f=>
-    '<tr><td>'+esc(f.day)+'</td><td>'+esc(f.category)+'</td><td>'+esc(f.version)+'</td><td>'+esc(f.os)+'</td><td>'+fmtMs(f.duration_ms)+'</td><td>'+esc(f.error_code)+'</td></tr>'
-  ).join("")||'<tr><td colspan="6" class="muted">Zero failed exports recorded.</td></tr>';
+  try{
+    const r=await fetch("/admin/api/overview",{credentials:"same-origin"});
+    if(r.status===401){location.reload();return;}
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    const d=await r.json();
+    const openCrashes=(d.crashes||[]).filter(c=>!c.resolved).length;
+    document.getElementById("meta").textContent="UTC Day: "+d.day+" | Daily pings + export & crash telemetry";
+    document.getElementById("cards").innerHTML=[
+      ["Active Today",d.dau_today],["Active User-Days (7d)",d.user_days_7d],["Active User-Days (30d)",d.user_days_30d],
+      ["Open Crash Groups",openCrashes],["Export Categories (7d)",(d.exports_by_category||[]).length]
+    ].map(([k,v])=>'<div class="card"><div class="k">'+esc(k)+'</div><div class="v">'+esc(v)+'</div></div>').join("");
+    document.querySelector("#expTbl tbody").innerHTML=(d.exports_by_category||[]).map(x=>
+      '<tr><td><b>'+esc(x.category)+'</b></td><td>'+x.total+'</td><td>'+x.success_pct+'%</td><td>'+x.failed+'</td><td>'+fmtMs(x.avg_ms)+'</td><td>'+fmtMs(x.p95_ms)+'</td></tr>'
+    ).join("")||'<tr><td colspan="6" class="muted">No export events recorded in last 7 days.</td></tr>';
+    const osTxt=(d.os_7d||[]).map(x=>esc(x.os)+": "+x.cnt).join(" | ")||"none";
+    const verTxt=(d.versions_7d||[]).map(x=>"v"+esc(x.version||"?")+": "+x.cnt).join(" | ")||"none";
+    const dailyTxt=(d.daily_series||[]).map(x=>esc(x.day)+": "+x.cnt).join(" | ")||"none";
+    document.getElementById("split").innerHTML="<b>OS (7d):</b> "+osTxt+"<br/><b>Versions (7d):</b> "+verTxt+"<br/><b>Daily Pings (14d):</b> "+dailyTxt;
+    document.getElementById("crashes").innerHTML=(d.crashes||[]).map(c=>{
+      const cls=c.resolved?"res":"open"; const lbl=c.resolved?"Resolved":"Open";
+      const btnLbl=c.resolved?"Reopen":"Mark Resolved"; const nextVal=c.resolved?0:1;
+      return '<details style="border-bottom:1px solid #1f293b;padding:8px 0"><summary style="cursor:pointer"><span class="pill '+cls+'">'+lbl+'</span> <b>'+esc(c.title)+'</b> <span class="muted">v'+esc(c.version)+' | '+esc(c.os)+' | x'+c.count+'</span> <button type="button" class="res-btn" data-fp="'+esc(c.fingerprint)+'" data-ver="'+esc(c.version)+'" data-next="'+nextVal+'" style="float:right">'+btnLbl+'</button></summary><div class="muted" style="margin:6px 0">'+esc(c.message)+'</div><pre>'+esc(c.traceback||"(no traceback)")+NL+"Breadcrumbs: "+esc(c.breadcrumbs)+'</pre></details>';
+    }).join("")||'<div class="muted">Zero crash reports logged.</div>';
+    document.querySelector("#failTbl tbody").innerHTML=(d.recent_failures||[]).map(f=>
+      '<tr><td>'+esc(f.day)+'</td><td>'+esc(f.category)+'</td><td>'+esc(f.version)+'</td><td>'+esc(f.os)+'</td><td>'+fmtMs(f.duration_ms)+'</td><td>'+esc(f.error_code)+'</td></tr>'
+    ).join("")||'<tr><td colspan="6" class="muted">Zero failed exports recorded.</td></tr>';
+  }catch(err){
+    document.getElementById("meta").textContent="Failed to load telemetry: "+err.message;
+  }
 }
+document.getElementById("btnRefresh").addEventListener("click",loadData);
+document.getElementById("crashes").addEventListener("click",e=>{
+  const btn=e.target.closest&&e.target.closest("button.res-btn");
+  if(!btn)return;
+  e.preventDefault();
+  e.stopPropagation();
+  resolveCrash(btn.dataset.fp||"",btn.dataset.ver||"",Number(btn.dataset.next||"0"));
+});
 loadData();
 </script></body></html>`;
 }
