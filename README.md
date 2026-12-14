@@ -63,8 +63,8 @@
       Built on the <code>OpenZenless v5 Viewer/Indexer</code>, the UI allows the user to easily export any asset needed without searching for specific blocks, and makes for a seamless import-to-result experience. The exported files are also categorised like mass audio exports auto-sorting to their respective characters!
     </td>
     <td width="50%" valign="top">
-      <h4> FlatBuffer TextMap, Subtitles &amp; Wwise Audio</h4>
-      Built-in ZZZ FlatBuffer English TextMap decoder (<strong>439K+</strong> strings) unlocking real English cutscene &amp; dialogue subtitles, <strong>108+ named S/A/B-Rank W-Engines</strong> with signature owners, plus <code>AnimeWwise</code> + parallel <code>vgmstream-cli</code> WAV decoding.
+      <h4> FlatBuffer TextMap, Subtitles &amp; Native Wwise Audio (<code>.ozam</code> + <code>openzenless-rs</code>)</h4>
+      Built-in ZZZ FlatBuffer English TextMap decoder (<strong>439K+</strong> strings) with a searchable Subtitles &amp; TextMap Browser (<code>.json</code> / <code>.txt</code> / <code>.srt</code>), <strong>108+ named S/A/B-Rank W-Engines</strong> with signature owners, plus OpenZenless's native <code>.ozam</code> audio mapper, full Voice/BGM/<code>.bnk</code> preview player, and optional <code>openzenless-rs</code> native Rust acceleration.
     </td>
   </tr>
 </table>
@@ -73,28 +73,35 @@
 
 ## <img src="https://raw.githubusercontent.com/bcan77/OpenZenless-assets/main/stickers/04.gif" width="42" align="absmiddle" alt="" /> Asset Coverage
 
-Powered by the **OZ v5 Indexer** (`AnimeStudio.CLI`, `openzenless/indexer.py`, `openzenless/catalog.py`) and the prebuilt snapshot, OpenZenless supports both **PC (Windows / HoYoverse CDN)** and **Android** (including split APKs) across **9 organized categories**:
+Powered by the **OZ v5 Indexer** (`AnimeStudio.CLI`, `openzenless/indexer.py`, `openzenless/catalog.py`) — accelerated by the bundled [`openzenless-rs`](https://github.com/bcan77/OpenZenless/tree/rust-v2) native Rust sidecar where available — and the prebuilt snapshot, OpenZenless supports both **PC (Windows / HoYoverse CDN)** and **Android** (including split APKs) across **grouped Basic Mode sections**:
 
-| Category | Catalog Organization | Export Outputs & Highlights |
+| Group | Category | Organization & Export Highlights |
 | :--- | :--- | :--- |
-| **Characters** | 65+ playable families grouping base Agents, skins, alt forms (*Soldier 0 - Anby*, *SP Billy*, *Aria Robot*), companions, attachment counts (`wpn/part`) & signature W-Engine cross-search | `.fbx` + textures, pre-rigged `.blend` & `.glb` with 60 fps baked animations & morphs, **Animations Only**, or one-click **Export Family** |
-| **Bangboo** | Playable & full Bangboo rigs paired with normalized animation clips | Whole Bangboo (`.fbx` / `.glb`) & animations |
-| **Monsters & Bosses** | Sorted into **Bosses**, **Elites**, and **Regular Enemies** with animation filters | Full enemy/boss models (`.fbx` / `.glb`) & combat animations |
-| **NPCs** | Categorized into **Named NPCs**, **Bangboo NPCs**, **Combat / Soldier NPCs**, **Interactables & Markers**, and **Numeric / Crowd NPCs** | Full NPC rigs (`.fbx` / `.glb`) & normalized `NPC_*_Ani_*` animations |
-| **W-Engines & Props** | **108+ official named W-Engines** grouped by **S-Rank / A-Rank / B-Rank** with signature owners, Belle/Wise Accessories, Items, Devices, Destructibles & categorized Prop subgroups | 3D `.fbx` / `.glb` & textures |
-| **Curated Maps & Stages** | Filtered playable/overworld maps with streaming `extra_scenes` & `BaseScene` merged, separated cleanly from internal test stages | Multi-worker parallel map pipeline with resume checkpoints & combined `.glb` |
-| **UI, Sprites & Spine 2D** | Collapsible folder tree covering **15 curated UI Sprite Packs** (Portraits, W-Engines, Story Comics, Namecards, Drive Discs, Stickers, Chrome, etc.), **Spine 2D Rigs**, and cleaned `Texture2D` sections | Organized PNGs, `.skel` + `.atlas` Spine bundles & split-APK-safe textures |
-| **Audio (`.pck` & `.bnk`)** | Raw Wwise `AKPK` `.pck` archives and RIFF `.bnk` (`BKHD`/`DIDX`/`DATA`) SoundBanks | `AnimeWwise` (`nap.map`) auto-naming & voice grouping, embedded `.bnk` WEM extraction & parallel `.wem → .wav` decoding via `vgmstream-cli` |
-| **Fonts & Game Data** | `.ttf` / `.otf` Fonts, **Cutscene & Dialogue Subtitles** (`cutscene_subtitles_en.json/.txt`, `dialogue_subtitles_en.json` + timing JSONs), **English TextMap (`textmap_en`)**, `.cloth`, `.human`, Dialogue Graphs, Level/Combat Configs & Unity Shaders | Direct indexed extraction without scanning unrelated `.blk` containers |
+| **3D Models** | **Characters** | 65+ playable families grouping base Agents, skins, alt forms (*Soldier 0 - Anby*, *SP Billy*, *Aria Robot*), companions, attachment counts (`wpn/part`) & signature W-Engine matching → `.fbx`, rigged `.blend` (optional ZZZ Toon Shader), `.glb`, **Animations Only**, or **Export Family** |
+| **3D Models** | **Bangboo** | Playable & full Bangboo rigs paired with normalized animation clips → `.fbx` / `.glb` & animations |
+| **3D Models** | **Enemies & Bosses** | Sorted into **Bosses**, **Elites**, and **Regular Enemies** with animation filters → `.fbx` / `.glb` & combat animations |
+| **3D Models** | **NPCs** | Categorized into **Named NPCs**, **Bangboo NPCs**, **Combat / Soldier NPCs**, **Interactables & Markers**, and **Numeric / Crowd NPCs** → `.fbx` / `.glb` & `NPC_*_Ani_*` animations |
+| **3D Models** | **Weapons & W-Engines** | **108+ official named W-Engines** grouped by **S-Rank / A-Rank / B-Rank** with signature owners, character weapons, and Belle/Wise Accessories → 3D `.fbx` / `.glb` & textures |
+| **3D Models** | **Props & World Objects** | Items, Devices & Interactables, Destructibles, and categorized Game Props → 3D `.fbx` / `.glb` & textures |
+| **Worlds & Effects** | **Maps & Stages** | Filtered playable/overworld maps with streaming `extra_scenes`, `BaseScene`, and **Export Map Lights** separated from internal test stages → multi-worker pipeline & combined `.glb` |
+| **Worlds & Effects** | **VFX & Particles** | Character combat VFX, trails/slashes, loop/ambient effects & story effects → 3D Viewer VFX preview & `vfx_bundle.json` exports |
+| **2D & Audio** | **UI & Sprites** | Collapsible folder tree covering **15 curated UI Sprite Packs** and cleaned `Texture2D` sections with in-app **2D Preview Gallery** (`RGBA` / `RGB` / `Alpha` channels, zoom & lightbox) |
+| **2D & Audio** | **Spine 2D Rigs** | Skeleton assets & textures → `.skel` + `.atlas` Spine bundles & PNGs |
+| **2D & Audio** | **Audio & Voices** | Wwise `AKPK` `.pck` archives, `.wem` tracks & RIFF `.bnk` (`BKHD`/`DIDX`/`DATA`) SoundBanks → native `.ozam` mapping, in-app Voices (`EN`/`JP`/`CN`/`KR`) + BGM/SFX + `.bnk` player (volume & loop), and parallel `.wav` decode |
+| **Text & Data** | **Subtitles & TextMap** | Interactive **Subtitles & TextMap Browser** searching 439K+ FlatBuffer strings with instant `.json`, `.txt` & `.srt` export |
+| **Text & Data** | **Fonts, Shaders & Configs** | `.ttf`/`.otf` Fonts, Unity Shaders (`.shader`), Subtitle/TextMap Data Packs, `.cloth`, `.human`, Dialogue Graphs & Level/Combat Configs |
 
 ---
 
 ## 🎮 Workspaces & 3D Viewer
 
 ### 1. Basic Mode — Curated Asset Studio
-- Collapsible tree views across all 9 categories with live search (including **Agent ↔ Signature W-Engine** matching), category sub-filters, block/attachment/animation counts, and local vs. on-demand CDN readiness status.
-- One-click **Export Whole Character / Entity**, **Export Animations Only**, **Export Family**, **Export Data Pack**, optional **Include Shaders** & **Extract `.bnk` WEMs**, **View in 3D Viewer**, and **Open in Advanced Mode**.
-- Compact top-bar **Source Pill** and **Manage Data Sources** dialog uniting local folders, On-Demand CDN, Android ADB, and Full PC CDN downloads.
+- **Intuitive Grouped Sidebar & `✓` Exported Checkmarks**: Organized into `3D MODELS`, `WORLDS & EFFECTS`, `2D & AUDIO`, and `TEXT & DATA` with live search, **Agent ↔ Signature W-Engine** matching, favorites (`★`), and green `✓` checkmarks + `"✓ Exported Only"` filters for ready assets.
+- **Smart Open-or-Overwrite UX**: Clicking or queuing an already-exported character/model prompts you to jump straight to it (**Open in 3D Viewer** or **Open Folder**) or **Overwrite (Re-export)** instead of blindly re-running work.
+- **Global Quick Jump (`Ctrl+K`)**: Jump immediately to any Character, Bangboo, Enemy, NPC, Weapon, Map, Spine rig, Sprite Pack, Voice Line, BGM/SoundBank, or search Subtitles & TextMap directly from one bar.
+- **Built-In Media Previews**: **2D Sprite Gallery** (`RGBA` / `RGB` / `Alpha` channel switcher, zoom presets & resizable **Full View** lightbox), **Full Audio Player** (Voices `EN`/`JP`/`CN`/`KR`, Music/SFX `.wem`, and embedded `.bnk` streams with volume slider & `Loop`), and **Subtitles & TextMap Browser** with `.json` / `.txt` / `.srt` export.
+- **Storage & Export History Manager** (`☰ → Storage & Components`): View disk usage across portable tools and safe caches, remove or reinstall individual components, browse past exports, open folders, and **Re-Queue** completed/failed tasks.
+- **Game File Fetcher Voice Selector & Data Sources**: Choose voice language packs (`en-us`, `ja-jp`, `ko-kr`, `zh-cn`) when fetching from HoYoverse CDN alongside local folders, On-Demand CDN, and Android ADB.
 
 ### 2. Advanced Mode — Archive & Hex Inspector
 - OpenIV-style explorer over `Blocks/`, `Audio/`, `il2cpp/Metadata/`, `Video/`, extracted split APKs, and virtual Stage/Character bookmarks.
@@ -117,13 +124,13 @@ Powered by the **OZ v5 Indexer** (`AnimeStudio.CLI`, `openzenless/indexer.py`, `
 
 ```mermaid
 flowchart LR
-    A["Data Sources<br/>(Local PC / Android ADB / On-Demand CDN)"] --> B["OZ v5 Indexer &amp; TextMap<br/>(indexer.py + FlatBuffer + prebuilt_index.zip)"]
-    B --> C["OpenZenless Core<br/>(PySide6 GUI + CLI + Catalog)"]
-    C --> D["Basic Mode<br/>(9 Categories + Filters + CDN Status)"]
+    A["Data Sources<br/>(Local PC / Android ADB / On-Demand CDN + Voice Langs)"] --> B["OZ v5 Indexer &amp; TextMap<br/>(indexer.py + FlatBuffer + openzenless-rs)"]
+    B --> C["OpenZenless Core<br/>(PySide6 GUI + CLI + Storage Manager)"]
+    C --> D["Basic Mode<br/>(Grouped Sidebar + Quick Jump + 2D/Audio Preview)"]
     C --> E["Advanced Mode<br/>(AKPK / BNK / JSON / Hex)"]
     C --> F["Native 3D Viewer<br/>(OpenGL 4.6 + GPU Skinning + Toon + Weapons)"]
-    C --> G["Exporters &amp; Auto-Rigger<br/>(AnimeStudio.CLI + Blender + AnimeWwise + vgmstream)"]
-    G --> H["Outputs<br/>(.blend/.glb + Subtitles + Audio WAV + Maps + 2D)"]
+    C --> G["Exporters &amp; Auto-Rigger<br/>(openzenless-rs + AnimeStudio.CLI + Blender + vgmstream)"]
+    G --> H["Outputs<br/>(.blend/.glb + .srt Subtitles + Audio WAV + Maps + 2D)"]
     H --> F
 ```
 
@@ -194,10 +201,11 @@ run.bat
 
   | Tool | Auto-Installed? | Used For |
   | :--- | :--- | :--- |
-  | `AnimeStudio.CLI.exe` | Yes *(self-contained `win-x64`, patched `SeparateMesh` &amp; `bonePathHash` support)* | `.blk` indexing, meshes, textures, animations &amp; shaders |
+  | `openzenless-rs` *(rust-v2 sidecar)* | Bundled *(x86_64 `.AppImage` / `.exe`, pure-Python fallback)* | Native 29x faster `.ozam` audio map builds, `Res.dat` stats, 2D texture previews & TextAsset unpack |
+  | `AnimeStudio.CLI.exe` | Yes *(self-contained `win-x64`, patched `SeparateMesh` &amp; `bonePathHash` support)* | `.blk` indexing, meshes, animations &amp; shaders |
   | `Wine WoW64` / Native | Yes *(Linux x86_64)* / Native on Windows | Running `AnimeStudio.CLI.exe` cleanly on Linux |
   | `.NET 9 SDK` (`dotnet`) | Yes *(official `dotnet-install`)* | Optional source builds of `AnimeStudio.CLI` |
-  | `AnimeWwise` (`nap.map`) | Yes *(GitHub archive fallback)* | Auto-naming &amp; grouping extracted Wwise voice/music/SFX |
+  | Native `.ozam` Audio Map | Built-in *(replaces legacy `AnimeWwise` `nap.map`)* | Auto-naming &amp; grouping extracted Wwise voice/music/SFX (read-only legacy `.map` compat retained) |
   | `vgmstream-cli` | Yes *(official GitHub release)* | Parallel `.wem → .wav` audio decoding |
   | `adb` (Platform-Tools) | Yes *(official Google zip)* | Pulling ZZZ builds over USB or Wireless ADB |
   | `blender` *(optional)* | Yes *(portable Blender LTS on x64)* | Generating rigged `.blend` &amp; animated `.glb` exports |
@@ -228,9 +236,13 @@ Open **Manage Data Sources** on first launch (or click the top-bar source pill a
 ./run.sh version
 ./run.sh index --validate
 
-# Check GitHub Releases for app updates or inspect/toggle anonymous daily counter
+# Check GitHub Releases for app updates or inspect/toggle opt-in telemetry
 ./run.sh check-update
 ./run.sh telemetry --status
+
+# Scan tool & cache disk usage or search cached FlatBuffer TextMap & subtitles
+./run.sh storage --scan --json
+./run.sh textmap-search "Ellen" --mode subtitles --json
 
 # Query live HoYoverse CDN sizes or pull only the blocks needed for one character/map
 ./run.sh download-pc --info
@@ -263,6 +275,7 @@ Open **Manage Data Sources** on first launch (or click the top-bar source pill a
   | `ZZZ_GAME_ROOT` | Saved config (`~/.config/openzenless` / `%APPDATA%\OpenZenless`) | Override ZZZ PC or Android build root path |
   | `ZZZ_FINAL_OUTPUT` | `~/OpenZenless_Output` | Default destination folder for exports & 3D Viewer scanning |
   | `ZZZ_BLK_EXPLORER_CACHE` | `~/.local/share/openzenless/cache` | Cache directory for OZ v5 asset maps, TextMap names & previews |
+  | `OPENZENLESS_RS_BIN` | Auto-detected (`bin/openzenless-rs` or `TOOLS_DIR`) | Explicit path override for the `openzenless-rs` native Rust accelerator |
   | `ANIMESTUDIO_CLI` | Auto-detected in portable `tools/` | Explicit path override for `AnimeStudio.CLI.exe` |
   | `OPENZENLESS_AUTO_CDN_PULL` | `1` | Set to `0` to disable automatic on-demand HoYoverse CDN block pulls |
   | `OPENZENLESS_CDN_REGION` | `global` | HoYoverse CDN region (`global` or `cn`) |
@@ -301,6 +314,6 @@ Open **Manage Data Sources** on first launch (or click the top-bar source pill a
 
 ## 🙏 Credits & Legal
 
-- Powered by community tooling including **AnimeStudio**, **AnimeWwise**, **vgmstream**, **Blender**, and **PySide6 / PyOpenGL**.
+- Powered by community tooling including **AnimeStudio**, **vgmstream**, **Blender**, and **PySide6 / PyOpenGL**.
 - **License:** Distributed under the [Apache License 2.0](LICENSE).
 - **Disclaimer:** OpenZenless is an independent, fan-made tool for viewing and exporting assets from your own copy of *Zenless Zone Zero*. It is not affiliated with, endorsed by, or associated with HoYoverse / miHoYo. All game assets remain the property of their respective copyright holders.

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-1.3.0}"
+VERSION="${1:-1.4.0}"
 ARCH="${ARCH:-$(uname -m)}"
 APPDIR="$ROOT/dist/OpenZenless.AppDir"
 OUT_APPIMAGE="$ROOT/dist/OpenZenless-${VERSION}-${ARCH}.AppImage"
@@ -21,6 +21,11 @@ cp "$ROOT/openzenless.py" "$ROOT/README.md" "$ROOT/requirements.txt" "$ROOT/text
 cp "$ROOT/packaging/bootstrap_env.sh" "$APPDIR/usr/share/openzenless/bootstrap_env.sh"
 chmod +x "$APPDIR/usr/share/openzenless/bootstrap_env.sh"
 cp -r "$ROOT/openzenless" "$ROOT/assets" "$ROOT/docs" "$APPDIR/usr/share/openzenless/"
+if [ -x "$ROOT/target/release/openzenless-rs" ]; then
+  mkdir -p "$APPDIR/usr/share/openzenless/bin"
+  cp "$ROOT/target/release/openzenless-rs" "$APPDIR/usr/share/openzenless/bin/openzenless-rs"
+  chmod +x "$APPDIR/usr/share/openzenless/bin/openzenless-rs"
+fi
 find "$APPDIR/usr/share/openzenless" -name "__pycache__" -type d -exec rm -rf {} +
 find "$APPDIR/usr/share/openzenless" -name "*.py[cod]" -delete
 

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-1.3.0}"
+VERSION="${1:-1.4.0}"
 OUT_DIR="$ROOT_DIR/dist"
 BUILD_DIR="$ROOT_DIR/build/win64"
 
@@ -119,6 +119,10 @@ cp "$ROOT_DIR/README.md" "$PDIR/"
 cp -a "$ROOT_DIR/openzenless" "$PDIR/"
 cp -a "$ROOT_DIR/assets" "$PDIR/"
 cp -a "$ROOT_DIR/docs" "$PDIR/"
+if [ -f "$ROOT_DIR/target/x86_64-pc-windows-gnu/release/openzenless-rs.exe" ]; then
+    mkdir -p "$PDIR/bin"
+    cp "$ROOT_DIR/target/x86_64-pc-windows-gnu/release/openzenless-rs.exe" "$PDIR/bin/openzenless-rs.exe"
+fi
 mkdir -p "$PDIR/packaging"
 cp "$ROOT_DIR/packaging/bootstrap_env.sh" "$PDIR/packaging/"
 find "$PDIR" -name "__pycache__" -prune -exec rm -rf {} +
