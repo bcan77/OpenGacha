@@ -1285,6 +1285,11 @@ def load_game_materials(model_dir: Path) -> dict[str, dict]:
             else:
                 alpha_clip = raw_alpha_clip
                 blend = raw_blend or is_transparent_sh or is_water
+            em_flag = fl.get("_Emission")
+            if em_flag is None:
+                em_flag = fl.get("_EmissionEnabled")
+            emissive_enabled = True if em_flag is None else (float(em_flag) > 0.5)
+            is_char_shader = ("character/" in sh_low) or ("napavatar" in sh_low)
             out[key] = {
                 "shader": shader,
                 "is_decal": is_decal,
@@ -1294,6 +1299,8 @@ def load_game_materials(model_dir: Path) -> dict[str, dict]:
                 "cutoff": cutoff,
                 "blend": blend,
                 "double_sided": float(fl.get("_Cull", 2.0)) < 0.5,
+                "emissive_enabled": emissive_enabled,
+                "is_char_shader": is_char_shader,
                 "smoothness": max(0.025, min(0.14, float(fl.get("_AlbedoSmoothness", 0.05)))),
                 "specular": max(
                     0.06,

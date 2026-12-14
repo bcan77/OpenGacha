@@ -131,6 +131,7 @@ class GLSubMesh:
     shadow_tint: tuple[float, float, float] = (0.84, 0.80, 0.86)
     spec_color: tuple[float, float, float] = (1.0, 1.0, 1.0)
     emissive_factor: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    emissive_use_base: bool = False
     metallic: float = 0.0
     roughness: float = 0.92
     is_face: bool = False
@@ -442,9 +443,20 @@ def load_unity_anim(path: Path) -> UnityAnimClip:
 
 
 _FACE_BONE_RE = re.compile(
-    r"(face|facial|eye|brow|lash|lid|lip|mouth|jaw|tooth|teeth|tongue|cheek|chin|nose|ear|wis|pupil|iris|blink)",
+    r"(?:^|[_\-\s.])(face|facial|eye|eyes|eyeball|eyebrow|eyelash|eyelid|brow|lash|lid|lip|lips|mouth|jaw|tooth|teeth|tongue|cheek|chin|nose|ear|ears|pupil|iris|blink)(?:$|[_\-\s.0-9])",
     re.IGNORECASE,
 )
+
+_FACE_CLIP_NAME_RE = re.compile(
+    r"(?:^|[_\-\s.])(facial|face_?anim|face_?expr|expression|blink|lipsync|lip_?sync)(?:$|[_\-\s.0-9])",
+    re.IGNORECASE,
+)
+
+
+def is_face_anim_clip(path_or_name: Path | str) -> bool:
+    """Return True only for dedicated facial-expression / blink / lip-sync clips."""
+    stem = path_or_name.stem if isinstance(path_or_name, Path) else Path(str(path_or_name)).stem
+    return bool(_FACE_CLIP_NAME_RE.search(stem))
 
 
 def _eval_scalar_curve(times: np.ndarray, vals: np.ndarray, t: float) -> float:
@@ -1131,6 +1143,10 @@ def load_glb_scene(path: Path) -> GLScene:
                 double_sided = False
                 mat_name = ""
                 emissive_factor = (0.0, 0.0, 0.0)
+                emissive_use_base = False
+                bct_src = None
+                em_tex_idx = None
+                em_src = None
                 metallic = 0.0
                 roughness = 0.92
                 mat_idx = _g(prim, "material")
@@ -1145,6 +1161,11 @@ def load_glb_scene(path: Path) -> GLScene:
                     ef = _g(mat, "emissiveFactor")
                     if ef and len(ef) >= 3:
                         emissive_factor = (float(ef[0]), float(ef[1]), float(ef[2]))
+                    em_tex = _g(mat, "emissiveTexture")
+                    if em_tex is not None:
+                        em_tex_idx = _g(em_tex, "index")
+                        if em_tex_idx is not None and 0 <= em_tex_idx < len(textures):
+                            em_src = _g(textures[em_tex_idx], "source")
                     pbr = _g(mat, "pbrMetallicRoughness")
                     if pbr is not None:
                         bcf = _g(pbr, "baseColorFactor")
@@ -1161,6 +1182,8 @@ def load_glb_scene(path: Path) -> GLScene:
                         if bct is not None:
                             bct_idx = _g(bct, "index")
                             if bct_idx is not None:
+                                if 0 <= bct_idx < len(textures):
+                                    bct_src = _g(textures[bct_idx], "source")
                                 tex_data = _decode_gltf_texture(
                                     gltf, blob, bct_idx, path.parent, tex_cache, max_dim=max_tex_dim, img_cache=img_cache
                                 )
@@ -1264,6 +1287,41 @@ def load_glb_scene(path: Path) -> GLScene:
                     shadow_tint = gm["shadow_tint"]
                     spec_color = gm["spec_color"]
 
+                is_char_mat = bool(
+                    (gm and gm.get("is_char_shader"))
+                    or path.stem.lower().startswith(("avatar_", "npc_", "bangboo_"))
+                    or path.parent.name.lower().startswith(("avatar_", "npc_", "bangboo_"))
+                )
+                is_neon_mat = any(
+                    t in hint for t in ("neon", "hologram", "screen", "monitor", "billboard", "led", "sign_light", "glow", "emiss")
+                )
+                if gm is not None and gm.get("emissive_enabled") is False:
+                    emissive_factor = (0.0, 0.0, 0.0)
+                    emissive_use_base = False
+                elif em_tex_idx is not None:
+                    if is_char_mat and not is_neon_mat:
+                        emissive_factor = (0.0, 0.0, 0.0)
+                        emissive_use_base = False
+                    elif tex_data is not None and em_src is not None and em_src == bct_src:
+                        emissive_use_base = True
+                    elif tex_data is not None:
+                        em_dec = _decode_gltf_texture(
+                            gltf, blob, em_tex_idx, path.parent, tex_cache, max_dim=256, img_cache=img_cache
+                        )
+                        if em_dec is not None:
+                            rgb = np.frombuffer(em_dec[0], dtype=np.uint8).reshape(-1, 4)[:, :3]
+                            mean_rgb = rgb.mean(axis=0) / 255.0 if len(rgb) else np.ones(3, dtype=np.float32)
+                            emissive_factor = (
+                                emissive_factor[0] * float(mean_rgb[0]) * 0.65,
+                                emissive_factor[1] * float(mean_rgb[1]) * 0.65,
+                                emissive_factor[2] * float(mean_rgb[2]) * 0.65,
+                            )
+                            emissive_use_base = True
+                        else:
+                            emissive_factor = (0.0, 0.0, 0.0)
+                elif is_char_mat and tex_data is not None and not is_neon_mat and max(emissive_factor) >= 0.85:
+                    emissive_factor = (0.0, 0.0, 0.0)
+
                 keep_blend = bool(
                     gm and ("transparent" in (gm.get("shader") or "").lower() or gm.get("is_decal") or gm.get("is_water"))
                 )
@@ -1350,6 +1408,7 @@ def load_glb_scene(path: Path) -> GLScene:
                         shadow_tint=shadow_tint,
                         spec_color=spec_color,
                         emissive_factor=emissive_factor,
+                        emissive_use_base=emissive_use_base,
                         metallic=metallic,
                         roughness=roughness,
                         is_face=is_face,
@@ -1907,6 +1966,7 @@ uniform sampler2D u_tex;
 uniform int u_use_tex;
 uniform vec4 u_color;
 uniform vec3 u_emissive;
+uniform int u_emissive_use_base;
 uniform int u_alpha_mode;
 uniform float u_alpha_cutoff;
 uniform int u_is_sky;
@@ -2067,7 +2127,11 @@ void main() {
         }
         lit = clamp(lit + extra_lit, 0.0, 1.0);
     }
-    lit = clamp(lit + u_emissive, 0.0, 1.0);
+    if (u_emissive_use_base == 1) {
+        lit = clamp(max(lit, base.rgb * u_emissive), 0.0, 1.0);
+    } else {
+        lit = clamp(lit + u_emissive, 0.0, 1.0);
+    }
     gl_FragColor = vec4(lit, u_alpha_mode == 2 ? base.a : 1.0);
 }
 """
@@ -3348,7 +3412,7 @@ class GLBViewport(QOpenGLWidget):
             self._u_locs = {
                 name: prog.uniformLocation(name)
                 for name in (
-                    "u_tex", "u_use_tex", "u_color", "u_emissive", "u_alpha_mode", "u_alpha_cutoff",
+                    "u_tex", "u_use_tex", "u_color", "u_emissive", "u_emissive_use_base", "u_alpha_mode", "u_alpha_cutoff",
                     "u_is_sky", "u_is_face", "u_toon_enabled", "u_cam_pos", "u_light_dir",
                     "u_toon_smooth", "u_toon_spec", "u_rim_glow", "u_rim_color",
                     "u_shallow_tint", "u_shadow_tint", "u_spec_color",
@@ -3929,6 +3993,10 @@ class GLBViewport(QOpenGLWidget):
         if last_u.get("em") != sm.emissive_factor and ul.get("u_emissive", -1) >= 0:
             gl.glUniform3f(ul["u_emissive"], float(sm.emissive_factor[0]), float(sm.emissive_factor[1]), float(sm.emissive_factor[2]))
             last_u["em"] = sm.emissive_factor
+        em_base_i = 1 if getattr(sm, "emissive_use_base", False) else 0
+        if last_u.get("em_base") != em_base_i and ul.get("u_emissive_use_base", -1) >= 0:
+            gl.glUniform1i(ul["u_emissive_use_base"], em_base_i)
+            last_u["em_base"] = em_base_i
         if last_u.get("am") != am_int and ul.get("u_alpha_mode", -1) >= 0:
             gl.glUniform1i(ul["u_alpha_mode"], am_int)
             last_u["am"] = am_int
@@ -4982,7 +5050,7 @@ class GLBViewport(QOpenGLWidget):
             keys = self._bone_keys[i] if i < len(self._bone_keys) else (b.name,)
             pc = rc = sc_c = None
             eval_t = t
-            if face_clip is not None and (clip is None or _FACE_BONE_RE.search(b.name)):
+            if face_clip is not None and _FACE_BONE_RE.search(b.name):
                 fpc = self._lookup_curve(face_clip.pos_curves, keys)
                 frc = self._lookup_curve(face_clip.rot_curves, keys)
                 fsc = self._lookup_curve(face_clip.scale_curves, keys)
@@ -5938,6 +6006,7 @@ class NativeViewerWidget(QWidget):
         self.face_anim_combo.blockSignals(True)
         self.face_anim_combo.clear()
         self.face_anim_combo.addItem("(None — Base Face)", None)
+        self.face_anim_combo.setEnabled(True)
         self.face_anim_combo.blockSignals(False)
         self.btn_anim_play.setEnabled(False)
         self.anim_slider.setEnabled(False)
@@ -6268,16 +6337,19 @@ class NativeViewerWidget(QWidget):
                 continue
             seen_paths.add(rp)
             seen_stems.add(sl)
-            self.anim_combo.addItem(af.stem, str(af))
             unique_anims.append(af)
-        face_clips = [af for af in unique_anims if "facial" in af.stem.lower() or "face" in af.stem.lower()]
-        other_clips = [af for af in unique_anims if af not in face_clips]
-        for af in face_clips:
-            self.face_anim_combo.addItem(af.stem, str(af))
-        if face_clips and other_clips:
-            self.face_anim_combo.insertSeparator(self.face_anim_combo.count())
-        for af in other_clips:
-            self.face_anim_combo.addItem(af.stem, str(af))
+        face_clips = [af for af in unique_anims if is_face_anim_clip(af)]
+        body_clips = [af for af in unique_anims if not is_face_anim_clip(af)]
+        for af in body_clips:
+            self.anim_combo.addItem(af.stem, str(af))
+        if face_clips:
+            for af in face_clips:
+                self.face_anim_combo.addItem(af.stem, str(af))
+            self.face_anim_combo.setEnabled(True)
+        else:
+            self.face_anim_combo.clear()
+            self.face_anim_combo.addItem("(No Facial Clips)", None)
+            self.face_anim_combo.setEnabled(False)
         self.anim_combo.blockSignals(False)
         self.face_anim_combo.blockSignals(False)
         self.anim_bar_widget.setVisible(len(unique_anims) > 0)

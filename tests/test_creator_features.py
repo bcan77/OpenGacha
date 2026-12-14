@@ -1,6 +1,8 @@
 """Offline unit tests for content-creator features (lights, VFX filtering, root motion, morphs, Blender export, shaders)."""
 from __future__ import annotations
 
+import ast
+import json
 import pathlib
 import struct
 import tempfile
@@ -313,6 +315,207 @@ AnimationClip:
         self.assertNotIn("Add Character to Scene...", v3d_src)
         for token in ("Green Screen", "Transparent PNG", "u_num_lights", "u_is_billboard", "face_anim_combo"):
             self.assertIn(token, v3d_src)
+
+    @unittest.skipIf(viewer3d is None or np is None, "viewer3d/numpy dependencies not installed")
+    def test_face_anim_clip_and_bone_classification(self):
+        for yes_clip in (
+            "Avatar_Female_Size02_Anbi_Ani_Galgame_Facial_Happy.anim",
+            "Avatar_Female_Size02_Lindverne_Ani_Gal_Facial_Blink_Idle.anim",
+            "Facial_Smile.anim",
+        ):
+            self.assertTrue(viewer3d.is_face_anim_clip(yes_clip), yes_clip)
+        for no_clip in (
+            "Avatar_Female_Size02_Anbi_Ani_Attack_Normal_01.anim",
+            "Avatar_Female_Size02_Anbi_Ani_Galgame_Happy_Loop.anim",
+            "Avatar_Female_Size02_Anbi_Ani_UI_MainPage_01.anim",
+            "Surface_Walk.anim",
+        ):
+            self.assertFalse(viewer3d.is_face_anim_clip(no_clip), no_clip)
+
+        for yes_bone in ("Eye_L", "Eye_R", "Skn_Wis_Eye_L", "Bdy_M_Mouth", "Ctr_Down_Teeth", "Ctr_L_Ear_01"):
+            self.assertIsNotNone(viewer3d._FACE_BONE_RE.search(yes_bone), yes_bone)
+        for no_bone in (
+            "Bip001 L Forearm",
+            "Bip001_L_ForeTwist",
+            "Bip001 L Thigh_Twis",
+            "AvatarCollider",
+            "Avatar_Female_Size02_BelleSwimwear",
+            "Avatar_Male_Size01_Wise",
+        ):
+            self.assertIsNone(viewer3d._FACE_BONE_RE.search(no_bone), no_bone)
+
+        bones = [
+            _make_bone("Root", -1),
+            _make_bone("Bip001", 0, (0.0, 0.9, 0.0)),
+            _make_bone("Skn_Wis_Eye_L", 1, (-0.1, 0.5, 0.1)),
+        ]
+        sm = viewer3d.GLSubMesh(
+            positions=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32),
+            normals=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype=np.float32),
+            uvs=None,
+            indices=np.array([0, 1, 0], dtype=np.uint32),
+            color=np.ones(4, dtype=np.float32),
+        )
+        scene = viewer3d.GLScene(
+            source_path=pathlib.Path("/tmp/test_face_only.glb"),
+            submeshes=[sm],
+            center=np.zeros(3, dtype=np.float32),
+            radius=1.0,
+            bmin_y=0.0,
+            vertex_count=2,
+            triangle_count=1,
+            bones=bones,
+        )
+        face_clip = viewer3d.UnityAnimClip(
+            path=pathlib.Path("/tmp/facial_smile.anim"),
+            name="Facial_Smile",
+            duration=1.0,
+            rot_curves={
+                "Bip001": (
+                    np.array([0.0, 1.0], dtype=np.float32),
+                    np.array([[0.0, 0.0, 0.0, 1.0], [0.0, 0.7071, 0.0, 0.7071]], dtype=np.float32),
+                ),
+                "Skn_Wis_Eye_L": (
+                    np.array([0.0, 1.0], dtype=np.float32),
+                    np.array([[0.0, 0.0, 0.0, 1.0], [0.0, 0.2588, 0.0, 0.9659]], dtype=np.float32),
+                ),
+            },
+            pos_curves={
+                "Bip001": (
+                    np.array([0.0, 1.0], dtype=np.float32),
+                    np.array([[0.0, 0.9, 0.0], [3.0, 0.9, 2.0]], dtype=np.float32),
+                ),
+            },
+            scale_curves={},
+        )
+        vp = _new_headless_viewport(scene)
+        vp.anim_clip = None
+        vp.face_anim_clip = face_clip
+        vp.face_anim_time = 0.999
+        worlds = viewer3d.GLBViewport._eval_animated_bones(vp)
+        self.assertAlmostEqual(float(worlds[1][0, 3]), 0.0, places=4)
+        self.assertAlmostEqual(float(worlds[1][2, 3]), 0.0, places=4)
+        self.assertGreater(abs(float(worlds[2][0, 2])), 0.1)
+
+    @staticmethod
+    def _build_minimal_emissive_glb(out_path: pathlib.Path, materials: list[dict]) -> pathlib.Path:
+        from PIL import Image
+        import io
+        buf = io.BytesIO()
+        Image.new("RGBA", (2, 2), (80, 160, 220, 255)).save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+        pos_bytes = struct.pack("<9f", 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+        nrm_bytes = struct.pack("<9f", 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+        uv_bytes = struct.pack("<6f", 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+        idx_bytes = struct.pack("<3H", 0, 1, 2) + b"\x00\x00"
+        png_pad = b"\x00" * ((4 - (len(png_bytes) % 4)) % 4)
+        bin_blob = pos_bytes + nrm_bytes + uv_bytes + idx_bytes + png_bytes + png_pad
+        prims = [
+            {"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3, "material": mi}
+            for mi in range(len(materials))
+        ]
+        gltf = {
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": out_path.stem, "mesh": 0}],
+            "meshes": [{"name": "Mesh", "primitives": prims}],
+            "materials": materials,
+            "textures": [{"source": 0}],
+            "images": [{"mimeType": "image/png", "bufferView": 4}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": len(pos_bytes)},
+                {"buffer": 0, "byteOffset": len(pos_bytes), "byteLength": len(nrm_bytes)},
+                {"buffer": 0, "byteOffset": len(pos_bytes) + len(nrm_bytes), "byteLength": len(uv_bytes)},
+                {"buffer": 0, "byteOffset": len(pos_bytes) + len(nrm_bytes) + len(uv_bytes), "byteLength": 6},
+                {"buffer": 0, "byteOffset": len(pos_bytes) + len(nrm_bytes) + len(uv_bytes) + len(idx_bytes), "byteLength": len(png_bytes)},
+            ],
+            "buffers": [{"byteLength": len(bin_blob)}],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"},
+                {"bufferView": 3, "componentType": 5123, "count": 3, "type": "SCALAR"},
+            ],
+        }
+        jbytes = json.dumps(gltf).encode("utf-8")
+        jpad = b" " * ((4 - (len(jbytes) % 4)) % 4)
+        jchunk = jbytes + jpad
+        total = 12 + 8 + len(jchunk) + 8 + len(bin_blob)
+        hdr = struct.pack("<3I", 0x46546C67, 2, total)
+        ch0 = struct.pack("<2I", len(jchunk), 0x4E4F534A) + jchunk
+        ch1 = struct.pack("<2I", len(bin_blob), 0x004E4942) + bin_blob
+        out_path.write_bytes(hdr + ch0 + ch1)
+        return out_path
+
+    @unittest.skipIf(viewer3d is None or np is None, "viewer3d/numpy dependencies not installed")
+    def test_character_emissive_guard_in_viewer3d_and_blender_convert(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            mat_dir = td_p / "Material"
+            mat_dir.mkdir()
+            (mat_dir / "MAT_Anbi_Hair.json").write_text(json.dumps({
+                "m_Shader": {"Name": "miHoYo/Character/NapAvatarStandard"},
+                "m_SavedProperties": {
+                    "m_Floats": {"_Emission": 0.0},
+                    "m_Colors": {"_EmissionColor": {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0}},
+                    "m_TexEnvs": {},
+                },
+            }))
+            (mat_dir / "MAT_Anbi_Weapon_Fire.json").write_text(json.dumps({
+                "m_Shader": {"Name": "miHoYo/Character/NapAvatarStandard"},
+                "m_SavedProperties": {
+                    "m_Floats": {"_Emission": 1.0},
+                    "m_Colors": {"_EmissionColor": {"r": 1.5, "g": 1.5, "b": 1.5, "a": 1.0}},
+                    "m_TexEnvs": {},
+                },
+            }))
+            char_glb = self._build_minimal_emissive_glb(
+                td_p / "Avatar_Test_Anbi.glb",
+                [
+                    {
+                        "name": "MAT_Anbi_Hair.001",
+                        "emissiveFactor": [1, 1, 1],
+                        "emissiveTexture": {"index": 0},
+                        "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+                    },
+                    {
+                        "name": "MAT_Anbi_Weapon_Fire.001",
+                        "emissiveFactor": [1, 1, 1],
+                        "emissiveTexture": {"index": 0},
+                        "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+                    },
+                ],
+            )
+            char_scene = viewer3d.load_glb_scene(char_glb)
+            self.assertEqual(len(char_scene.submeshes), 2)
+            for sm in char_scene.submeshes:
+                self.assertEqual(sm.emissive_factor, (0.0, 0.0, 0.0))
+                self.assertFalse(sm.emissive_use_base)
+
+            stage_dir = td_p / "Stage_Dir"
+            stage_dir.mkdir()
+            stage_glb = self._build_minimal_emissive_glb(
+                stage_dir / "Stage_NeonTest.glb",
+                [
+                    {
+                        "name": "MAT_Neon_Sign",
+                        "emissiveFactor": [1, 1, 1],
+                        "emissiveTexture": {"index": 0},
+                        "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+                    },
+                ],
+            )
+            stage_scene = viewer3d.load_glb_scene(stage_glb)
+            self.assertEqual(len(stage_scene.submeshes), 1)
+            self.assertTrue(stage_scene.submeshes[0].emissive_use_base)
+            self.assertEqual(stage_scene.submeshes[0].emissive_factor, (1.0, 1.0, 1.0))
+
+        bc_path = pathlib.Path(__file__).resolve().parents[1] / "openzenless" / "blender_convert.py"
+        bc_src = bc_path.read_text(encoding="utf-8")
+        ast.parse(bc_src, filename=str(bc_path))
+        self.assertIn("_em_enabled", bc_src)
+        self.assertIn("_is_char_sh", bc_src)
 
 
 if __name__ == "__main__":

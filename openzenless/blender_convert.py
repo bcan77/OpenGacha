@@ -830,8 +830,13 @@ for _mp in _all_mat_jsons:
             _mt_bl = (_bl_entry.get('m_Texture') or {}) if isinstance(_bl_entry, dict) else {}
             if isinstance(_mt_bl, dict) and (_mt_bl.get('Name') or '').strip() and not _mt_bl.get('IsNull', False):
                 _blinds_tex = (_mt_bl.get('Name') or '').strip().lower()
+        _em_flag = _fl.get('_Emission')
+        if _em_flag is None:
+            _em_flag = _fl.get('_EmissionEnabled')
+        _em_enabled = True if _em_flag is None else (float(_em_flag) > 0.5)
+        _is_char_sh = ('character/' in _sh) or ('napavatar' in _sh) or ('avatar' in _sh)
         _em_col = None
-        if isinstance(_cols, dict):
+        if _em_enabled and not _is_char_sh and isinstance(_cols, dict):
             for _ec_k in ('_EmissionColor', '_EmissiveColor', '_GlowColor'):
                 _ec_v = _cols.get(_ec_k)
                 if isinstance(_ec_v, dict) and all(c in _ec_v for c in ('r', 'g', 'b')):
@@ -839,7 +844,7 @@ for _mp in _all_mat_jsons:
                     if max(_er, _eg, _eb) > 0.05:
                         _em_col = [min(1.0, max(0.0, _er)), min(1.0, max(0.0, _eg)), min(1.0, max(0.0, _eb))]
                         break
-        _em_str = float(_fl.get('_EmissionIntensity') or _fl.get('_EmissionStrength') or _fl.get('_BloomFactor') or 0.0)
+        _em_str = float(_fl.get('_EmissionIntensity') or _fl.get('_EmissionStrength') or _fl.get('_BloomFactor') or 0.0) if (_em_enabled and not _is_char_sh) else 0.0
         _meta_rec = {
             'shader': _sh,
             'alpha_clip': _raw_clip,
@@ -850,6 +855,8 @@ for _mp in _all_mat_jsons:
             'smoothness': _smoothness,
             'has_metallic_map': _has_metal_map,
             'blinds_tex': _blinds_tex,
+            'emissive_enabled': _em_enabled,
+            'is_char_shader': _is_char_sh,
             'emissive_color': _em_col,
             'emissive_strength': _em_str,
         }
@@ -1312,10 +1319,12 @@ for mat in bpy.data.materials:
             _e_cand = _re.sub(r'_(?:d|diff|diffuse|albedo)$', '_e', _bst) if _bst.endswith(('_d', '_diff', '_diffuse', '_albedo')) else (_bst + '_e')
             if _e_cand in _png_by_stem:
                 _em_tex_fp = _png_by_stem[_e_cand]
-        _is_neon_mat = any(t in ml for t in ('neon', 'hologram', 'screen', 'monitor', 'billboard', 'led', 'sign_light', 'glow', 'emiss'))
-        _gm_ecol = _gm.get('emissive_color') if _gm is not None else None
-        _gm_estr = float(_gm.get('emissive_strength') or 0.0) if _gm is not None else 0.0
-        if _em_tex_fp:
+        _gm_em_en = True if _gm is None else bool(_gm.get('emissive_enabled', True))
+        _gm_is_char = bool(_gm.get('is_char_shader', False)) if _gm is not None else False
+        _is_neon_mat = (not _gm_is_char) and any(t in ml for t in ('neon', 'hologram', 'screen', 'monitor', 'billboard', 'led', 'sign_light', 'glow', 'emiss'))
+        _gm_ecol = (_gm.get('emissive_color') if (_gm is not None and _gm_em_en and not _gm_is_char) else None)
+        _gm_estr = float(_gm.get('emissive_strength') or 0.0) if (_gm is not None and _gm_em_en and not _gm_is_char) else 0.0
+        if _em_tex_fp and _gm_em_en:
             _eimg = bpy.data.images.load(_em_tex_fp, check_existing=True)
             _etex = nt.nodes.new('ShaderNodeTexImage')
             _etex.image = _eimg
@@ -1365,7 +1374,9 @@ if _is_char_dir and _master_arm is not None and _anim_dir and os.path.isdir(_ani
         def _anim_prio(_p):
             _nl = _p.stem.lower()
             _rank = 5
-            if 'idle' in _nl or 'maincity' in _nl:
+            if 'facial' in _nl or '_face_' in _nl:
+                _rank = 4
+            elif 'idle' in _nl or 'maincity' in _nl:
                 _rank = 0
             elif any(k in _nl for k in ('stand', 'walk', 'run', 'sprint')):
                 _rank = 1
