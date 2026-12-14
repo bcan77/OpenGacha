@@ -49,8 +49,8 @@ def send_daily_active_ping(
     force: bool = False,
     timeout: float = 4.0,
 ) -> dict:
-    """Send at most one anonymous daily active user ping per UTC day to the Cloudflare Worker."""
-    if not force and not cfg.is_daily_counter_enabled():
+    """Send at most one anonymous daily active user ping per UTC day when telemetry is enabled."""
+    if not force and not cfg.is_telemetry_enabled():
         return {"status": "disabled"}
 
     base = (endpoint if endpoint is not None else cfg.get_dau_endpoint()).strip().rstrip("/")
@@ -130,5 +130,126 @@ def send_daily_active_ping_async(
             on_done(res)
 
     th = threading.Thread(target=_worker, name="oz-dau-ping", daemon=True)
+    th.start()
+    return th
+
+
+def _post_telemetry_json(
+    path_suffix: str,
+    payload: dict,
+    *,
+    ver: str,
+    endpoint: str | None = None,
+    timeout: float = 4.0,
+) -> dict:
+    base = (endpoint if endpoint is not None else cfg.get_dau_endpoint()).strip().rstrip("/")
+    if not base:
+        return {"status": "unconfigured"}
+    req = urllib.request.Request(
+        f"{base}{path_suffix}",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": f"OpenZenless/{ver or '0'}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status_code = int(getattr(resp, "status", 200))
+            body = resp.read().decode("utf-8", errors="replace")
+        if status_code < 200 or status_code >= 300:
+            return {"status": "error", "error": f"HTTP {status_code}"}
+        parsed = json.loads(body) if body.strip() else {}
+        return {"status": "ok", **(parsed if isinstance(parsed, dict) else {})}
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError, OSError) as exc:
+        return {"status": "error", "error": str(exc)}
+
+
+def send_export_telemetry(
+    *,
+    category: str,
+    status: str,
+    duration_ms: int,
+    item_count: int = 1,
+    error_code: str = "",
+    app_version: str | None = None,
+    endpoint: str | None = None,
+    force: bool = False,
+    timeout: float = 4.0,
+) -> dict:
+    """Submit anonymized export duration/status metrics (`POST /telemetry/export`)."""
+    if not force and not cfg.is_telemetry_enabled():
+        return {"status": "disabled"}
+    day = utc_today_str()
+    ver = str(app_version or _default_version()).strip().lstrip("vV")[:24]
+    salt = cfg.get_or_create_anonymous_salt()
+    payload = {
+        "client_id": compute_daily_client_id(salt, day),
+        "day": day,
+        "version": ver,
+        "os": normalize_os_name(),
+        "category": str(category or "general")[:48],
+        "status": str(status or "done")[:24],
+        "duration_ms": max(0, int(duration_ms or 0)),
+        "item_count": max(1, int(item_count or 1)),
+        "error_code": str(error_code or "")[:120],
+    }
+    return _post_telemetry_json("/telemetry/export", payload, ver=ver, endpoint=endpoint, timeout=timeout)
+
+
+def send_crash_telemetry(
+    report: dict,
+    *,
+    app_version: str | None = None,
+    endpoint: str | None = None,
+    force: bool = False,
+    timeout: float = 5.0,
+) -> dict:
+    """Submit a sanitized crash/error report automatically (`POST /telemetry/crash`)."""
+    if not isinstance(report, dict):
+        return {"status": "error", "error": "Invalid report"}
+    if not force and not cfg.is_telemetry_enabled():
+        return {"status": "disabled"}
+    day = utc_today_str()
+    ver = str(app_version or _default_version()).strip().lstrip("vV")[:24]
+    salt = cfg.get_or_create_anonymous_salt()
+    bcs = [str(b)[:160] for b in (report.get("breadcrumbs") or ())[-10:]]
+    payload = {
+        "client_id": compute_daily_client_id(salt, day),
+        "day": day,
+        "version": ver,
+        "os": normalize_os_name(),
+        "fingerprint": str(report.get("fingerprint") or "")[:32],
+        "context": str(report.get("context") or "runtime")[:48],
+        "title": str(report.get("title") or "Unexpected Error")[:180],
+        "message": str(report.get("message") or "")[:500],
+        "traceback": str(report.get("traceback") or "")[:6000],
+        "breadcrumbs": bcs,
+    }
+    return _post_telemetry_json("/telemetry/crash", payload, ver=ver, endpoint=endpoint, timeout=timeout)
+
+
+def send_export_telemetry_async(**kwargs) -> threading.Thread:
+    """Run `send_export_telemetry` on a background daemon thread."""
+    th = threading.Thread(
+        target=send_export_telemetry,
+        kwargs=kwargs,
+        name="oz-export-telemetry",
+        daemon=True,
+    )
+    th.start()
+    return th
+
+
+def send_crash_telemetry_async(report: dict, **kwargs) -> threading.Thread:
+    """Run `send_crash_telemetry` on a background daemon thread."""
+    th = threading.Thread(
+        target=send_crash_telemetry,
+        args=(report,),
+        kwargs=kwargs,
+        name="oz-crash-telemetry",
+        daemon=True,
+    )
     th.start()
     return th

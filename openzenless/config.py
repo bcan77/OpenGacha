@@ -66,6 +66,7 @@ CONFIG_DIR = _resolve_config_dir()
 DATA_DIR = _resolve_data_dir()
 TOOLS_DIR = DATA_DIR / "tools"
 CRASH_REPORTS_DIR = DATA_DIR / "crash_reports"
+EXPORT_HISTORY_FILE = DATA_DIR / "export_history.json"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 GITHUB_REPO = "bcan77/OpenZenless"
 GITHUB_ISSUES_URL = f"https://github.com/{GITHUB_REPO}/issues/new"
@@ -254,6 +255,86 @@ def set_cdn_preferences(auto_pull: bool | None = None, region: str | None = None
         save_user_config(upd)
 
 
+_SUPPORTED_CDN_VOICE_LANGS: tuple[str, ...] = ("en-us", "ja-jp", "zh-cn", "ko-kr")
+
+
+def get_cdn_voice_langs() -> list[str]:
+    """Return persisted Game File Fetcher voice pack selections (defaults to `['en-us']`)."""
+    raw = load_user_config().get("cdn_voice_langs")
+    if isinstance(raw, list):
+        cleaned = [
+            str(x).strip().lower()
+            for x in raw
+            if str(x).strip().lower() in _SUPPORTED_CDN_VOICE_LANGS
+        ]
+        deduped = list(dict.fromkeys(cleaned))
+        return deduped
+    return ["en-us"]
+
+
+def set_cdn_voice_langs(langs: list[str]) -> list[str]:
+    """Persist selected Game File Fetcher voice pack language codes."""
+    cleaned = list(
+        dict.fromkeys(
+            str(x).strip().lower()
+            for x in (langs or ())
+            if str(x).strip().lower() in _SUPPORTED_CDN_VOICE_LANGS
+        )
+    )
+    save_user_config({"cdn_voice_langs": cleaned})
+    return cleaned
+
+
+_MAX_EXPORT_HISTORY = 200
+
+
+def get_export_history(limit: int = 100) -> list[dict]:
+    """Return newest-first persisted export history records (bounded to 200 items)."""
+    try:
+        if EXPORT_HISTORY_FILE.is_file():
+            data = json.loads(EXPORT_HISTORY_FILE.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, list):
+                rows = [r for r in data if isinstance(r, dict)]
+                return rows[: max(1, int(limit))] if limit and limit > 0 else rows
+    except Exception:
+        pass
+    return []
+
+
+def record_export_history(entry: dict) -> None:
+    """Append a finished export task record to persisted `export_history.json`."""
+    if not isinstance(entry, dict):
+        return
+    rec = {
+        "timestamp": str(entry.get("timestamp") or time.strftime("%Y-%m-%d %H:%M:%S")),
+        "title": str(entry.get("title") or "Export")[:180],
+        "category": str(entry.get("category") or "general")[:48],
+        "status": str(entry.get("status") or "done")[:24],
+        "duration_ms": max(0, int(entry.get("duration_ms") or 0)),
+        "dest_dir": str(entry.get("dest_dir") or ""),
+        "error": str(entry.get("error") or "")[:300],
+    }
+    try:
+        rows = get_export_history(limit=0)
+        rows.insert(0, rec)
+        EXPORT_HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        EXPORT_HISTORY_FILE.write_text(
+            json.dumps(rows[:_MAX_EXPORT_HISTORY], indent=2),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def clear_export_history() -> None:
+    """Delete persisted export history file."""
+    try:
+        if EXPORT_HISTORY_FILE.exists():
+            EXPORT_HISTORY_FILE.unlink()
+    except OSError:
+        pass
+
+
 def is_auto_error_reporting_enabled() -> bool:
     """Return True when automatic crash/error capture and reporting prompts are enabled."""
     env = os.environ.get("OPENZENLESS_AUTO_ERROR_REPORT", "").strip().lower()
@@ -309,23 +390,56 @@ def set_last_update_check_ts(ts: float) -> None:
     save_user_config({"last_update_check_ts": float(ts)})
 
 
-def is_daily_counter_enabled() -> bool:
-    """Return True unless user opted out via config, OPENZENLESS_DAILY_COUNTER=0, or DO_NOT_TRACK=1."""
+def get_telemetry_consent() -> bool | None:
+    """Return explicit opt-in telemetry state (`True`, `False`, or `None` if not yet chosen)."""
     dnt = os.environ.get("DO_NOT_TRACK", "").strip().lower()
     if dnt in ("1", "true", "yes", "on"):
         return False
-    env = os.environ.get("OPENZENLESS_DAILY_COUNTER", "").strip().lower()
-    if env in ("0", "false", "no", "off"):
+    for var in ("OPENZENLESS_TELEMETRY", "OPENZENLESS_DAILY_COUNTER"):
+        env = os.environ.get(var, "").strip().lower()
+        if env in ("0", "false", "no", "off"):
+            return False
+        if env in ("1", "true", "yes", "on"):
+            return True
+    val = load_user_config().get("telemetry_consent")
+    if isinstance(val, bool):
+        return val
+    return None
+
+
+def is_telemetry_enabled() -> bool:
+    """Return True only when user explicitly opted in (or enabled via env)."""
+    return get_telemetry_consent() is True
+
+
+def set_telemetry_consent(enabled: bool) -> None:
+    """Persist explicit opt-in / opt-out telemetry preference."""
+    save_user_config({
+        "telemetry_consent": bool(enabled),
+        "telemetry_prompted": True,
+        "daily_counter_enabled": bool(enabled),
+    })
+
+
+def needs_telemetry_prompt() -> bool:
+    """Return True when the first-launch telemetry consent prompt has not been answered."""
+    if os.environ.get("DO_NOT_TRACK", "").strip():
         return False
-    if env in ("1", "true", "yes", "on"):
-        return True
-    val = load_user_config().get("daily_counter_enabled")
-    return True if val is None else bool(val)
+    if os.environ.get("OPENZENLESS_TELEMETRY", "").strip():
+        return False
+    if os.environ.get("OPENZENLESS_DAILY_COUNTER", "").strip():
+        return False
+    return not bool(load_user_config().get("telemetry_prompted"))
+
+
+def is_daily_counter_enabled() -> bool:
+    """Return True when telemetry opt-in is enabled (strict opt-in; honors DO_NOT_TRACK=1)."""
+    return is_telemetry_enabled()
 
 
 def set_daily_counter_enabled(enabled: bool) -> None:
-    """Persist the anonymous daily active user ping preference."""
-    save_user_config({"daily_counter_enabled": bool(enabled)})
+    """Persist telemetry / daily ping preference."""
+    set_telemetry_consent(enabled)
 
 
 def get_dau_endpoint() -> str:

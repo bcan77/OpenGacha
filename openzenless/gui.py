@@ -29,6 +29,7 @@ from .exporters import (
     cancel_active_exports,
     collect_entry_required_blks,
     collect_map_required_blks,
+    decode_single_bnk_wem_to_wav,
     decode_single_pck_wem_to_wav,
     export_audio_entries,
     export_audio_pck,
@@ -96,6 +97,14 @@ def launch_gui(root_path: Path):
         QStatusBar, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser,
         QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
     )
+    from .ui_panels import build_ui_panel_classes
+    (
+        TelemetryConsentDialog,
+        StorageManagerDialog,
+        QuickJumpDialog,
+        SpriteGalleryWidget,
+        TextMapBrowserDialog,
+    ) = build_ui_panel_classes()
 
     def _fit_to_screen(widget, pref_w: int, pref_h: int):
         scr = QGuiApplication.primaryScreen()
@@ -1372,8 +1381,10 @@ def launch_gui(root_path: Path):
 
             voice_row = QHBoxLayout()
             self.voice_checks: dict[str, QCheckBox] = {}
+            saved_vlangs = set(cfg.get_cdn_voice_langs())
             for code, label in VOICE_LANGS:
                 chk = QCheckBox(label)
+                chk.setChecked(code in saved_vlangs)
                 chk.stateChanged.connect(self._update_size_estimate)
                 self.voice_checks[code] = chk
                 voice_row.addWidget(chk)
@@ -1517,6 +1528,7 @@ def launch_gui(root_path: Path):
             reg = self.region_combo.currentData() or "global"
             prof = self.profile_combo.currentData() or "assets"
             langs = [c for c, chk in self.voice_checks.items() if chk.isChecked()]
+            cfg.set_cdn_voice_langs(langs)
             workers = self.workers_spin.value()
 
             self.log_box.clear()
@@ -2024,6 +2036,18 @@ def launch_gui(root_path: Path):
             cdn_opts.addWidget(self.cdn_region_combo)
             ws_lay.addLayout(cdn_opts)
 
+            voice_pref_row = QHBoxLayout()
+            voice_pref_row.addWidget(QLabel("CDN Voice Packs:"))
+            self.cdn_voice_checks: dict[str, QCheckBox] = {}
+            saved_vlangs = set(cfg.get_cdn_voice_langs())
+            for code, label in VOICE_LANGS:
+                vchk = QCheckBox(label)
+                vchk.setChecked(code in saved_vlangs)
+                self.cdn_voice_checks[code] = vchk
+                voice_pref_row.addWidget(vchk)
+            voice_pref_row.addStretch()
+            ws_lay.addLayout(voice_pref_row)
+
             self.status_lbl = QLabel("")
             self.status_lbl.setWordWrap(True)
             self.status_lbl.setStyleSheet("font-size: 11px;")
@@ -2166,6 +2190,8 @@ def launch_gui(root_path: Path):
             auto_cdn = self.chk_auto_cdn.isChecked()
             reg = str(self.cdn_region_combo.currentData() or "global")
             cfg.set_cdn_preferences(auto_pull=auto_cdn, region=reg)
+            if hasattr(self, "cdn_voice_checks"):
+                cfg.set_cdn_voice_langs([c for c, ch in self.cdn_voice_checks.items() if ch.isChecked()])
             if auto_cdn and not cfg.is_valid_game_root(p):
                 cdn_downloader.init_cdn_workspace(p, region=reg)
             self.selected_root = p
@@ -2663,6 +2689,10 @@ def launch_gui(root_path: Path):
         _CrashReportsDialog = CrashReportsDialog
         _PatchDiffDialog = PatchDiffDialog
         _UpdateAvailableDialog = UpdateAvailableDialog
+        _TelemetryConsentDialog = TelemetryConsentDialog
+        _StorageManagerDialog = StorageManagerDialog
+        _QuickJumpDialog = QuickJumpDialog
+        _TextMapBrowserDialog = TextMapBrowserDialog
         def __init__(self, initial_root: Path):
             super().__init__()
             self.setWindowTitle("OpenZenless — ZZZ Proprietary File Explorer")
@@ -2691,6 +2721,8 @@ def launch_gui(root_path: Path):
             self.texture_sections = load_texture_sections()
             self.audio_groups_cache: list[dict] | None = None
             self.audio_voices_cache: list[dict] | None = None
+            self.audio_tracks_cache: dict | None = None
+            self._audio_bnk_wem_id: int | None = None
             self._favorites: set[str] = cfg.get_favorites()
             self._active_voice_lang: str = ""
             self._active_voice_id: str = ""
@@ -2738,6 +2770,8 @@ def launch_gui(root_path: Path):
                 self.open_directory(self.files_root)
             if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
                 QTimer.singleShot(1500, self._run_startup_background_checks)
+                if cfg.needs_telemetry_prompt():
+                    QTimer.singleShot(1200, self._maybe_prompt_telemetry_consent)
 
         def _load_stage_blocks(self) -> dict[str, list[str]]:
             return load_stage_index()
@@ -2837,6 +2871,15 @@ def launch_gui(root_path: Path):
             self.act_patch_diff = QAction("Patch Diff / What's New...", self)
             self.act_patch_diff.triggered.connect(self.show_patch_diff_dialog)
             more_menu.addAction(self.act_patch_diff)
+            self.act_textmap = QAction("Subtitles && TextMap Browser...", self)
+            self.act_textmap.triggered.connect(self.show_textmap_browser)
+            more_menu.addAction(self.act_textmap)
+            self.act_quick_jump = QAction("Quick Jump... (Ctrl+K)", self)
+            self.act_quick_jump.triggered.connect(self.show_quick_jump)
+            more_menu.addAction(self.act_quick_jump)
+            self.act_storage = QAction("Storage, Components && History...", self)
+            self.act_storage.triggered.connect(self.show_storage_manager)
+            more_menu.addAction(self.act_storage)
             self.act_tools = QAction("Tools && Dependencies...", self)
             self.act_tools.triggered.connect(self.show_version_dialog)
             more_menu.addAction(self.act_tools)
@@ -2856,11 +2899,9 @@ def launch_gui(root_path: Path):
             self.act_auto_update.setChecked(cfg.is_auto_update_check_enabled())
             self.act_auto_update.toggled.connect(self._toggle_auto_update_check)
             more_menu.addAction(self.act_auto_update)
-            self.act_daily_counter = QAction("Anonymous Daily User Counter", self)
-            self.act_daily_counter.setCheckable(True)
-            self.act_daily_counter.setChecked(cfg.is_daily_counter_enabled())
-            self.act_daily_counter.toggled.connect(self._toggle_daily_counter)
-            more_menu.addAction(self.act_daily_counter)
+            self.act_telemetry = QAction("Telemetry && Privacy...", self)
+            self.act_telemetry.triggered.connect(self.show_telemetry_dialog)
+            more_menu.addAction(self.act_telemetry)
             self.act_auto_error_report = QAction("Auto Error Reporting", self)
             self.act_auto_error_report.setCheckable(True)
             self.act_auto_error_report.setChecked(cfg.is_auto_error_reporting_enabled())
@@ -2952,6 +2993,7 @@ def launch_gui(root_path: Path):
             center_lay.addLayout(filter_row)
 
             QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search)
+            QShortcut(QKeySequence("Ctrl+K"), self, activated=self.show_quick_jump)
             QShortcut(QKeySequence("Ctrl+E"), self, activated=self.open_batch_export_dialog)
             QShortcut(QKeySequence("Ctrl+Shift+Q"), self, activated=self._toggle_queue_drawer)
             QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._shortcut_queue_selected)
@@ -3442,8 +3484,27 @@ def launch_gui(root_path: Path):
                         invalidate_index_cache()
                         self.audio_groups_cache = None
                         self.audio_voices_cache = None
+                        self.audio_tracks_cache = None
                     elif payload.get("status") == "done":
                         self.curated_maps = load_curated_map_index()
+                fin_status = str(payload.get("status") or "done")
+                dur_ms = int((payload.get("elapsed") or 0.0) * 1000)
+                err_txt = str(payload.get("error") or "")
+                cfg.record_export_history({
+                    "title": str(payload.get("title") or ""),
+                    "category": cat or "general",
+                    "status": fin_status,
+                    "duration_ms": dur_ms,
+                    "dest_dir": str(payload.get("dest_dir") or ""),
+                    "error": err_txt,
+                })
+                telemetry.send_export_telemetry_async(
+                    category=cat or "general",
+                    status=fin_status,
+                    duration_ms=dur_ms,
+                    error_code=err_txt[:120],
+                    app_version=__version__,
+                )
                 if payload.get("status") == "done":
                     self.viewer_widget.refresh_catalog()
                     self._refresh_version_badge()
@@ -3664,6 +3725,52 @@ def launch_gui(root_path: Path):
             }
 
         @staticmethod
+        def _music_sfx_row_dict(m: dict) -> dict:
+            rel_path = str(m.get("rel_path") or "")
+            folder = str(m.get("folder") or "")
+            tag = str(m.get("lang") or "SFX")
+            sz = int(m.get("size") or 0)
+            return {
+                "cat": "audio",
+                "subkind": "music_sfx",
+                "kind_key": "music_sfx",
+                "name": str(m.get("name") or rel_path),
+                "status": f"{tag} • {human_size(sz)}",
+                "id": str(m.get("id") or rel_path),
+                "rel_path": rel_path,
+                "folder": folder,
+                "lang": tag,
+                "pck_path": str(m.get("pck_path") or ""),
+                "offset": int(m.get("offset") or 0),
+                "size": sz,
+                "stem": str(m.get("stem") or ""),
+                "search_extra": f"{rel_path} {folder} {tag}".lower(),
+            }
+
+        @staticmethod
+        def _bnk_sfx_row_dict(b: dict) -> dict:
+            wem_n = int(b.get("wem_count") or len(b.get("wem_ids") or ()))
+            sz = int(b.get("size") or 0)
+            ev_names = list(b.get("event_names") or ())
+            ev_txt = " ".join(ev_names).lower()
+            return {
+                "cat": "audio",
+                "subkind": "bnk_sfx",
+                "kind_key": "bnk_sfx",
+                "name": str(b.get("name") or b.get("id") or "soundbank.bnk"),
+                "status": f"{wem_n} SFX • {human_size(sz)}",
+                "id": str(b.get("id") or ""),
+                "bank_id": str(b.get("bank_id") or ""),
+                "pck_path": str(b.get("pck_path") or ""),
+                "offset": int(b.get("offset") or 0),
+                "size": sz,
+                "wem_ids": list(b.get("wem_ids") or ()),
+                "wem_count": wem_n,
+                "event_names": ev_names,
+                "search_extra": f"{b.get('bank_id', '')} {ev_txt}".strip().lower(),
+            }
+
+        @staticmethod
         def _fmt_audio_ms(ms: int) -> str:
             sec = max(0, int(ms) // 1000)
             return f"{sec // 60}:{sec % 60:02d}"
@@ -3705,10 +3812,13 @@ def launch_gui(root_path: Path):
             try:
                 player = QMediaPlayer(self)
                 out = QAudioOutput(self)
-                out.setVolume(0.85)
+                vol = (self.audio_vol_slider.value() / 100.0) if hasattr(self, "audio_vol_slider") else 0.85
+                out.setVolume(max(0.0, min(1.0, vol)))
                 player.setAudioOutput(out)
                 player.positionChanged.connect(self._on_audio_position_changed)
                 player.durationChanged.connect(self._on_audio_duration_changed)
+                if hasattr(player, "mediaStatusChanged"):
+                    player.mediaStatusChanged.connect(self._on_audio_media_status_changed)
                 if hasattr(player, "playbackStateChanged"):
                     player.playbackStateChanged.connect(self._on_audio_playback_state_changed)
                 elif hasattr(player, "stateChanged"):
@@ -3736,13 +3846,62 @@ def launch_gui(root_path: Path):
             else:
                 self.audio_status_lbl.setText(f"Selected {lang} — click ▶ Play to preview")
 
+        def _audio_preview_tag(self, r: dict | None) -> str:
+            if not r:
+                return ""
+            sk = r.get("subkind")
+            if sk == "voice_line":
+                langs = r.get("langs") or {}
+                return self._active_voice_lang if self._active_voice_lang in langs else next(iter(langs), "")
+            if sk == "music_sfx":
+                return "sfx"
+            if sk == "bnk_sfx":
+                wid = self.audio_bnk_wem_combo.currentData() if hasattr(self, "audio_bnk_wem_combo") else None
+                return f"bnk:{wid}" if wid is not None else ""
+            return ""
+
+        def _on_audio_volume_changed(self, val: int):
+            if self._audio_output is not None:
+                try:
+                    self._audio_output.setVolume(max(0.0, min(1.0, int(val) / 100.0)))
+                except Exception:
+                    pass
+
+        def _on_audio_media_status_changed(self, status):
+            try:
+                val = int(status.value) if hasattr(status, "value") else int(status)
+            except Exception:
+                val = -1
+            if val == 6 and hasattr(self, "chk_audio_loop") and self.chk_audio_loop.isChecked():
+                if self._media_player is not None and self._active_voice_wav:
+                    try:
+                        self._media_player.setPosition(0)
+                        self._media_player.play()
+                    except Exception:
+                        pass
+
+        def _on_bnk_wem_changed(self):
+            self._stop_audio_preview()
+            wid = self.audio_bnk_wem_combo.currentData() if hasattr(self, "audio_bnk_wem_combo") else None
+            self._audio_bnk_wem_id = wid
+            self._active_voice_wav = ""
+            self._active_voice_wav_key = None
+            if hasattr(self, "audio_status_lbl"):
+                self.audio_status_lbl.setText(
+                    f"Embedded WEM {wid} selected — click ▶ Play to preview" if wid is not None else "No embedded WEM stream"
+                )
+
         def _toggle_voice_playback(self):
             r = self._selected_basic_item()
-            if not r or r.get("subkind") != "voice_line":
+            if not r:
                 return
-            langs = r.get("langs") or {}
-            lang = self._active_voice_lang if self._active_voice_lang in langs else next(iter(langs), "")
-            if not lang:
+            sk = r.get("subkind")
+            if sk not in ("voice_line", "music_sfx", "bnk_sfx"):
+                return
+            tag = self._audio_preview_tag(r)
+            if not tag:
+                if sk == "bnk_sfx" and hasattr(self, "audio_status_lbl"):
+                    self.audio_status_lbl.setText("No embedded WEM stream in this SoundBank.")
                 return
             if self._is_voice_playing():
                 try:
@@ -3750,7 +3909,8 @@ def launch_gui(root_path: Path):
                 except Exception:
                     self._stop_audio_preview()
                 return
-            key = (str(r.get("id") or ""), lang)
+            cur_id = str(r.get("id") or "")
+            key = (cur_id, tag)
             if self._active_voice_wav and self._active_voice_wav_key == key and Path(self._active_voice_wav).is_file():
                 if self._ensure_media_player():
                     if self._media_player.source() != QUrl.fromLocalFile(self._active_voice_wav):
@@ -3758,16 +3918,32 @@ def launch_gui(root_path: Path):
                     self._media_player.play()
                 return
 
-            spec = langs[lang]
-            pck_s, off, sz, stem_hex = spec[0], int(spec[1]), int(spec[2]), str(spec[3])
             self._audio_decode_id += 1
             req_id = self._audio_decode_id
             self.btn_audio_play.setEnabled(False)
-            self.audio_status_lbl.setText(f"Decoding {lang} preview...")
+            self.audio_status_lbl.setText(f"Decoding {tag} preview...")
+
+            if sk == "voice_line":
+                spec = (r.get("langs") or {})[tag]
+                pck_s, off, sz, stem_hex = spec[0], int(spec[1]), int(spec[2]), str(spec[3])
+                decode_fn = lambda: decode_single_pck_wem_to_wav(Path(pck_s), off, sz, f"{tag}_{stem_hex}_{off}")
+            elif sk == "music_sfx":
+                pck_s = str(r.get("pck_path") or "")
+                off = int(r.get("offset") or 0)
+                sz = int(r.get("size") or 0)
+                stem_s = str(r.get("stem") or cur_id)
+                decode_fn = lambda: decode_single_pck_wem_to_wav(Path(pck_s), off, sz, f"sfx_{stem_s}_{off}")
+            else:
+                pck_s = str(r.get("pck_path") or "")
+                boff = int(r.get("offset") or 0)
+                bsz = int(r.get("size") or 0)
+                wid = int(self.audio_bnk_wem_combo.currentData())
+                bank_s = str(r.get("bank_id") or cur_id)
+                decode_fn = lambda: decode_single_bnk_wem_to_wav(Path(pck_s), boff, bsz, wid, f"bnk_{bank_s}_{wid}")
 
             def _worker():
                 try:
-                    wav_p = decode_single_pck_wem_to_wav(Path(pck_s), off, sz, f"{lang}_{stem_hex}_{off}")
+                    wav_p = decode_fn()
                     self._audio_sigs.decoded.emit(req_id, str(wav_p), "")
                 except Exception as exc:
                     self._audio_sigs.decoded.emit(req_id, "", str(exc))
@@ -3784,9 +3960,10 @@ def launch_gui(root_path: Path):
                 return
             r = self._selected_basic_item()
             cur_id = str((r or {}).get("id") or "")
+            tag = self._audio_preview_tag(r)
             self._active_voice_wav = wav_path
-            self._active_voice_wav_key = (cur_id, self._active_voice_lang)
-            self.audio_status_lbl.setText(f"Ready ({self._active_voice_lang}): {Path(wav_path).name}")
+            self._active_voice_wav_key = (cur_id, tag)
+            self.audio_status_lbl.setText(f"Ready ({tag}): {Path(wav_path).name}")
             if self._ensure_media_player():
                 self._media_player.setSource(QUrl.fromLocalFile(wav_path))
                 self._media_player.play()
@@ -3821,8 +3998,8 @@ def launch_gui(root_path: Path):
             page.setContentsMargins(8, 8, 8, 8)
 
             self.basic_cats = QListWidget()
-            self.basic_cats.setMinimumWidth(165)
-            self.basic_cats.setMaximumWidth(205)
+            self.basic_cats.setMinimumWidth(185)
+            self.basic_cats.setMaximumWidth(230)
             self.basic_cats.currentRowChanged.connect(self._on_basic_category_changed)
             page.addWidget(self.basic_cats)
 
@@ -3998,6 +4175,9 @@ def launch_gui(root_path: Path):
             self.chk_basic_bnk.setChecked(True)
             self.chk_basic_bnk.setVisible(False)
 
+            self.sprite_gallery = SpriteGalleryWidget(lambda: self.game_root)
+            d_lay.addWidget(self.sprite_gallery)
+
             self.audio_preview_frame = QFrame()
             self.audio_preview_frame.setObjectName("outputStrip")
             self.audio_preview_frame.setVisible(False)
@@ -4015,7 +4195,15 @@ def launch_gui(root_path: Path):
                 _lbtn.clicked.connect(lambda _chk=False, lg=_lg: self._select_voice_lang(lg))
                 self.voice_lang_btns[_lg] = _lbtn
                 ap_top.addWidget(_lbtn)
+            self.audio_bnk_wem_combo = QComboBox()
+            self.audio_bnk_wem_combo.setVisible(False)
+            self.audio_bnk_wem_combo.setMinimumWidth(145)
+            self.audio_bnk_wem_combo.currentIndexChanged.connect(self._on_bnk_wem_changed)
+            ap_top.addWidget(self.audio_bnk_wem_combo)
             ap_top.addStretch()
+            self.chk_audio_loop = QCheckBox("Loop")
+            self.chk_audio_loop.setToolTip("Replay preview automatically when reaching end")
+            ap_top.addWidget(self.chk_audio_loop)
             self.btn_audio_play = QPushButton("▶ Play")
             self.btn_audio_play.setObjectName("primaryBtn")
             self.btn_audio_play.clicked.connect(self._toggle_voice_playback)
@@ -4030,6 +4218,16 @@ def launch_gui(root_path: Path):
             self.audio_time_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
             ap_seek.addWidget(self.audio_seek_slider, 1)
             ap_seek.addWidget(self.audio_time_lbl)
+            vol_lbl = QLabel("Vol")
+            vol_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            self.audio_vol_slider = QSlider(Qt.Horizontal)
+            self.audio_vol_slider.setRange(0, 100)
+            self.audio_vol_slider.setValue(85)
+            self.audio_vol_slider.setFixedWidth(74)
+            self.audio_vol_slider.setToolTip("Preview playback volume")
+            self.audio_vol_slider.valueChanged.connect(self._on_audio_volume_changed)
+            ap_seek.addWidget(vol_lbl)
+            ap_seek.addWidget(self.audio_vol_slider)
             ap_lay.addLayout(ap_seek)
             self.audio_status_lbl = QLabel("")
             self.audio_status_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
@@ -4097,9 +4295,12 @@ def launch_gui(root_path: Path):
                 "monsters": "#ef4444",
                 "npcs": "#22c55e",
                 "weapons": "#a855f7",
+                "props": "#fbbf24",
                 "maps": "#38bdf8",
                 "media2d": "#e879f9",
+                "spine": "#f472b6",
                 "audio": "#2dd4bf",
+                "textmap": "#60a5fa",
                 "fonts": "#94a3b8",
             }
             out = {
@@ -4226,69 +4427,110 @@ def launch_gui(root_path: Path):
             n_bangboo = len(catalog.classify_bangboo(oz_chars)) if oz_chars else 0
             n_monsters = len((self.entities_index.get("monsters") or {}))
             n_npcs = len((self.entities_index.get("npcs") or {}))
-            n_weapons = len((self.entities_index.get("weapons") or {})) + len((self.entities_index.get("props") or {})) + n_char_weapons
+            raw_w = self.entities_index.get("weapons") or {}
+            raw_p = self.entities_index.get("props") or {}
+            wmap = catalog.classify_weapons_props(raw_w, raw_p)
+            n_gear = sum(1 for info in wmap.values() if info["kind"] in ("wengine", "char_weapon", "accessory")) + n_char_weapons
+            n_props = sum(1 for info in wmap.values() if info["kind"] not in ("wengine", "char_weapon", "accessory"))
             n_spine = len((self.media_index.get("spine") or {}))
             n_sprites = len((self.media_index.get("ui_sprites") or {}))
             n_clean_tex = sum(1 for k in self.texture_sections if catalog.is_texture_section(k))
             n_vfx = len(vfx.find_vfx_prefabs("", limit=200_000))
             pcks = list((self.files_root / "Audio").rglob("*.pck")) if (self.files_root / "Audio").exists() else []
-            n_data = 1 + len((self.media_index.get("data_packs") or {}))
+            has_amap = load_wwise_mapper(game_root=self.game_root, auto_build=False) is not None
+            audio_lbl = f"Audio & Voices ({len(pcks)} .pck • Mapped)" if has_amap else f"Audio & Voices ({len(pcks)} .pck)"
+            n_data = 2 + len((self.media_index.get("data_packs") or {}))
             entries = [
+                (None, "3D MODELS"),
                 ("characters", f"Characters ({n_chars})"),
                 ("bangboo", f"Bangboo ({n_bangboo})"),
-                ("monsters", f"Monsters & Bosses ({n_monsters})"),
+                ("monsters", f"Enemies & Bosses ({n_monsters})"),
                 ("npcs", f"NPCs ({n_npcs})"),
-                ("weapons", f"W-Engines & Props ({n_weapons})"),
+                ("weapons", f"Weapons & W-Engines ({n_gear})"),
+                ("props", f"Props & World Objects ({n_props})"),
+                (None, "WORLDS & EFFECTS"),
                 ("maps", f"Curated Maps ({len(self.curated_maps)})"),
                 ("vfx", f"Effects / VFX ({n_vfx})"),
-                ("media2d", f"UI, Sprites & Spine 2D ({n_sprites + n_spine + n_clean_tex})"),
-                ("audio", f"Audio ({len(pcks)} .pck)"),
-                ("fonts", f"Fonts & Game Data ({n_data})"),
+                (None, "2D & AUDIO"),
+                ("media2d", f"UI & Sprites ({n_sprites + n_clean_tex})"),
+                ("spine", f"Spine 2D Rigs ({n_spine})"),
+                ("audio", audio_lbl),
+                (None, "TEXT & DATA"),
+                ("textmap", "Subtitles & TextMap"),
+                ("fonts", f"Fonts, Shaders & Data ({n_data})"),
             ]
+            hdr_font = QFont(self.basic_cats.font())
+            hdr_font.setBold(True)
+            hdr_font.setPointSize(9)
+            first_real_row = -1
             for key, label in entries:
                 it = QListWidgetItem(label)
                 it.setData(Qt.UserRole, key)
+                if key is None:
+                    it.setFlags(Qt.NoItemFlags)
+                    it.setFont(hdr_font)
+                    it.setForeground(QColor("#64748b"))
+                elif first_real_row < 0:
+                    first_real_row = self.basic_cats.count()
                 self.basic_cats.addItem(it)
-            self.basic_cats.setCurrentRow(0)
+            if first_real_row >= 0:
+                self.basic_cats.setCurrentRow(first_real_row)
+
+        def _ensure_audio_kind_loaded(self, kf: str):
+            existing = {(r.get("subkind"), r["id"]) for r in self.basic_all_items}
+            if kf == "mapped":
+                if self.audio_groups_cache is None:
+                    self.audio_groups_cache = scan_audio_groups(self.files_root / "Audio", use_wwise_map=True)
+                for grp in self.audio_groups_cache:
+                    gid = grp["group_key"]
+                    if ("mapped_group", gid) in existing:
+                        continue
+                    existing.add(("mapped_group", gid))
+                    self.basic_all_items.append({
+                        "cat": "audio",
+                        "subkind": "mapped_group",
+                        "kind_key": "mapped",
+                        "name": grp["label"],
+                        "status": f"{grp['count']} entries • {human_size(grp['total_size'])}",
+                        "id": gid,
+                        "entries": grp["entries"],
+                        "pck_paths": grp["pck_paths"],
+                        "count": grp["count"],
+                        "bnk_count": grp["bnk_count"],
+                    })
+            elif kf in ("voices", "music_sfx", "bnk_sfx"):
+                amap = load_wwise_mapper(game_root=self.game_root, auto_build=False)
+                if kf == "voices" and amap is None:
+                    if hasattr(self, "toast_banner"):
+                        self.toast_banner.show_toast(
+                            "Audio Map (.ozam) not built yet — click 'Build Audio Map' first.",
+                            kind="warn",
+                        )
+                    return
+                if self.audio_tracks_cache is None:
+                    self.audio_tracks_cache = audio_map.index_local_audio_tracks(self.files_root, amap)
+                    self.audio_voices_cache = list(self.audio_tracks_cache.get("voices") or ())
+                for v in (self.audio_tracks_cache.get("voices") or ()):
+                    row = self._voice_row_dict(v)
+                    if ("voice_line", row["id"]) not in existing:
+                        existing.add(("voice_line", row["id"]))
+                        self.basic_all_items.append(row)
+                for m in (self.audio_tracks_cache.get("music_sfx") or ()):
+                    row = self._music_sfx_row_dict(m)
+                    if ("music_sfx", row["id"]) not in existing:
+                        existing.add(("music_sfx", row["id"]))
+                        self.basic_all_items.append(row)
+                for b in (self.audio_tracks_cache.get("soundbanks") or ()):
+                    row = self._bnk_sfx_row_dict(b)
+                    if ("bnk_sfx", row["id"]) not in existing:
+                        existing.add(("bnk_sfx", row["id"]))
+                        self.basic_all_items.append(row)
 
         def _on_basic_kind_changed(self):
             it = self.basic_cats.currentItem()
             if it and it.data(Qt.UserRole) == "audio":
-                kf = self.basic_kind_combo.currentData()
-                if kf == "mapped" and self.audio_groups_cache is None:
-                    self.audio_groups_cache = scan_audio_groups(self.files_root / "Audio", use_wwise_map=True)
-                    existing_ids = {r["id"] for r in self.basic_all_items}
-                    for grp in self.audio_groups_cache:
-                        gid = grp["group_key"]
-                        if gid in existing_ids:
-                            continue
-                        self.basic_all_items.append({
-                            "cat": "audio",
-                            "subkind": "mapped_group",
-                            "kind_key": "mapped",
-                            "name": grp["label"],
-                            "status": f"{grp['count']} entries • {human_size(grp['total_size'])}",
-                            "id": gid,
-                            "entries": grp["entries"],
-                            "pck_paths": grp["pck_paths"],
-                            "count": grp["count"],
-                            "bnk_count": grp["bnk_count"],
-                        })
-                elif kf == "voices" and self.audio_voices_cache is None:
-                    amap = load_wwise_mapper(game_root=self.game_root, auto_build=False)
-                    if amap is None:
-                        if hasattr(self, "toast_banner"):
-                            self.toast_banner.show_toast(
-                                "Audio Map (.ozam) not built yet — click 'Build Audio Map' first.",
-                                kind="warn",
-                            )
-                    else:
-                        self.audio_voices_cache = audio_map.index_local_voice_lines(self.files_root, amap)
-                        existing_vids = {(r.get("subkind"), r["id"]) for r in self.basic_all_items}
-                        for v in self.audio_voices_cache:
-                            row = self._voice_row_dict(v)
-                            if ("voice_line", row["id"]) not in existing_vids:
-                                self.basic_all_items.append(row)
+                kf = str(self.basic_kind_combo.currentData() or "")
+                self._ensure_audio_kind_loaded(kf)
             self._filter_basic_items()
 
         def _on_basic_category_changed(self, row: int):
@@ -4296,6 +4538,8 @@ def launch_gui(root_path: Path):
             if not it:
                 return
             cat = it.data(Qt.UserRole)
+            if not cat:
+                return
             items: list[dict] = []
             glb_roots = cfg.get_export_search_roots()
             self.basic_kind_combo.blockSignals(True)
@@ -4565,18 +4809,25 @@ def launch_gui(root_path: Path):
                         "info": info,
                     })
 
-            elif cat == "weapons":
-                for label, key in (
-                    ("W-Engines, Weapons & Accessories (default)", "gear"),
-                    ("All W-Engines & Props", "all"),
-                    ("W-Engines", "wengine"),
-                    ("Character Weapons", "char_weapon"),
-                    ("Proxy Accessories (Belle / Wise)", "accessory"),
-                    ("Items", "item"),
-                    ("Devices & Interactables", "device"),
-                    ("Destructibles", "destruction"),
-                    ("Game Props", "prop"),
-                ):
+            elif cat in ("weapons", "props"):
+                is_weapons = cat == "weapons"
+                opts = (
+                    (
+                        ("All Weapons & W-Engines", "all"),
+                        ("W-Engines", "wengine"),
+                        ("Character Weapons", "char_weapon"),
+                        ("Proxy Accessories (Belle / Wise)", "accessory"),
+                    )
+                    if is_weapons
+                    else (
+                        ("All Props & Objects", "all"),
+                        ("Items", "item"),
+                        ("Devices & Interactables", "device"),
+                        ("Destructibles", "destruction"),
+                        ("Game Props", "prop"),
+                    )
+                )
+                for label, key in opts:
                     self.basic_kind_combo.addItem(label, key)
                 self.basic_kind_combo.setVisible(True)
                 raw_w = self.entities_index.get("weapons") or {}
@@ -4584,6 +4835,9 @@ def launch_gui(root_path: Path):
                 wmap = catalog.classify_weapons_props(raw_w, raw_p)
                 grouped: dict[str, list[dict]] = {}
                 for eid, info in wmap.items():
+                    is_gear = info["kind"] in ("wengine", "char_weapon", "accessory")
+                    if is_weapons != is_gear:
+                        continue
                     src_d = raw_w if info["category_src"] == "weapons" else raw_p
                     e = src_d.get(eid) or {}
                     blks = e.get("blocks") or e.get("mesh_blks") or []
@@ -4597,7 +4851,7 @@ def launch_gui(root_path: Path):
                     st = " • ".join(st_parts)
                     s_extra = f"{info['group_label'].lower()} {info.get('wengine_name', '').lower()} {info.get('wengine_owner', '').lower()}".strip()
                     grouped.setdefault(info["group_label"], []).append({
-                        "cat": "weapons",
+                        "cat": cat,
                         "name": info["display"],
                         "status": st,
                         "id": eid,
@@ -4607,7 +4861,7 @@ def launch_gui(root_path: Path):
                         "info": info,
                         "search_extra": s_extra,
                     })
-                oz_chars = load_oz_character_index()
+                oz_chars = load_oz_character_index() if is_weapons else {}
                 if oz_chars:
                     char_cls = catalog.classify_characters(oz_chars)
                     for cid, cinfo in sorted(char_cls.items(), key=lambda kv: kv[1]["display"].lower()):
@@ -4645,7 +4899,7 @@ def launch_gui(root_path: Path):
                 for glabel, children in grouped.items():
                     kinds = sorted({c["kind_key"] for c in children})
                     items.append({
-                        "cat": "weapons",
+                        "cat": cat,
                         "is_folder": True,
                         "name": glabel,
                         "status": f"{len(children)} item(s)",
@@ -4739,9 +4993,8 @@ def launch_gui(root_path: Path):
 
             elif cat == "media2d":
                 for label, key in (
-                    ("Curated 2D (Sprites, Spine & Clean Sections)", "curated2d"),
+                    ("UI Sprites & Clean Textures (default)", "curated2d"),
                     ("UI Sprite Packs", "sprite_pack"),
-                    ("Spine 2D Rigs (.skel + .atlas)", "spine"),
                     ("Texture2D Sections (clean)", "tex_clean"),
                     ("All Raw Sections (incl. VoiceBlocks / Data)", "tex_all"),
                 ):
@@ -4776,37 +5029,6 @@ def launch_gui(root_path: Path):
                         "search_extra": " ".join(f"{c['name'].lower()} {c['id'].lower()}" for c in sprite_children),
                     })
 
-                spine_children: list[dict] = []
-                for rkey, rinfo in sorted((self.media_index.get("spine") or {}).items(), key=lambda kv: kv[0].lower()):
-                    blks = rinfo.get("blks") or []
-                    n_sk = len(rinfo.get("skel_names") or [])
-                    n_at = len(rinfo.get("atlas_names") or [])
-                    spine_children.append({
-                        "cat": "media2d",
-                        "subkind": "spine",
-                        "kind_key": "spine",
-                        "name": rinfo.get("name", rkey),
-                        "status": f"{n_sk} skel / {n_at} atlas • {len(blks)} .blk",
-                        "id": rkey,
-                        "blocks": blks,
-                        "samples": [*(rinfo.get("skel_names") or []), *(rinfo.get("atlas_names") or [])],
-                        "search_extra": f"spine 2d {rkey.lower()}",
-                    })
-                if spine_children:
-                    items.append({
-                        "cat": "media2d",
-                        "is_folder": True,
-                        "subkind": "spine",
-                        "name": "Spine 2D Rigs",
-                        "status": f"{len(spine_children)} item(s)",
-                        "id": "group:spine",
-                        "blocks": [],
-                        "kind_key": "spine",
-                        "sub_kinds": {"spine"},
-                        "children": spine_children,
-                        "search_extra": " ".join(f"{c['name'].lower()} {c['id'].lower()}" for c in spine_children),
-                    })
-
                 tex_children: list[dict] = []
                 for sec, info in sorted(self.texture_sections.items()):
                     blks = info.get("blocks", [])
@@ -4838,12 +5060,81 @@ def launch_gui(root_path: Path):
                         "search_extra": " ".join(f"{c['name'].lower()} {c['id'].lower()}" for c in tex_children),
                     })
 
+            elif cat == "spine":
+                for rkey, rinfo in sorted((self.media_index.get("spine") or {}).items(), key=lambda kv: kv[0].lower()):
+                    blks = rinfo.get("blks") or []
+                    n_sk = len(rinfo.get("skel_names") or [])
+                    n_at = len(rinfo.get("atlas_names") or [])
+                    items.append({
+                        "cat": "spine",
+                        "subkind": "spine",
+                        "kind_key": "spine",
+                        "name": rinfo.get("name", rkey),
+                        "status": f"{n_sk} skel / {n_at} atlas • {len(blks)} .blk",
+                        "id": rkey,
+                        "blocks": blks,
+                        "samples": [*(rinfo.get("skel_names") or []), *(rinfo.get("atlas_names") or [])],
+                        "search_extra": f"spine 2d {rkey.lower()}",
+                    })
+
+            elif cat == "textmap":
+                items.append({
+                    "cat": "textmap",
+                    "subkind": "textmap_browser",
+                    "mode": "all",
+                    "name": "Interactive Subtitles & TextMap Browser",
+                    "status": "Search, filter & export .srt / .json",
+                    "id": "textmap_browser",
+                    "blocks": [],
+                    "search_extra": "subtitles dialogue textmap srt json search",
+                })
+                items.append({
+                    "cat": "textmap",
+                    "subkind": "textmap_browser",
+                    "mode": "subtitles",
+                    "name": "Cutscene & Dialogue Subtitles",
+                    "status": "Opens Subtitle Filter (export .srt)",
+                    "id": "textmap_subtitles",
+                    "blocks": [],
+                    "search_extra": "cutscene story avg subtitles dialogue srt",
+                })
+                for dk, dp in (self.media_index.get("data_packs") or {}).items():
+                    lbl = str(dp.get("label", dk))
+                    if "textmap" not in dk.lower() and "subtitle" not in lbl.lower() and "textmap" not in lbl.lower():
+                        continue
+                    blks = dp.get("blks") or []
+                    items.append({
+                        "cat": "textmap",
+                        "subkind": "data_pack",
+                        "pack_key": dk,
+                        "name": lbl,
+                        "status": f"{dp.get('count', 0):,} assets • {len(blks)} .blk",
+                        "id": dk,
+                        "blocks": blks,
+                        "samples": dp.get("samples") or [],
+                        "search_extra": f"textmap subtitle {dk.lower()} {lbl.lower()}",
+                    })
+
             elif cat == "audio":
-                for label, key in (
-                    ("Audio Archives (.pck)", "pck"),
-                    ("Mapped Voices, Music & SoundBanks (Audio Map)", "mapped"),
-                    ("All Voice Lines (Global Search)", "voices"),
-                ):
+                has_amap = load_wwise_mapper(game_root=self.game_root, auto_build=False) is not None
+                combo_opts = (
+                    (
+                        ("Mapped Audio Groups (default)", "mapped"),
+                        ("Voice Lines (Multi-Language)", "voices"),
+                        ("Music & Direct SFX (.wem)", "music_sfx"),
+                        ("SoundBank SFX (.bnk)", "bnk_sfx"),
+                        ("Raw Archives (.pck)", "pck"),
+                    )
+                    if has_amap
+                    else (
+                        ("Raw Archives (.pck)", "pck"),
+                        ("Music & Direct SFX (.wem)", "music_sfx"),
+                        ("SoundBank SFX (.bnk)", "bnk_sfx"),
+                        ("Mapped Audio Groups (Audio Map)", "mapped"),
+                        ("Voice Lines (Audio Map)", "voices"),
+                    )
+                )
+                for label, key in combo_opts:
                     self.basic_kind_combo.addItem(label, key)
                 self.basic_kind_combo.setVisible(True)
                 audio_root = self.files_root / "Audio"
@@ -4859,6 +5150,8 @@ def launch_gui(root_path: Path):
                             "id": rel,
                             "path": str(pck),
                         })
+                if has_amap and self.audio_groups_cache is None:
+                    self.audio_groups_cache = scan_audio_groups(audio_root, use_wwise_map=True)
                 if self.audio_groups_cache:
                     for grp in self.audio_groups_cache:
                         items.append({
@@ -4873,7 +5166,14 @@ def launch_gui(root_path: Path):
                             "count": grp["count"],
                             "bnk_count": grp["bnk_count"],
                         })
-                if self.audio_voices_cache:
+                if self.audio_tracks_cache:
+                    for v in (self.audio_tracks_cache.get("voices") or ()):
+                        items.append(self._voice_row_dict(v))
+                    for m in (self.audio_tracks_cache.get("music_sfx") or ()):
+                        items.append(self._music_sfx_row_dict(m))
+                    for b in (self.audio_tracks_cache.get("soundbanks") or ()):
+                        items.append(self._bnk_sfx_row_dict(b))
+                elif self.audio_voices_cache:
                     for v in self.audio_voices_cache:
                         items.append(self._voice_row_dict(v))
 
@@ -4921,7 +5221,7 @@ def launch_gui(root_path: Path):
                         "samples": dp.get("samples") or [],
                     })
 
-            if cat in ("fonts",):
+            if cat in ("fonts", "spine", "textmap"):
                 self.basic_kind_combo.setVisible(False)
             self.basic_kind_combo.setCurrentIndex(0)
             self.basic_kind_combo.blockSignals(False)
@@ -5023,7 +5323,7 @@ def launch_gui(root_path: Path):
                     and (
                         fav_only
                         or len(ch_list) <= 45
-                        or kf in ("sprite_pack", "wengine", "char_weapon", "accessory", "item", "device", "destruction")
+                        or kf in ("sprite_pack", "wengine", "char_weapon", "accessory", "item", "device", "destruction", "prop")
                     )
                 )
                 if not q:
@@ -5078,8 +5378,8 @@ def launch_gui(root_path: Path):
                 if r.get("cat") == "vfx" and shown_count >= 500:
                     truncated_kind = "vfx"
                     continue
-                if r.get("subkind") == "voice_line" and shown_count >= 500:
-                    truncated_kind = "voice_line"
+                if r.get("subkind") in ("voice_line", "music_sfx", "bnk_sfx") and shown_count >= 500:
+                    truncated_kind = str(r.get("subkind"))
                     continue
                 top = _build_tree_node(r)
                 self.basic_tree.addTopLevelItem(top)
@@ -5087,13 +5387,17 @@ def launch_gui(root_path: Path):
                 if first_item is None:
                     first_item = top
             if truncated_kind:
+                _trunc_msgs = {
+                    "voice_line": "Showing first 500 voice lines — type in Search to filter all voice clips",
+                    "music_sfx": "Showing first 500 music/SFX clips — type in Search to filter all .wem tracks",
+                    "bnk_sfx": "Showing first 500 SoundBanks — type in Search to filter all .bnk banks",
+                }
                 hint_row = {
-                    "cat": "audio" if truncated_kind == "voice_line" else "vfx",
+                    "cat": "audio" if truncated_kind in _trunc_msgs else "vfx",
                     "is_folder": True,
-                    "name": (
-                        "Showing first 500 voice lines — type in Search to filter all voice clips"
-                        if truncated_kind == "voice_line"
-                        else "Showing first 500 matches — type in Search to filter all 70k+ VFX"
+                    "name": _trunc_msgs.get(
+                        truncated_kind,
+                        "Showing first 500 matches — type in Search to filter all 70k+ VFX",
                     ),
                     "status": f"500 / {len(self.basic_all_items):,}",
                     "id": "",
@@ -5191,10 +5495,10 @@ def launch_gui(root_path: Path):
                     "<p>Click <b>Queue Selected</b> to append all selected items sequentially to the background export queue.</p>"
                     f"<ul style='margin:4px 0 0 16px;padding:0;'>{li}</ul>{more}</div>"
                 )
-                has_3d = any(x.get("cat") in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps") for x in sel_items)
-                has_char_ent = any(x.get("cat") in ("characters", "bangboo", "monsters", "npcs", "weapons") for x in sel_items)
+                has_3d = any(x.get("cat") in ("characters", "bangboo", "monsters", "npcs", "weapons", "props", "maps") for x in sel_items)
+                has_char_ent = any(x.get("cat") in ("characters", "bangboo", "monsters", "npcs", "weapons", "props") for x in sel_items)
                 has_audio = any(x.get("cat") == "audio" for x in sel_items)
-                has_audio_bnk = any(x.get("cat") == "audio" and x.get("subkind") != "voice_line" for x in sel_items)
+                has_audio_bnk = any(x.get("cat") == "audio" and x.get("subkind") not in ("voice_line", "music_sfx") for x in sel_items)
                 self.btn_basic_inspect.setEnabled(False)
                 self.btn_basic_view3d.setVisible(False)
                 self.btn_basic_export1.setEnabled(True)
@@ -5208,6 +5512,8 @@ def launch_gui(root_path: Path):
                 self.chk_basic_toon_blend.setVisible(has_char_ent)
                 self.chk_basic_bnk.setVisible(has_audio_bnk)
                 self._update_fav_button(None)
+                if hasattr(self, "sprite_gallery"):
+                    self.sprite_gallery.set_item(None)
                 if hasattr(self, "audio_preview_frame"):
                     self.audio_preview_frame.setVisible(False)
                 self._active_voice_id = ""
@@ -5236,6 +5542,8 @@ def launch_gui(root_path: Path):
                 self.chk_basic_toon_blend.setVisible(False)
                 self.chk_basic_bnk.setVisible(False)
                 self._update_fav_button(None)
+                if hasattr(self, "sprite_gallery"):
+                    self.sprite_gallery.set_item(None)
                 if hasattr(self, "audio_preview_frame"):
                     self.audio_preview_frame.setVisible(False)
                 self._active_voice_id = ""
@@ -5246,23 +5554,25 @@ def launch_gui(root_path: Path):
             is_folder = bool(r.get("is_folder"))
             is_group_ctr = bool(r.get("is_group_container"))
             can_inspect = (not is_folder) and (
-                bool(r.get("blocks")) or bool(r.get("path")) or bool(r.get("pck_paths")) or cat == "fonts"
+                bool(r.get("blocks")) or bool(r.get("path")) or bool(r.get("pck_paths")) or cat in ("fonts", "spine", "textmap")
             )
             self.btn_basic_inspect.setEnabled(can_inspect)
-            self.btn_basic_view3d.setVisible((not is_folder) and cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps", "vfx"))
+            self.btn_basic_view3d.setVisible((not is_folder) and cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "props", "maps", "vfx"))
             self.btn_basic_view3d.setText("Preview in 3D Viewer" if cat == "vfx" else "3D Viewer")
             self.btn_basic_export1.setEnabled(not is_folder)
-            self.btn_basic_export_to.setEnabled(not is_folder)
+            self.btn_basic_export_to.setEnabled((not is_folder) and r.get("subkind") != "textmap_browser")
             self.btn_basic_export2.setVisible((not is_folder) and cat in ("characters", "bangboo", "monsters", "npcs", "maps"))
             mem_ids = r.get("family_member_ids") or []
             self.btn_basic_export_group.setVisible(cat == "characters" and len(mem_ids) > 1)
             self.btn_basic_export_fx.setVisible((not is_folder) and cat in ("characters", "maps"))
             self.btn_basic_audio_map.setVisible(cat == "audio")
-            self.chk_basic_shaders.setVisible(cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps") and (not is_folder or is_group_ctr))
-            self.chk_basic_toon_blend.setVisible(cat in ("characters", "bangboo", "monsters", "npcs", "weapons") and (not is_folder or is_group_ctr))
-            self.chk_basic_bnk.setVisible(cat == "audio" and r.get("subkind") != "voice_line")
+            self.chk_basic_shaders.setVisible(cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "props", "maps") and (not is_folder or is_group_ctr))
+            self.chk_basic_toon_blend.setVisible(cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "props") and (not is_folder or is_group_ctr))
+            self.chk_basic_bnk.setVisible(cat == "audio" and r.get("subkind") not in ("voice_line", "music_sfx"))
             self._update_fav_button(r)
-            if not (cat == "audio" and r.get("subkind") == "voice_line"):
+            if hasattr(self, "sprite_gallery"):
+                self.sprite_gallery.set_item(r if (not is_folder and cat in ("media2d", "spine") and r.get("blocks")) else None)
+            if not (cat == "audio" and r.get("subkind") in ("voice_line", "music_sfx", "bnk_sfx")):
                 if hasattr(self, "audio_preview_frame"):
                     self.audio_preview_frame.setVisible(False)
                 self._active_voice_id = ""
@@ -5302,7 +5612,7 @@ def launch_gui(root_path: Path):
                     badges.append((k_lbl, "#182030", "#e2e8f0"))
             elif cat == "maps" and info:
                 badges.append((catalog.MAP_CATEGORY_LABELS.get(info["category"], info["category"]), "#132334", "#7dd3fc"))
-            elif cat in ("bangboo", "monsters", "npcs", "weapons") and info and not vis.get("specialty"):
+            elif cat in ("bangboo", "monsters", "npcs", "weapons", "props") and info and not vis.get("specialty"):
                 kind_lbl = {
                     "wengine": "W-Engine",
                     "accessory": "Accessory",
@@ -5311,7 +5621,7 @@ def launch_gui(root_path: Path):
                 badges.append((kind_lbl, "#1b2232", "#cbd5e1"))
             elif cat == "vfx":
                 badges.append((str(r.get("kind_key") or "VFX").title(), "#251d30", "#c084fc"))
-            elif cat in ("media2d", "audio", "fonts"):
+            elif cat in ("media2d", "spine", "audio", "textmap", "fonts"):
                 badges.append((str(r.get("subkind") or cat).replace("_", " ").title(), "#1b2232", "#cbd5e1"))
             self._set_hero_badges(badges)
 
@@ -5321,8 +5631,8 @@ def launch_gui(root_path: Path):
                 oz_rec = load_oz_character_index().get(r["id"])
                 if isinstance(oz_rec, dict):
                     req_chk_blks = collect_entry_required_blks(oz_rec, include_anims=True, include_deps=True)
-            elif cat in ("monsters", "npcs", "weapons") and not is_folder:
-                src_k = r.get("category_src") if cat == "weapons" else cat
+            elif cat in ("monsters", "npcs", "weapons", "props") and not is_folder:
+                src_k = r.get("category_src") if cat in ("weapons", "props") else cat
                 if src_k == "characters":
                     oz_rec = load_oz_character_index().get(r["id"])
                 else:
@@ -5372,7 +5682,7 @@ def launch_gui(root_path: Path):
                     extra_rows.append(("Signature W-Engine", f"{sig_w[1]} ({sig_w[0]})"))
                 if anim_src:
                     extra_rows.append(("Animation Rig", info["anim_inherited_from"]))
-            elif info and cat in ("bangboo", "monsters", "npcs", "weapons"):
+            elif info and cat in ("bangboo", "monsters", "npcs", "weapons", "props"):
                 w_owner = info.get("wengine_owner") or ""
                 raw_kind = str(info.get("kind") or cat)
                 kind_lbl = {
@@ -5451,8 +5761,11 @@ def launch_gui(root_path: Path):
                         self._active_voice_lang = next(iter(langs), "")
                     for _lg, _lbtn in self.voice_lang_btns.items():
                         _avail = _lg in langs
+                        _lbtn.setVisible(True)
                         _lbtn.setEnabled(_avail)
                         _lbtn.setChecked(_avail and _lg == self._active_voice_lang)
+                    self.audio_bnk_wem_combo.setVisible(False)
+                    self.btn_audio_play.setEnabled(bool(langs))
                     self.audio_preview_frame.setVisible(True)
                     if not self._is_voice_playing() and not self._active_voice_wav:
                         self.audio_status_lbl.setText(
@@ -5469,6 +5782,62 @@ def launch_gui(root_path: Path):
                     extra_rows.append(("Canonical Path", r.get("rel_path") or r["id"]))
                     for _lg, (_ps, _off, _sz, _st) in sorted(langs.items()):
                         extra_rows.append((f"{_lg} Source", f"{Path(_ps).name} @ {human_size(_sz)} ({_st}.wem)"))
+                elif r.get("subkind") == "music_sfx":
+                    cur_vid = str(r.get("id") or "")
+                    if self._active_voice_id != cur_vid:
+                        self._stop_audio_preview()
+                        self._active_voice_id = cur_vid
+                        self._active_voice_wav = ""
+                        self._active_voice_wav_key = None
+                    for _lbtn in self.voice_lang_btns.values():
+                        _lbtn.setVisible(False)
+                    self.audio_bnk_wem_combo.setVisible(False)
+                    self.btn_audio_play.setEnabled(True)
+                    self.audio_preview_frame.setVisible(True)
+                    if not self._is_voice_playing() and not self._active_voice_wav:
+                        self.audio_status_lbl.setText(f"Music / SFX ({r.get('lang', 'SFX')}) — click ▶ Play to preview")
+                    stats = [
+                        ("Container", "Wwise WEM"),
+                        ("Tag", str(r.get("lang") or "SFX")),
+                        ("Size", human_size(int(r.get("size") or 0))),
+                        ("Folder", r.get("folder") or Path(str(r.get("pck_path") or "")).stem or "Audio"),
+                    ]
+                    extra_rows.append(("Mapped Path", r.get("rel_path") or r["id"]))
+                    extra_rows.append(("Archive", f"{Path(str(r.get('pck_path') or '')).name} @ offset {r.get('offset', 0)}"))
+                elif r.get("subkind") == "bnk_sfx":
+                    cur_vid = str(r.get("id") or "")
+                    wids = list(r.get("wem_ids") or ())
+                    if self._active_voice_id != cur_vid:
+                        self._stop_audio_preview()
+                        self._active_voice_id = cur_vid
+                        self._active_voice_wav = ""
+                        self._active_voice_wav_key = None
+                    for _lbtn in self.voice_lang_btns.values():
+                        _lbtn.setVisible(False)
+                    self.audio_bnk_wem_combo.blockSignals(True)
+                    self.audio_bnk_wem_combo.clear()
+                    for wid in wids:
+                        self.audio_bnk_wem_combo.addItem(f"SFX WEM #{wid}", int(wid))
+                    self.audio_bnk_wem_combo.setVisible(bool(wids))
+                    self.audio_bnk_wem_combo.blockSignals(False)
+                    self._audio_bnk_wem_id = self.audio_bnk_wem_combo.currentData() if wids else None
+                    self.btn_audio_play.setEnabled(bool(wids))
+                    self.audio_preview_frame.setVisible(True)
+                    if not self._is_voice_playing() and not self._active_voice_wav:
+                        self.audio_status_lbl.setText(
+                            f"SoundBank ({len(wids)} embedded SFX) — pick WEM and click ▶ Play"
+                            if wids else "SoundBank contains event metadata only (0 embedded WEMs)."
+                        )
+                    stats = [
+                        ("Container", "Wwise BNK"),
+                        ("Embedded SFX", f"{int(r.get('wem_count') or len(wids)):,} streams"),
+                        ("Bank ID", str(r.get("bank_id") or r["id"])),
+                        ("Size", human_size(int(r.get("size") or 0))),
+                    ]
+                    extra_rows.append(("Archive", Path(str(r.get('pck_path') or '')).name))
+                    evs = list(r.get("event_names") or ())
+                    if evs:
+                        extra_rows.append(("Matched Events", ", ".join(evs[:8])))
                 elif r.get("subkind") == "mapped_group":
                     pcks = r.get("pck_paths") or []
                     stats = [
@@ -5508,13 +5877,14 @@ def launch_gui(root_path: Path):
                 ]
             self._set_stat_cards(stats)
 
-            if cat in ("characters", "bangboo", "monsters", "npcs", "weapons"):
+            if cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "props"):
                 btn_lbls = {
                     "characters": "Queue Character",
                     "bangboo": "Queue Bangboo",
                     "monsters": "Queue Monster",
                     "npcs": "Queue NPC",
                     "weapons": "Queue 3D Model",
+                    "props": "Queue Prop / Object",
                 }
                 self.btn_basic_export1.setText(btn_lbls[cat])
                 self.btn_basic_export2.setText("Animations Only")
@@ -5525,6 +5895,12 @@ def launch_gui(root_path: Path):
                 self.btn_basic_export2.setText("Export Lights")
             elif cat == "vfx":
                 self.btn_basic_export1.setText("Queue Effect")
+            elif cat == "spine":
+                self.btn_basic_export1.setText("Queue Spine 2D Rig")
+            elif cat == "textmap":
+                self.btn_basic_export1.setText(
+                    "Open TextMap Browser" if r.get("subkind") == "textmap_browser" else "Queue TextMap Pack"
+                )
             elif cat == "media2d":
                 sk = r.get("subkind")
                 self.btn_basic_export1.setText(
@@ -5536,6 +5912,8 @@ def launch_gui(root_path: Path):
                 sk = r.get("subkind")
                 self.btn_basic_export1.setText(
                     "Queue Voice Line" if sk == "voice_line"
+                    else "Queue Music / SFX" if sk == "music_sfx"
+                    else "Queue SoundBank (.bnk)" if sk == "bnk_sfx"
                     else "Queue Mapped Group" if sk == "mapped_group"
                     else "Queue .pck Audio"
                 )
@@ -5557,10 +5935,11 @@ def launch_gui(root_path: Path):
                     if r.get("category_src") == "characters"
                     else cfg.FINAL_ROOT / "Exports" / ("Weapons" if r.get("category_src") == "weapons" else "Props") / r["id"]
                 ),
+                "props": cfg.FINAL_ROOT / "Exports" / "Props" / r["id"],
             }.get(cat)
             glb_ready = None
             sidecar_ready = None
-            if (not is_folder) and cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps"):
+            if (not is_folder) and cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "props", "maps"):
                 glb_ready = catalog.find_exported_glb(r["id"], cfg.get_export_search_roots())
             elif (not is_folder) and cat == "vfx":
                 sidecar_ready = self._find_exported_sidecar("vfx", r["id"])
@@ -5663,8 +6042,11 @@ def launch_gui(root_path: Path):
             if not r or r.get("is_folder"):
                 return
             cat = r["cat"]
+            if cat == "textmap" and not r.get("blocks"):
+                self.show_textmap_browser(initial_mode=str(r.get("mode") or "all"))
+                return
             self._switch_mode(1)
-            if cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps", "vfx", "media2d"):
+            if cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "props", "maps", "vfx", "media2d", "spine", "textmap"):
                 self._open_block_group(f"{cat.title()}: {r['name']}", r.get("blocks", []))
             elif cat == "audio":
                 if r.get("path"):
@@ -5815,7 +6197,7 @@ def launch_gui(root_path: Path):
                 )
                 return
 
-            if cat not in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps"):
+            if cat not in ("characters", "bangboo", "monsters", "npcs", "weapons", "props", "maps"):
                 return
             glb_p = catalog.find_exported_glb(r["id"], cfg.get_export_search_roots())
             if glb_p is not None and glb_p.is_file():
@@ -5881,8 +6263,8 @@ def launch_gui(root_path: Path):
                         blender_toon_shader=toon_blend,
                     ),
                 )
-            if cat in ("monsters", "npcs", "weapons"):
-                ent_cat = r.get("category_src") if cat == "weapons" else cat
+            if cat in ("monsters", "npcs", "weapons", "props"):
+                ent_cat = r.get("category_src") if cat in ("weapons", "props") else cat
                 return (
                     f"{title_prefix}: {item_name}",
                     lambda cb: export_entity_full(
@@ -5905,6 +6287,11 @@ def launch_gui(root_path: Path):
                     lambda cb: export_vfx_prefab(
                         item_id, game_root=self.game_root, out_root=out_dir, log_cb=cb,
                     ),
+                )
+            if cat == "spine":
+                return (
+                    f"{title_prefix} Spine 2D: {item_name}",
+                    lambda cb: export_spine_rig(item_id, self.game_root, out_dir, log_cb=cb),
                 )
             if cat == "media2d":
                 sk = r.get("subkind")
@@ -5935,6 +6322,26 @@ def launch_gui(root_path: Path):
                         lambda cb: export_audio_entries(
                             entries, out_dir / "Audio",
                             decode_wav=cfg.VGMSTREAM_CLI.is_file(), extract_bnk=False, log_cb=cb,
+                        ),
+                    )
+                if r.get("subkind") == "music_sfx":
+                    rel_unix = str(r.get("rel_path") or item_id).replace("\\", "/").lstrip("/")
+                    entries = [(str(r["pck_path"]), int(r["offset"]), int(r["size"]), f"{rel_unix}.wem", False)]
+                    return (
+                        f"Extract Audio: {item_name}",
+                        lambda cb: export_audio_entries(
+                            entries, out_dir / "Audio",
+                            decode_wav=cfg.VGMSTREAM_CLI.is_file(), extract_bnk=False, log_cb=cb,
+                        ),
+                    )
+                if r.get("subkind") == "bnk_sfx":
+                    rel_unix = str(r.get("name") or item_id).replace("\\", "/").lstrip("/")
+                    entries = [(str(r["pck_path"]), int(r["offset"]), int(r["size"]), f"SoundBanks/{rel_unix}", True)]
+                    return (
+                        f"Extract SoundBank: {item_name}",
+                        lambda cb: export_audio_entries(
+                            entries, out_dir / "Audio",
+                            decode_wav=cfg.VGMSTREAM_CLI.is_file(), extract_bnk=extract_bnk, log_cb=cb,
                         ),
                     )
                 if r.get("subkind") == "mapped_group":
@@ -5979,6 +6386,9 @@ def launch_gui(root_path: Path):
                 if r and not r.get("is_folder"):
                     items = [r]
             if not items:
+                return
+            if len(items) == 1 and items[0].get("cat") == "textmap" and items[0].get("subkind") == "textmap_browser":
+                self.show_textmap_browser(initial_mode=str(items[0].get("mode") or "all"))
                 return
             out_dir = self._resolve_basic_export_dir("Select Export Destination", prompt_dir=prompt_dir)
             if out_dir is None:
@@ -6099,7 +6509,7 @@ def launch_gui(root_path: Path):
                     menu.addAction("Queue Entire Family", lambda: self._basic_export_group(prompt_dir=False))
                 if cat in ("characters", "maps"):
                     menu.addAction("Queue FX", lambda: self._basic_export_fx(prompt_dir=False))
-                if cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "maps", "vfx"):
+                if cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "props", "maps", "vfx"):
                     menu.addSeparator()
                     menu.addAction("Preview in 3D Viewer", self._basic_view_in_3d)
                 glb_p = catalog.find_exported_glb(cur["id"], cfg.get_export_search_roots())
@@ -6283,6 +6693,15 @@ def launch_gui(root_path: Path):
         def _present_error_report(self, report: dict, parent=None):
             if self._closing_app or self._err_dialog_open:
                 return
+            if report.get("auto_submitted") and hasattr(self, "toast_banner"):
+                self.toast_banner.show_toast(
+                    "Unexpected error captured & sent automatically (telemetry opted-in).",
+                    kind="warn",
+                    action_text="View Crash Logs",
+                    action_cb=self.show_crash_reports_dialog,
+                    timeout_ms=6500,
+                )
+                return
             if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen" and not getattr(self, "_allow_offscreen_err_dlg", False):
                 return
             self._err_dialog_open = True
@@ -6367,11 +6786,73 @@ def launch_gui(root_path: Path):
                             f"Latest GitHub Release: v{latest}",
                         )
 
+        def _maybe_prompt_telemetry_consent(self):
+            if self._closing_app or not cfg.needs_telemetry_prompt():
+                return
+            self.show_telemetry_dialog()
+
+        def show_telemetry_dialog(self):
+            dlg = self._TelemetryConsentDialog(self)
+            dlg.exec()
+            if cfg.is_telemetry_enabled():
+                telemetry.send_daily_active_ping_async(app_version=__version__)
+
+        def show_storage_manager(self):
+            cbs = {
+                "blender": lambda: self._enqueue_export("Install Blender Portable", lambda cb: (ensure_blender(log_cb=cb), 0)[1], category="tools", open_drawer=True),
+                "vgmstream": lambda: self._enqueue_export("Install vgmstream-cli", lambda cb: (ensure_vgmstream(log_cb=cb), 0)[1], category="tools", open_drawer=True),
+                "adb": lambda: self._enqueue_export("Install Android ADB", lambda cb: (ensure_adb(log_cb=cb), 0)[1], category="tools", open_drawer=True),
+                "animestudio": lambda: self._enqueue_export("Install AnimeStudio.CLI Tools", lambda cb: (ensure_extractor_tools(log_cb=cb), 0)[1], category="tools", open_drawer=True),
+            }
+            self._StorageManagerDialog(self, self.game_root, install_callbacks=cbs).exec()
+
+        def show_textmap_browser(self, initial_mode: str = "all"):
+            self._TextMapBrowserDialog(self.game_root, self, initial_mode=str(initial_mode or "all")).exec()
+
+        def show_quick_jump(self):
+            entries: list[dict] = []
+            for cid in sorted(self.char_blocks):
+                disp = catalog.char_full_name(cid) or cid
+                entries.append({"cat": "characters", "cat_label": "Character", "id": cid, "name": disp, "hay": f"{disp} {cid}".lower()})
+            for eid in sorted(self.entities_index.get("monsters") or {}):
+                entries.append({"cat": "monsters", "cat_label": "Enemy", "id": eid, "name": eid, "hay": eid.lower()})
+            for eid in sorted(self.entities_index.get("npcs") or {}):
+                entries.append({"cat": "npcs", "cat_label": "NPC", "id": eid, "name": eid, "hay": eid.lower()})
+            for eid in sorted(self.entities_index.get("weapons") or {}):
+                entries.append({"cat": "weapons", "cat_label": "W-Engine/Weapon", "id": eid, "name": eid, "hay": eid.lower()})
+            for eid in sorted(self.entities_index.get("props") or {}):
+                entries.append({"cat": "props", "cat_label": "Prop", "id": eid, "name": eid, "hay": eid.lower()})
+            for mid in sorted(self.curated_maps):
+                entries.append({"cat": "maps", "cat_label": "Map", "id": mid, "name": mid, "hay": mid.lower()})
+            for sid, srec in sorted((self.media_index.get("spine") or {}).items()):
+                nm = str((srec or {}).get("name") or sid)
+                entries.append({"cat": "spine", "cat_label": "Spine 2D", "id": sid, "name": nm, "hay": f"{nm} {sid}".lower()})
+            for uk, urec in sorted((self.media_index.get("ui_sprites") or {}).items()):
+                lbl = str((urec or {}).get("label") or uk)
+                entries.append({"cat": "media2d", "cat_label": "UI Sprite", "id": uk, "name": lbl, "hay": f"{lbl} {uk}".lower()})
+            for v in (self.audio_voices_cache or ()):
+                entries.append({"cat": "audio", "kind_key": "voices", "cat_label": "Voice", "id": v["rel_path"], "name": v["stem"], "hay": f"{v['stem']} {v['rel_path']}".lower()})
+            for m in ((self.audio_tracks_cache or {}).get("music_sfx") or ()):
+                entries.append({"cat": "audio", "kind_key": "music_sfx", "cat_label": "Music/SFX", "id": m["id"], "name": m["name"], "hay": f"{m['name']} {m['rel_path']} {m['id']}".lower()})
+            for b in ((self.audio_tracks_cache or {}).get("soundbanks") or ()):
+                entries.append({"cat": "audio", "kind_key": "bnk_sfx", "cat_label": "SoundBank", "id": b["id"], "name": b["name"], "hay": f"{b['name']} {b['id']}".lower()})
+            dlg = self._QuickJumpDialog(entries, self)
+            if dlg.exec() == QDialog.Accepted and dlg.selected_entry:
+                target = dlg.selected_entry
+                self._switch_mode(0)
+                for i in range(self.basic_cats.count()):
+                    if self.basic_cats.item(i).data(Qt.UserRole) == target["cat"]:
+                        self.basic_cats.setCurrentRow(i)
+                        break
+                kk = target.get("kind_key")
+                if kk and self.basic_kind_combo.isVisible():
+                    kidx = self.basic_kind_combo.findData(kk)
+                    if kidx >= 0:
+                        self.basic_kind_combo.setCurrentIndex(kidx)
+                self.basic_search.setText(target["id"])
+
         def _toggle_auto_update_check(self, checked: bool):
             cfg.set_auto_update_check(checked)
-
-        def _toggle_daily_counter(self, checked: bool):
-            cfg.set_daily_counter_enabled(checked)
 
         def show_about_dialog(self):
             v = cfg.collect_game_version(self.game_root)
@@ -6469,6 +6950,7 @@ def launch_gui(root_path: Path):
             self.media_index = load_oz_media_index()
             self.audio_groups_cache = None
             self.audio_voices_cache = None
+            self.audio_tracks_cache = None
             self._populate_tree()
             self._populate_basic_categories()
             self._refresh_version_badge()

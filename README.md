@@ -14,9 +14,6 @@
     <a href="https://github.com/bcan77/OpenZenless/releases">
       <img src="https://img.shields.io/github/downloads/bcan77/OpenZenless/total?style=for-the-badge&color=10B981&label=Downloads" alt="Downloads" />
     </a>
-    <a href="workers/dau-counter/README.md">
-      <img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fopenzenless-dau.dau-counter.workers.dev%2Fbadge.json&style=for-the-badge&color=0EA5E9&label=Daily%20Users" alt="Daily Active Users" />
-    </a>
     <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows-1E293B?style=for-the-badge" alt="Platforms Linux and Windows" />
     <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+" />
     <img src="https://img.shields.io/badge/PySide6%20%2B%20OpenGL%204.6-41CD52?style=for-the-badge&logo=qt&logoColor=white" alt="PySide6 + OpenGL 4.6" />
@@ -35,7 +32,7 @@
     <a href="#-quick-start">Quick Start</a> •
     <a href="#-data-sources">Data Sources</a> •
     <a href="#-cli-examples">CLI</a> •
-    <a href="#-updates--daily-user-counter">Updates &amp; DAU</a> •
+    <a href="#-updates--opt-in-telemetry">Updates &amp; Telemetry</a> •
     <a href="#-docs">Docs</a>
   </p>
 </div>
@@ -277,18 +274,18 @@ Open **Manage Data Sources** on first launch (or click the top-bar source pill a
   | `OPENZENLESS_MAX_BAKED_ANIMS` | `16` | Maximum animation Actions baked per Blender character export |
   | `OPENZENLESS_NO_AUTO_INSTALL` | `0` | Set to `1` to skip automatic venv package provisioning on startup |
   | `OPENZENLESS_AUTO_UPDATE_CHECK` | `1` | Set to `0` to disable automatic GitHub Releases update checks on startup |
-  | `OPENZENLESS_DAILY_COUNTER` | `1` | Set to `0` to opt out of the anonymous daily active user ping |
-  | `OPENZENLESS_DAU_ENDPOINT` | Default Cloudflare Worker URL | Override the Cloudflare Worker endpoint for daily user counting |
-  | `DO_NOT_TRACK` | Unset | Set to `1` to disable all anonymous daily active user pings |
+  | `OPENZENLESS_TELEMETRY` | Opt-in (`0` unless consented) | Set to `1` or `0` to override opt-in anonymous telemetry |
+  | `OPENZENLESS_DAU_ENDPOINT` | Default Cloudflare Worker URL | Override the Cloudflare Worker endpoint for private opt-in telemetry |
+  | `DO_NOT_TRACK` | Unset | Set to `1` to disable all anonymous telemetry |
 </details>
 
 ---
 
-## 🔔 Updates & Daily User Counter
+## 🔔 Updates & Opt-In Telemetry
 
 - **GitHub Releases Update Checker**: Automatically checks `bcan77/OpenZenless` GitHub Releases in the background on GUI launch (at most once every 6 hours) or manually via **☰ → Check for Updates...** and `./run.sh check-update`. Shows release notes, picks your OS package (`.exe` / `.AppImage`), and supports **Skip This Version**.
-- **Privacy-First Daily Active Users Counter**: Sends at most one anonymous ping per UTC day containing only a daily-rotated SHA-256 hash (`SHA-256(YYYY-MM-DD + local random UUID salt)`), app version, and OS family (`windows` / `linux` / `macos`) to a serverless **Cloudflare Worker + D1** backend powering the **Daily Users** badge at the top of this README. No IPs, usernames, hardware IDs, or game paths are ever sent or stored.
-- **Easy Opt-Out & Self-Hosting**: Toggle off anytime via **☰ → Anonymous Daily User Counter**, `./run.sh telemetry --disable`, `OPENZENLESS_DAILY_COUNTER=0`, or `DO_NOT_TRACK=1`. See [workers/dau-counter/README.md](workers/dau-counter/README.md) to deploy your own free Cloudflare Worker + D1 counter backend.
+- **Explicit Opt-In Diagnostics & Auto Crash Reporting**: OpenZenless asks once before sending anything. When you opt in, it submits anonymous daily activity, export duration/success timings by category, and sanitized error/crash reports automatically without needing manual GitHub issues (zero usernames, local paths redacted, no game files or IPs stored).
+- **Private Owner Dashboard & Opt-Out**: Telemetry results are visible only on a password-protected Cloudflare Worker + D1 admin page ([workers/dau-counter/README.md](workers/dau-counter/README.md)) — there are no public counters or badges. Change your mind anytime via **☰ → Telemetry & Privacy...**, `./run.sh telemetry --disable`, `OPENZENLESS_TELEMETRY=0`, or `DO_NOT_TRACK=1`.
 
 ---
 

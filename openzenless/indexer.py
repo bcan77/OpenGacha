@@ -5232,3 +5232,89 @@ def bundle_prebuilt_index_snapshot(out_zip: Path | None = None) -> Path:
     os.replace(tmp_zip, target_zip)
     invalidate_index_cache()
     return target_zip
+
+
+def load_cached_textmap_entries(
+    game_root: Path | None = None,
+    *,
+    refresh: bool = False,
+    log_cb=None,
+) -> dict[str, str]:
+    """Load decoded TextMap string table from local cache (extracting once if needed)."""
+    cache_p = cfg.CACHE_DIR / "asset_map" / "textmap_cache.json"
+    if not refresh and cache_p.is_file():
+        try:
+            data = json.loads(cache_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict) and data:
+                return {str(k): str(v) for k, v in data.items()}
+        except Exception:
+            pass
+    groot = game_root or cfg.GAME_ROOT
+    kv, blk = extract_english_textmap(groot, log_cb=log_cb)
+    if kv and blk is not None:
+        sorted_kv = dict(sorted(kv.items()))
+        _write_json_atomic(cache_p, sorted_kv)
+        return sorted_kv
+    return {}
+
+
+def search_textmap(
+    kv: dict[str, str],
+    query: str,
+    *,
+    mode: str = "all",
+    limit: int = 300,
+) -> list[tuple[str, str]]:
+    """Filter TextMap `(id, text)` entries by category mode and whitespace-split terms."""
+    terms = [t.strip().lower() for t in str(query or "").split() if t.strip()]
+    m = str(mode or "all").strip().lower()
+    cap = max(1, int(limit or 300))
+    out: list[tuple[str, str]] = []
+    for k, v in (kv or {}).items():
+        ks = str(k)
+        vs = str(v)
+        if m == "subtitles":
+            if not (ks.startswith(("CS_", "Cutscene", "Story", "Dialogue", "Talk", "Chat", "AVG")) or "Subtitle" in ks):
+                continue
+        elif m == "characters":
+            if not ks.startswith(("Avatar_", "Agent", "Partner_", "Profile_", "Arcade_Player_")):
+                continue
+        elif m == "items":
+            if not ks.startswith(("Item_", "Weapon_", "Equip_", "Bangboo", "DriveDisc")):
+                continue
+        if terms:
+            hay = f"{ks}\n{vs}".lower()
+            if not all(t in hay for t in terms):
+                continue
+        out.append((ks, vs))
+        if len(out) >= cap:
+            break
+    return out
+
+
+def _fmt_srt_ts(sec: int) -> str:
+    hrs, rem = divmod(max(0, sec), 3600)
+    mins, s = divmod(rem, 60)
+    return f"{hrs:02d}:{mins:02d}:{s:02d},000"
+
+
+def export_textmap_subset(rows: list[tuple[str, str]], out_path: Path, fmt: str = "json") -> Path:
+    """Export filtered TextMap `(id, text)` pairs as `.json`, `.txt`, or `.srt`."""
+    dest = Path(out_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    kind = str(fmt or dest.suffix.lstrip(".") or "json").strip().lower()
+    if kind == "txt":
+        body = "\n".join(f"{k}\t{v}" for k, v in rows) + ("\n" if rows else "")
+        dest.write_text(body, encoding="utf-8")
+        return dest
+    if kind == "srt":
+        blocks = []
+        for idx, (k, v) in enumerate(rows, 1):
+            t0 = _fmt_srt_ts((idx - 1) * 3)
+            t1 = _fmt_srt_ts(idx * 3)
+            blocks.append(f"{idx}\n{t0} --> {t1}\n[{k}] {v}")
+        dest.write_text("\n\n".join(blocks) + ("\n" if blocks else ""), encoding="utf-8")
+        return dest
+    payload = {k: v for k, v in rows}
+    dest.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return dest

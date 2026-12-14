@@ -2506,16 +2506,8 @@ def export_audio_entries(
     return 0
 
 
-def decode_single_pck_wem_to_wav(
-    pck_path: Path,
-    offset: int,
-    size: int,
-    cache_key: str,
-) -> Path:
-    """Extract a single `.wem` slice from a `.pck` archive and decode to `.wav` for instant preview."""
-    pck = Path(pck_path)
-    if not pck.is_file():
-        raise FileNotFoundError(f"Audio archive not found: {pck}")
+def _decode_wem_bytes_to_wav(raw_wem: bytes, cache_key: str) -> Path:
+    """Decode raw WEM bytes to a cached `.wav` path via `vgmstream-cli`."""
     safe_key = re.sub(r"[^A-Za-z0-9._-]+", "_", str(cache_key or "clip")).strip("._") or "clip"
     preview_dir = cfg.CACHE_DIR / "audio_preview"
     preview_dir.mkdir(parents=True, exist_ok=True)
@@ -2527,14 +2519,11 @@ def decode_single_pck_wem_to_wav(
         raise RuntimeError(
             "vgmstream-cli is not installed (Tools & Dependencies -> Install vgmstream)."
         )
+    if not raw_wem:
+        raise ValueError("Empty audio payload")
 
     wem_path = preview_dir / f"{safe_key}.wem"
-    with pck.open("rb") as src:
-        src.seek(max(0, int(offset)))
-        raw = src.read(max(0, int(size)))
-    if not raw:
-        raise ValueError(f"Empty audio slice in {pck.name} at offset {offset}")
-    wem_path.write_bytes(raw)
+    wem_path.write_bytes(raw_wem)
     proc = subprocess.run(
         [str(cfg.VGMSTREAM_CLI), "-o", str(wav_path), str(wem_path)],
         capture_output=True,
@@ -2548,6 +2537,92 @@ def decode_single_pck_wem_to_wav(
         err_tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-400:]
         raise RuntimeError(f"vgmstream failed ({proc.returncode}): {err_tail}")
     return wav_path
+
+
+def decode_single_pck_wem_to_wav(
+    pck_path: Path,
+    offset: int,
+    size: int,
+    cache_key: str,
+) -> Path:
+    """Extract a single `.wem` slice from a `.pck` archive and decode to `.wav` for instant preview."""
+    pck = Path(pck_path)
+    if not pck.is_file():
+        raise FileNotFoundError(f"Audio archive not found: {pck}")
+    with pck.open("rb") as src:
+        src.seek(max(0, int(offset)))
+        raw = src.read(max(0, int(size)))
+    if not raw:
+        raise ValueError(f"Empty audio slice in {pck.name} at offset {offset}")
+    return _decode_wem_bytes_to_wav(raw, cache_key)
+
+
+def decode_single_bnk_wem_to_wav(
+    pck_path: Path,
+    bnk_offset: int,
+    bnk_size: int,
+    wem_id: int,
+    cache_key: str,
+) -> Path:
+    """Extract a single embedded WEM from a `.bnk` inside a `.pck` and decode to `.wav`."""
+    pck = Path(pck_path)
+    if not pck.is_file():
+        raise FileNotFoundError(f"Audio archive not found: {pck}")
+    with pck.open("rb") as src:
+        src.seek(max(0, int(bnk_offset)))
+        bnk_raw = src.read(max(0, int(bnk_size)))
+    target = str(int(wem_id))
+    for wid, wbytes in extract_bnk_wems(bnk_raw):
+        if str(wid) == target:
+            return _decode_wem_bytes_to_wav(wbytes, cache_key)
+    raise FileNotFoundError(f"WEM {wem_id} not found inside SoundBank in {pck.name}")
+
+
+def extract_preview_textures(
+    blocks: list[str],
+    game_root: Path,
+    cache_key: str,
+    *,
+    max_items: int = 24,
+    asset_filter: str = "",
+    refresh: bool = False,
+) -> list[Path]:
+    """Extract a bounded set of Texture2D/Sprite `.png` previews into `CACHE_DIR/preview_2d`."""
+    safe_key = re.sub(r"[^A-Za-z0-9._-]+", "_", str(cache_key or "tex")).strip("._") or "tex"
+    out_dir = cfg.CACHE_DIR / "preview_2d" / safe_key
+    if out_dir.is_dir() and not refresh:
+        existing = sorted(p for p in out_dir.glob("*.png") if p.is_file() and p.stat().st_size > 0)
+        if existing:
+            return existing[:max_items]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    resolved = ensure_required_blks(
+        game_root, list(blocks or ()), include_deps=False, label=safe_key, sync_index=False
+    )
+    if not resolved:
+        raise FileNotFoundError(f"No .blk containers found for preview '{safe_key}'")
+    stage_dir = Path(tempfile.mkdtemp(prefix="oz_prev2d_"))
+    try:
+        export_blks_batch(
+            resolved[:4],
+            stage_dir,
+            ["Sprite", "Texture2D"],
+            "Convert",
+            name_filter=asset_filter,
+        )
+        pngs = sorted((p for p in stage_dir.rglob("*.png") if p.is_file() and p.stat().st_size > 0), key=lambda p: p.name.lower())
+        saved: list[Path] = []
+        seen_names: set[str] = set()
+        for src in pngs[: max(1, int(max_items))]:
+            name = src.name
+            if name in seen_names:
+                name = f"{src.stem}_{len(saved)}{src.suffix}"
+            seen_names.add(name)
+            dst = out_dir / name
+            shutil.copy2(src, dst)
+            saved.append(dst)
+        return saved
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def export_full_game(

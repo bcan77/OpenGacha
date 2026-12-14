@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import __version__, audio_map, config as cfg, diff, error_reporting, telemetry, updater
+from . import __version__, audio_map, config as cfg, diff, error_reporting, storage, telemetry, updater
 cfg.configure_gpu_env()
 from .adb_import import (
     detect_remote_files_dir,
@@ -40,9 +40,12 @@ from .indexer import (
     build_supplementary_indexes_from_asset_map,
     ensure_prebuilt_index_loaded,
     invalidate_index_cache,
+    load_cached_textmap_entries,
     load_oz_character_index,
     load_oz_entities_index,
     load_oz_map_index,
+    search_textmap,
+    export_textmap_subset,
     sync_ondemand_blks_index,
     validate_and_repair_indexes,
 )
@@ -154,12 +157,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd.add_argument("--prerelease", action="store_true", help="Include pre-release tags when checking GitHub Releases")
     p_upd.add_argument("--json", action="store_true", help="Print structured JSON output")
 
-    p_tel = sub.add_parser("telemetry", help="Inspect or configure the anonymous Daily Active Users counter")
-    p_tel.add_argument("--status", action="store_true", help="Print current daily counter configuration and last ping date")
-    p_tel.add_argument("--enable", action="store_true", help="Enable the anonymous daily active user counter")
-    p_tel.add_argument("--disable", action="store_true", help="Disable the anonymous daily active user counter")
-    p_tel.add_argument("--ping", action="store_true", help="Send a test daily active user ping immediately")
+    p_tel = sub.add_parser("telemetry", help="Inspect or configure opt-in OpenZenless telemetry")
+    p_tel.add_argument("--status", action="store_true", help="Print current telemetry consent state and endpoint")
+    p_tel.add_argument("--enable", action="store_true", help="Opt in to anonymous export metrics & crash reporting")
+    p_tel.add_argument("--disable", action="store_true", help="Opt out of all telemetry")
+    p_tel.add_argument("--ping", action="store_true", help="Send a test daily telemetry ping immediately")
     p_tel.add_argument("--json", action="store_true", help="Print structured JSON output")
+
+    p_store = sub.add_parser("storage", help="Scan or clear OpenZenless components & cache storage")
+    p_store.add_argument("--scan", action="store_true", help="Print disk usage of portable tools & caches")
+    p_store.add_argument("--clear-cache", default="", help="Clear a named cache bucket (e.g. audio_preview, preview_2d, portraits, cdn_blks)")
+    p_store.add_argument("--root", type=Path, default=cfg.GAME_ROOT, help="Active ZZZ build/workspace root")
+    p_store.add_argument("--json", action="store_true", help="Print structured JSON output")
+
+    p_tm = sub.add_parser("textmap-search", help="Search decoded ZZZ TextMap strings & subtitles")
+    p_tm.add_argument("query", nargs="?", default="", help="Space-separated search terms")
+    p_tm.add_argument("--mode", choices=["all", "subtitles", "characters", "items"], default="all")
+    p_tm.add_argument("--limit", type=int, default=50, help="Max results to return")
+    p_tm.add_argument("--root", type=Path, default=cfg.GAME_ROOT, help="ZZZ build root for TextMap extraction")
+    p_tm.add_argument("--export", type=Path, default=None, help="Export filtered rows to .json, .txt, or .srt")
+    p_tm.add_argument("--json", action="store_true", help="Print JSON output")
 
     p_exp = sub.add_parser(
         "export",
@@ -571,14 +588,15 @@ def main(argv: list[str] | None = None) -> int:
             print("Specify only one of --enable or --disable", file=sys.stderr)
             return 2
         if args.enable:
-            cfg.set_daily_counter_enabled(True)
+            cfg.set_telemetry_consent(True)
         elif args.disable:
-            cfg.set_daily_counter_enabled(False)
+            cfg.set_telemetry_consent(False)
         ping_res = None
         if args.ping:
             ping_res = telemetry.send_daily_active_ping(app_version=__version__, force=True)
         info = {
-            "enabled": cfg.is_daily_counter_enabled(),
+            "enabled": cfg.is_telemetry_enabled(),
+            "consent": cfg.get_telemetry_consent(),
             "endpoint": cfg.get_dau_endpoint(),
             "last_ping_day": cfg.get_last_dau_ping_day(),
             "ping_result": ping_res,
@@ -586,14 +604,48 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps(info, indent=2))
         else:
-            state_txt = "enabled" if info["enabled"] else "disabled"
-            print(f"Daily Active Users counter: {state_txt}")
+            state_txt = "enabled (opted in)" if info["enabled"] else "disabled (opted out)"
+            print(f"Opt-in Telemetry          : {state_txt}")
             print(f"Endpoint                  : {info['endpoint'] or '(unconfigured)'}")
             print(f"Last UTC ping day         : {info['last_ping_day'] or 'never'}")
             if ping_res is not None:
                 print(f"Ping result               : {ping_res}")
         if ping_res is not None and ping_res.get("status") == "error":
             return 1
+        return 0
+
+    if cmd == "storage":
+        if args.clear_cache:
+            ok, msg = storage.clear_cache_bucket(args.clear_cache, game_root=args.root)
+            print(msg)
+            return 0 if ok else 1
+        snap = storage.scan_storage_components(game_root=args.root)
+        if args.json:
+            print(json.dumps(snap, indent=2))
+            return 0
+        print(f"Total tracked OpenZenless storage: {human_size(snap['total_bytes'])}")
+        for row in snap["components"]:
+            st_lbl = human_size(row["size_bytes"]) if row["installed"] else "not installed"
+            print(f"  [Tool]  {row['name']:36s} {st_lbl}")
+        for row in snap["caches"]:
+            prot = " (protected)" if row.get("protected") else ""
+            print(f"  [Cache] {row['name']:36s} {human_size(row['size_bytes'])}{prot}")
+        return 0
+
+    if cmd == "textmap-search":
+        kv = load_cached_textmap_entries(game_root=args.root)
+        rows = search_textmap(kv, args.query, mode=args.mode, limit=args.limit)
+        if args.export is not None:
+            fmt = args.export.suffix.lstrip(".") or "json"
+            out_p = export_textmap_subset(rows, args.export, fmt=fmt)
+            print(f"Exported {len(rows)} entries -> {out_p}")
+            return 0
+        if args.json:
+            print(json.dumps([{"id": k, "text": v} for k, v in rows], indent=2, ensure_ascii=False))
+            return 0
+        print(f"Matches: {len(rows)} (cached strings: {len(kv):,})")
+        for k, v in rows:
+            print(f"  {k}: {v}")
         return 0
 
     if cmd == "export":

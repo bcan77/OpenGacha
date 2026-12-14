@@ -301,6 +301,20 @@ def capture_error_report(
             _prune_old_reports(out_dir)
         except OSError:
             pass
+    report["auto_submitted"] = False
+    if (
+        save
+        and not deduplicated
+        and cfg.is_telemetry_enabled()
+        and os.environ.get("OPENZENLESS_TELEMETRY_NO_SEND", "").strip() != "1"
+    ):
+        try:
+            from . import telemetry
+
+            telemetry.send_crash_telemetry_async(report)
+            report["auto_submitted"] = True
+        except Exception:
+            pass
     return report
 
 

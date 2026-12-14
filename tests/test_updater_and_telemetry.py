@@ -12,7 +12,7 @@ import urllib.error
 from pathlib import Path
 from unittest import mock
 
-from openzenless import cli, config as cfg, telemetry, updater
+from openzenless import cli, config as cfg, error_reporting, telemetry, updater
 
 
 class _FakeHttpResponse:
@@ -120,59 +120,156 @@ class UpdaterAndTelemetryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             old_cfg = cfg.CONFIG_FILE
             cfg.CONFIG_FILE = Path(td) / "config.json"
+            clean_env = {
+                "DO_NOT_TRACK": "",
+                "OPENZENLESS_TELEMETRY": "",
+                "OPENZENLESS_DAILY_COUNTER": "",
+                "OPENZENLESS_TELEMETRY_NO_SEND": "",
+            }
             try:
-                seen_reqs = []
+                with mock.patch.dict(os.environ, clean_env):
+                    self.assertIsNone(cfg.get_telemetry_consent())
+                    self.assertFalse(cfg.is_telemetry_enabled())
+                    self.assertTrue(cfg.needs_telemetry_prompt())
 
-                def _fake_open(req, timeout=0):
-                    seen_reqs.append((req.full_url, json.loads(req.data.decode("utf-8"))))
-                    return _FakeHttpResponse({"ok": True, "day": "2026-12-13", "daily_users": 42})
+                    disabled_def = telemetry.send_daily_active_ping(
+                        app_version="1.4.0",
+                        endpoint="https://example.workers.dev",
+                    )
+                    self.assertEqual(disabled_def["status"], "disabled")
 
-                with mock.patch("urllib.request.urlopen", side_effect=_fake_open):
-                    r1 = telemetry.send_daily_active_ping(app_version="1.2.0", endpoint="https://example.workers.dev")
-                    r2 = telemetry.send_daily_active_ping(app_version="1.2.0", endpoint="https://example.workers.dev")
-                self.assertEqual(r1["status"], "ok")
-                self.assertEqual(r1["daily_users"], 42)
-                self.assertEqual(r2["status"], "already_pinged")
-                self.assertEqual(len(seen_reqs), 1)
-                self.assertEqual(seen_reqs[0][0], "https://example.workers.dev/ping")
-                self.assertEqual(seen_reqs[0][1]["version"], "1.2.0")
+                    cfg.set_telemetry_consent(True)
+                    self.assertTrue(cfg.is_telemetry_enabled())
+                    self.assertFalse(cfg.needs_telemetry_prompt())
 
-                # Respect DO_NOT_TRACK and config toggle
-                cfg.set_last_dau_ping_day("")
-                with mock.patch.dict(os.environ, {"DO_NOT_TRACK": "1"}):
-                    dnt = telemetry.send_daily_active_ping(app_version="1.2.0")
-                self.assertEqual(dnt["status"], "disabled")
+                    seen_reqs = []
 
-                # Network failure leaves last_dau_ping_day empty
-                with mock.patch("urllib.request.urlopen", side_effect=urllib.error.URLError("timeout")):
-                    err = telemetry.send_daily_active_ping(app_version="1.2.0", force=True)
-                self.assertEqual(err["status"], "error")
-                self.assertEqual(cfg.get_last_dau_ping_day(), "")
+                    def _fake_open(req, timeout=0):
+                        seen_reqs.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+                        return _FakeHttpResponse({"ok": True, "day": "2026-12-13", "daily_users": 42})
 
-                # CLI telemetry & check-update subcommands
-                buf = io.StringIO()
-                with contextlib.redirect_stdout(buf):
-                    rc_dis = cli.main(["telemetry", "--disable", "--json"])
-                self.assertEqual(rc_dis, 0)
-                self.assertFalse(json.loads(buf.getvalue())["enabled"])
+                    with mock.patch("urllib.request.urlopen", side_effect=_fake_open):
+                        r1 = telemetry.send_daily_active_ping(app_version="1.2.0", endpoint="https://example.workers.dev")
+                        r2 = telemetry.send_daily_active_ping(app_version="1.2.0", endpoint="https://example.workers.dev")
+                    self.assertEqual(r1["status"], "ok")
+                    self.assertEqual(r1["daily_users"], 42)
+                    self.assertEqual(r2["status"], "already_pinged")
+                    self.assertEqual(len(seen_reqs), 1)
+                    self.assertEqual(seen_reqs[0][0], "https://example.workers.dev/ping")
+                    self.assertEqual(seen_reqs[0][1]["version"], "1.2.0")
 
-                buf2 = io.StringIO()
-                with contextlib.redirect_stdout(buf2):
-                    rc_en = cli.main(["telemetry", "--enable", "--status", "--json"])
-                self.assertEqual(rc_en, 0)
-                self.assertTrue(json.loads(buf2.getvalue())["enabled"])
+                    # Respect DO_NOT_TRACK and config toggle
+                    cfg.set_last_dau_ping_day("")
+                    with mock.patch.dict(os.environ, {"DO_NOT_TRACK": "1"}):
+                        dnt = telemetry.send_daily_active_ping(app_version="1.2.0")
+                    self.assertEqual(dnt["status"], "disabled")
 
-                upd_buf = io.StringIO()
-                with (
-                    mock.patch(
-                        "urllib.request.urlopen",
-                        return_value=_FakeHttpResponse({"tag_name": "v9.9.9", "html_url": "https://github.com/bcan77/OpenZenless/releases"}),
-                    ),
-                    contextlib.redirect_stdout(upd_buf),
-                ):
-                    rc_upd = cli.main(["check-update", "--json"])
-                self.assertEqual(rc_upd, 0)
-                self.assertTrue(json.loads(upd_buf.getvalue())["update_available"])
+                    # Network failure leaves last_dau_ping_day empty
+                    with mock.patch("urllib.request.urlopen", side_effect=urllib.error.URLError("timeout")):
+                        err = telemetry.send_daily_active_ping(app_version="1.2.0", force=True)
+                    self.assertEqual(err["status"], "error")
+                    self.assertEqual(cfg.get_last_dau_ping_day(), "")
+
+                    # CLI telemetry & check-update subcommands
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc_dis = cli.main(["telemetry", "--disable", "--json"])
+                    self.assertEqual(rc_dis, 0)
+                    self.assertFalse(json.loads(buf.getvalue())["enabled"])
+
+                    buf2 = io.StringIO()
+                    with contextlib.redirect_stdout(buf2):
+                        rc_en = cli.main(["telemetry", "--enable", "--status", "--json"])
+                    self.assertEqual(rc_en, 0)
+                    self.assertTrue(json.loads(buf2.getvalue())["enabled"])
+
+                    upd_buf = io.StringIO()
+                    with (
+                        mock.patch(
+                            "urllib.request.urlopen",
+                            return_value=_FakeHttpResponse({"tag_name": "v9.9.9", "html_url": "https://github.com/bcan77/OpenZenless/releases"}),
+                        ),
+                        contextlib.redirect_stdout(upd_buf),
+                    ):
+                        rc_upd = cli.main(["check-update", "--json"])
+                    self.assertEqual(rc_upd, 0)
+                    self.assertTrue(json.loads(upd_buf.getvalue())["update_available"])
+            finally:
+                cfg.CONFIG_FILE = old_cfg
+
+    def test_export_crash_telemetry_and_auto_submit(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_cfg = cfg.CONFIG_FILE
+            cfg.CONFIG_FILE = Path(td) / "config.json"
+            reports_dir = Path(td) / "crashes"
+            clean_env = {
+                "DO_NOT_TRACK": "",
+                "OPENZENLESS_TELEMETRY": "",
+                "OPENZENLESS_DAILY_COUNTER": "",
+                "OPENZENLESS_TELEMETRY_NO_SEND": "",
+            }
+            try:
+                with mock.patch.dict(os.environ, clean_env):
+                    self.assertEqual(
+                        telemetry.send_export_telemetry(category="characters", status="done", duration_ms=120)["status"],
+                        "disabled",
+                    )
+                    self.assertEqual(
+                        telemetry.send_crash_telemetry({"fingerprint": "fp1", "title": "Err"})["status"],
+                        "disabled",
+                    )
+
+                    rep_off = error_reporting.capture_error_report(
+                        title="Unit Test Offline Failure",
+                        message="should not auto submit when opted out",
+                        context="unit_opt_out",
+                        reports_dir=reports_dir,
+                    )
+                    self.assertFalse(rep_off["auto_submitted"])
+
+                    cfg.set_telemetry_consent(True)
+                    posted = []
+
+                    def _fake_open(req, timeout=0):
+                        posted.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+                        return _FakeHttpResponse({"ok": True})
+
+                    with mock.patch("urllib.request.urlopen", side_effect=_fake_open):
+                        exp_res = telemetry.send_export_telemetry(
+                            category="maps",
+                            status="done",
+                            duration_ms=4321,
+                            app_version="1.4.0",
+                            endpoint="https://example.workers.dev",
+                        )
+                        crash_res = telemetry.send_crash_telemetry(
+                            {
+                                "fingerprint": "abc123def456",
+                                "context": "export",
+                                "title": "RuntimeError: test crash",
+                                "message": "boom",
+                                "traceback": "Traceback...",
+                                "breadcrumbs": ["step1", "step2"],
+                            },
+                            app_version="1.4.0",
+                            endpoint="https://example.workers.dev",
+                        )
+                    self.assertEqual(exp_res["status"], "ok")
+                    self.assertEqual(crash_res["status"], "ok")
+                    self.assertEqual(posted[0][0], "https://example.workers.dev/telemetry/export")
+                    self.assertEqual(posted[0][1]["duration_ms"], 4321)
+                    self.assertEqual(posted[1][0], "https://example.workers.dev/telemetry/crash")
+                    self.assertEqual(posted[1][1]["fingerprint"], "abc123def456")
+
+                    with mock.patch("openzenless.telemetry.send_crash_telemetry_async") as mock_send_async:
+                        rep_on = error_reporting.capture_error_report(
+                            title="Unit Test Auto Submit Failure",
+                            message="auto submits when opted in",
+                            context="unit_opt_in",
+                            reports_dir=reports_dir,
+                        )
+                    self.assertTrue(rep_on["auto_submitted"])
+                    mock_send_async.assert_called_once()
             finally:
                 cfg.CONFIG_FILE = old_cfg
 
@@ -195,6 +292,24 @@ class UpdaterAndTelemetryTests(unittest.TestCase):
             )
             cnt = conn.execute("SELECT COUNT(*) FROM daily_pings WHERE day = ?", ("2026-12-13",)).fetchone()[0]
             self.assertEqual(cnt, 2)
+
+            conn.execute(
+                "INSERT INTO export_events (day, client_hash, os, version, category, status, duration_ms, item_count, error_code, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("2026-12-13", "hash_a", "linux", "1.4.0", "characters", "done", 850, 1, "", 100),
+            )
+            conn.execute(
+                "INSERT INTO crash_reports (fingerprint, version, context, title, message, traceback, breadcrumbs, os, count, resolved, first_seen_at, last_seen_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("fp_001", "1.4.0", "export", "ValueError", "bad", "tb", "[]", "linux", 1, 0, 100, 100),
+            )
+            conn.execute(
+                "INSERT INTO rate_limits (day, client_hash, event_count) VALUES (?, ?, ?)",
+                ("2026-12-13", "hash_a", 2),
+            )
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM export_events").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM crash_reports WHERE resolved = 0").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT event_count FROM rate_limits WHERE day = ?", ("2026-12-13",)).fetchone()[0], 2)
         finally:
             conn.close()
 

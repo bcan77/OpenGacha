@@ -1,0 +1,242 @@
+"""Pure-stdlib unit tests for OpenZenless v1.4.0 features (storage, rust_bridge, textmap, audio tracks, config, CLI)."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from openzenless import audio_map, cli, config as cfg, indexer, rust_bridge, storage
+
+
+def _build_synthetic_bnk(bank_id: int, wem_ids: list[int]) -> bytes:
+    bkhd = struct.pack("<II", 135, bank_id) + b"\x00" * 16
+    didx = b"".join(struct.pack("<III", wid, idx * 8, 8) for idx, wid in enumerate(wem_ids))
+    data = b"RIFF\x00\x00\x00\x00" * max(1, len(wem_ids))
+    return (
+        b"BKHD" + struct.pack("<I", len(bkhd)) + bkhd
+        + b"DIDX" + struct.pack("<I", len(didx)) + didx
+        + b"DATA" + struct.pack("<I", len(data)) + data
+    )
+
+
+def _build_synthetic_akpk(pck_path: Path, bnk_bytes: bytes, wem_bytes: bytes) -> None:
+    bnk_tbl_size = 4 + 20
+    wem_tbl_size = 4 + 20
+    ext_tbl_size = 0
+    data_start = 28 + bnk_tbl_size + wem_tbl_size
+    bnk_off = data_start
+    wem_off = data_start + len(bnk_bytes)
+    hdr = b"AKPK" + struct.pack("<IIIIII", data_start - 8, 1, 0, bnk_tbl_size, wem_tbl_size, ext_tbl_size)
+    bnk_tbl = struct.pack("<IIIII", 9001, 1, len(bnk_bytes), bnk_off, 0)
+    wem_tbl = struct.pack("<IIIII", 777001, 1, len(wem_bytes), wem_off, 0)
+    pck_path.parent.mkdir(parents=True, exist_ok=True)
+    pck_path.write_bytes(hdr + struct.pack("<I", 1) + bnk_tbl + struct.pack("<I", 1) + wem_tbl + bnk_bytes + wem_bytes)
+
+
+class V14FeaturesTests(unittest.TestCase):
+    def test_config_voice_langs_export_history_and_consent(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_cfg, old_hist = cfg.CONFIG_FILE, cfg.EXPORT_HISTORY_FILE
+            cfg.CONFIG_FILE = Path(td) / "config.json"
+            cfg.EXPORT_HISTORY_FILE = Path(td) / "export_history.json"
+            clean_env = {"DO_NOT_TRACK": "", "OPENZENLESS_TELEMETRY": "", "OPENZENLESS_DAILY_COUNTER": ""}
+            try:
+                with mock.patch.dict(os.environ, clean_env):
+                    self.assertEqual(cfg.get_cdn_voice_langs(), ["en-us"])
+                    self.assertEqual(
+                        cfg.set_cdn_voice_langs(["JA-JP", "xx-invalid", "zh-cn", "ja-jp"]),
+                        ["ja-jp", "zh-cn"],
+                    )
+                    self.assertEqual(cfg.get_cdn_voice_langs(), ["ja-jp", "zh-cn"])
+                    self.assertEqual(cfg.set_cdn_voice_langs([]), [])
+                    self.assertEqual(cfg.get_cdn_voice_langs(), [])
+
+                    cfg.record_export_history({
+                        "title": "Export: Ellen",
+                        "category": "characters",
+                        "status": "done",
+                        "duration_ms": 1450,
+                        "dest_dir": td,
+                    })
+                    hist = cfg.get_export_history(10)
+                    self.assertEqual(len(hist), 1)
+                    self.assertEqual(hist[0]["category"], "characters")
+                    self.assertEqual(hist[0]["duration_ms"], 1450)
+                    cfg.clear_export_history()
+                    self.assertEqual(cfg.get_export_history(10), [])
+
+                    self.assertIsNone(cfg.get_telemetry_consent())
+                    self.assertTrue(cfg.needs_telemetry_prompt())
+                    cfg.set_telemetry_consent(False)
+                    self.assertFalse(cfg.get_telemetry_consent())
+                    self.assertFalse(cfg.is_telemetry_enabled())
+                    self.assertFalse(cfg.needs_telemetry_prompt())
+            finally:
+                cfg.CONFIG_FILE, cfg.EXPORT_HISTORY_FILE = old_cfg, old_hist
+
+    def test_storage_scan_remove_component_and_safe_cache_clearing(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            old_tools, old_cache, old_crash = cfg.TOOLS_DIR, cfg.CACHE_DIR, cfg.CRASH_REPORTS_DIR
+            cfg.TOOLS_DIR = base / "tools"
+            cfg.CACHE_DIR = base / "cache"
+            cfg.CRASH_REPORTS_DIR = base / "crashes"
+            try:
+                vgm = cfg.TOOLS_DIR / "vgmstream" / "vgmstream-cli"
+                vgm.parent.mkdir(parents=True, exist_ok=True)
+                vgm.write_bytes(b"123456")
+
+                wav_cache = cfg.CACHE_DIR / "audio_preview" / "sample.wav"
+                wav_cache.parent.mkdir(parents=True, exist_ok=True)
+                wav_cache.write_bytes(b"RIFF" + b"\x00" * 32)
+
+                local_root = base / "LocalZZZ"
+                local_blk = local_root / "files" / "Blocks" / "100.blk"
+                local_blk.parent.mkdir(parents=True, exist_ok=True)
+                local_blk.write_bytes(b"blk-local")
+
+                cdn_root = base / "CdnZZZ"
+                cdn_sa = cdn_root / "ZenlessZoneZero_Data" / "StreamingAssets"
+                (cdn_sa / ".openzenless_cdn_state.json").parent.mkdir(parents=True, exist_ok=True)
+                (cdn_sa / ".openzenless_cdn_state.json").write_text(json.dumps({"mode": "on_demand"}), encoding="utf-8")
+                cdn_blk = cfg.resolve_files_root(cdn_root) / "Blocks" / "200.blk"
+                cdn_blk.parent.mkdir(parents=True, exist_ok=True)
+                cdn_blk.write_bytes(b"blk-cdn")
+
+                snap_local = storage.scan_storage_components(local_root)
+                vgm_row = next(c for c in snap_local["components"] if c["id"] == "vgmstream")
+                self.assertTrue(vgm_row["installed"])
+                self.assertEqual(vgm_row["size_bytes"], 6)
+                blk_local_row = next(c for c in snap_local["caches"] if c["id"] == "cdn_blks")
+                self.assertTrue(blk_local_row["protected"])
+                self.assertFalse(blk_local_row["safe_to_clear"])
+
+                ok_refuse, _ = storage.clear_cache_bucket("cdn_blks", game_root=local_root)
+                self.assertFalse(ok_refuse)
+                self.assertTrue(local_blk.is_file())
+
+                ok_cdn, _ = storage.clear_cache_bucket("cdn_blks", game_root=cdn_root)
+                self.assertTrue(ok_cdn)
+                self.assertFalse(cdn_blk.exists())
+
+                ok_unk, _ = storage.remove_component("not_a_real_tool")
+                self.assertFalse(ok_unk)
+                ok_rem, _ = storage.remove_component("vgmstream")
+                self.assertTrue(ok_rem)
+                self.assertFalse(vgm.exists())
+
+                ok_wav, _ = storage.clear_cache_bucket("audio_preview", game_root=local_root)
+                self.assertTrue(ok_wav)
+                self.assertFalse(wav_cache.exists())
+            finally:
+                cfg.TOOLS_DIR, cfg.CACHE_DIR, cfg.CRASH_REPORTS_DIR = old_tools, old_cache, old_crash
+
+    def test_rust_bridge_binary_discovery(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            exe_name = "openzenless-rs.exe" if cfg.is_windows() else "openzenless-rs"
+            fake_bin = base / exe_name
+            fake_bin.write_bytes(b"fake-bin")
+            with mock.patch.dict(os.environ, {"OPENZENLESS_RS_BIN": str(fake_bin)}):
+                self.assertEqual(rust_bridge.find_rust_bin(), fake_bin)
+                self.assertTrue(rust_bridge.is_rust_accelerator_available())
+
+            old_tools, old_app = cfg.TOOLS_DIR, cfg.APP_DIR
+            cfg.TOOLS_DIR, cfg.APP_DIR = base / "no_tools", base / "no_app"
+            try:
+                with (
+                    mock.patch.dict(os.environ, {"OPENZENLESS_RS_BIN": str(base / "missing"), "PATH": ""}),
+                    mock.patch("shutil.which", return_value=None),
+                ):
+                    self.assertIsNone(rust_bridge.find_rust_bin())
+                    self.assertFalse(rust_bridge.is_rust_accelerator_available())
+            finally:
+                cfg.TOOLS_DIR, cfg.APP_DIR = old_tools, old_app
+
+    def test_indexer_textmap_search_and_export(self):
+        kv = {
+            "CS_Intro_01": "Welcome to New Eridu, Proxy.",
+            "Avatar_Ellen_Bio": "Victoria Housekeeping shark maid.",
+            "Weapon_DeepSea_01": "Deep Sea Visitor",
+            "UI_Ok": "Confirm",
+        }
+        self.assertEqual([k for k, _ in indexer.search_textmap(kv, "new eridu", mode="subtitles")], ["CS_Intro_01"])
+        self.assertEqual([k for k, _ in indexer.search_textmap(kv, "ellen", mode="characters")], ["Avatar_Ellen_Bio"])
+        self.assertEqual([k for k, _ in indexer.search_textmap(kv, "deep", mode="items")], ["Weapon_DeepSea_01"])
+        self.assertEqual(len(indexer.search_textmap(kv, "", mode="all", limit=2)), 2)
+
+        with tempfile.TemporaryDirectory() as td:
+            rows = [("CS_Intro_01", "Welcome to New Eridu, Proxy.")]
+            p_json = indexer.export_textmap_subset(rows, Path(td) / "out.json", fmt="json")
+            p_txt = indexer.export_textmap_subset(rows, Path(td) / "out.txt", fmt="txt")
+            p_srt = indexer.export_textmap_subset(rows, Path(td) / "out.srt", fmt="srt")
+            self.assertEqual(json.loads(p_json.read_text(encoding="utf-8")), {"CS_Intro_01": "Welcome to New Eridu, Proxy."})
+            self.assertIn("CS_Intro_01\tWelcome to New Eridu, Proxy.", p_txt.read_text(encoding="utf-8"))
+            srt_txt = p_srt.read_text(encoding="utf-8")
+            self.assertIn("00:00:00,000 --> 00:00:03,000", srt_txt)
+            self.assertIn("[CS_Intro_01] Welcome to New Eridu, Proxy.", srt_txt)
+
+    def test_index_local_audio_tracks_pck_wem_and_bnk(self):
+        with tempfile.TemporaryDirectory() as td:
+            files_root = Path(td) / "files"
+            pck_p = files_root / "Audio" / "10100.pck"
+            bnk_bytes = _build_synthetic_bnk(555666, [888001, 888002])
+            _build_synthetic_akpk(pck_p, bnk_bytes, b"RIFF" + b"\x00" * 16)
+
+            amap = audio_map.OpenZenlessAudioMap(
+                paths={},
+                ext_keys={},
+                wem_keys={"777001": r"Events\BGM_City\777001", "888001": r"Events\Play_Slash_01"},
+                languages=audio_map.WWISE_LANGUAGES,
+                meta={},
+            )
+            res = audio_map.index_local_audio_tracks(files_root, amap)
+            self.assertEqual(len(res["music_sfx"]), 1)
+            self.assertEqual(res["music_sfx"][0]["name"], "777001")
+            self.assertEqual(res["music_sfx"][0]["folder"], "Events/BGM_City")
+            self.assertEqual(len(res["soundbanks"]), 1)
+            sb = res["soundbanks"][0]
+            self.assertEqual(sb["bank_id"], "555666")
+            self.assertEqual(sb["wem_ids"], [888001, 888002])
+            self.assertEqual(sb["wem_count"], 2)
+            self.assertEqual(sb["event_names"], ["Events/Play_Slash_01"])
+
+    def test_cli_storage_and_textmap_search_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            old_tools, old_cache, old_crash = cfg.TOOLS_DIR, cfg.CACHE_DIR, cfg.CRASH_REPORTS_DIR
+            cfg.TOOLS_DIR, cfg.CACHE_DIR, cfg.CRASH_REPORTS_DIR = base / "tools", base / "cache", base / "crashes"
+            try:
+                tm_cache = cfg.CACHE_DIR / "asset_map" / "textmap_cache.json"
+                tm_cache.parent.mkdir(parents=True, exist_ok=True)
+                tm_cache.write_text(
+                    json.dumps({"Avatar_Ellen": "Ellen Joe", "CS_01": "Fade to black"}),
+                    encoding="utf-8",
+                )
+
+                s_buf = io.StringIO()
+                with contextlib.redirect_stdout(s_buf):
+                    rc_s = cli.main(["storage", "--scan", "--root", str(base), "--json"])
+                self.assertEqual(rc_s, 0)
+                s_doc = json.loads(s_buf.getvalue())
+                self.assertIn("components", s_doc)
+                self.assertIn("caches", s_doc)
+
+                t_buf = io.StringIO()
+                with contextlib.redirect_stdout(t_buf):
+                    rc_t = cli.main(["textmap-search", "ellen", "--mode", "characters", "--root", str(base), "--json"])
+                self.assertEqual(rc_t, 0)
+                t_rows = json.loads(t_buf.getvalue())
+                self.assertEqual(t_rows, [{"id": "Avatar_Ellen", "text": "Ellen Joe"}])
+            finally:
+                cfg.TOOLS_DIR, cfg.CACHE_DIR, cfg.CRASH_REPORTS_DIR = old_tools, old_cache, old_crash
+
+
+if __name__ == "__main__":
+    unittest.main()

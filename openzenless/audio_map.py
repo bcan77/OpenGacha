@@ -877,6 +877,7 @@ def build_audio_map(
     include_hirc: bool = True,
     log_cb=None,
     progress_cb=None,
+    use_rust: bool = True,
 ) -> OpenZenlessAudioMap:
     """Build and save OpenZenless's native `.ozam` audio map directly from ZZZ game files."""
     groot = Path(game_root) if game_root else cfg.GAME_ROOT
@@ -888,6 +889,19 @@ def build_audio_map(
             progress_cb(pct, msg)
         if log_cb is not None:
             log_cb(msg)
+
+    if use_rust and include_hirc:
+        try:
+            from . import rust_bridge
+
+            if rust_bridge.build_audio_map_fast(groot, dest, log_cb=log_cb):
+                amap_rs = load_ozam(dest)
+                if amap_rs is not None:
+                    _prog(100, f"Native Audio Map ready via openzenless-rs ({amap_rs.stats()['path_count']:,} paths)")
+                    return amap_rs
+        except Exception as exc:
+            if log_cb is not None:
+                log_cb(f"[rust-v2] Falling back to Python audio-map builder ({exc})")
 
     _prog(5, f"Locating VoiceData blocks in {files_root}...")
     vd_blks = find_voicedata_blks(groot)
@@ -1019,3 +1033,131 @@ def index_local_voice_lines(files_root: Path, amap: OpenZenlessAudioMap | None) 
             )
 
     return sorted(grouped.values(), key=lambda d: d["rel_path"].lower())
+
+
+def _scan_bnk_didx_stream(fh, bnk_off: int, bnk_size: int) -> tuple[int, list[int]]:
+    """Seek-read BKHD + DIDX chunks from a `.bnk` inside an open `.pck` stream without reading DATA."""
+    if bnk_size < 16:
+        return 0, []
+    end = bnk_off + bnk_size
+    pos = bnk_off
+    bank_id = 0
+    wem_ids: list[int] = []
+    while pos + 8 <= end:
+        fh.seek(pos)
+        hdr = fh.read(8)
+        if len(hdr) < 8:
+            break
+        tag = hdr[:4]
+        chunk_sz = struct.unpack_from("<I", hdr, 4)[0]
+        pl_start = pos + 8
+        pl_end = min(end, pl_start + chunk_sz)
+        if tag == b"BKHD" and pl_end - pl_start >= 8:
+            bank_id = struct.unpack_from("<I", fh.read(8), 4)[0]
+        elif tag == b"DIDX":
+            didx_bytes = fh.read(max(0, min(pl_end - pl_start, 2 * 1024 * 1024)))
+            for i in range(len(didx_bytes) // 12):
+                wid = struct.unpack_from("<I", didx_bytes, i * 12)[0]
+                wem_ids.append(wid)
+        elif tag == b"DATA":
+            break
+        pos = pl_start + chunk_sz
+    return bank_id, wem_ids
+
+
+def index_local_audio_tracks(files_root: Path, amap: OpenZenlessAudioMap | None) -> dict:
+    """Single-pass index of Voices (`Wwise EXT`), Music/SFX (`Wwise WEM`), and SoundBanks (`Wwise BNK`)."""
+    out: dict[str, list[dict]] = {"voices": [], "music_sfx": [], "soundbanks": []}
+    audio_dir = Path(files_root) / "Audio"
+    if not audio_dir.is_dir():
+        return out
+
+    voices_grouped: dict[str, dict] = {}
+    music_sfx: list[dict] = []
+    soundbanks: list[dict] = []
+
+    for pck in sorted(audio_dir.rglob("*.pck")):
+        ak = parse_akpk(pck)
+        if ak.get("error"):
+            continue
+        pck_str = str(pck)
+        bnk_entries: list[dict] = []
+        for e in ak.get("entries") or ():
+            etype = e.get("type")
+            stem = Path(str(e.get("name") or "")).stem.lower()
+            off = int(e.get("offset") or 0)
+            sz = int(e.get("size") or 0)
+            if etype == "Wwise EXT":
+                if amap is None:
+                    continue
+                res = amap.get_key(stem, addLang=True)
+                if not isinstance(res, list) or len(res) < 2:
+                    continue
+                rel_path, lang = str(res[0] or ""), str(res[1] or "")
+                if not rel_path:
+                    continue
+                rel_unix = rel_path.replace("\\", "/").lstrip("/")
+                rel_p = Path(rel_unix)
+                grp = voices_grouped.get(rel_path.lower())
+                if grp is None:
+                    folder = str(rel_p.parent).replace("\\", "/")
+                    grp = {
+                        "rel_path": rel_path,
+                        "stem": rel_p.name or stem,
+                        "folder": "" if folder == "." else folder,
+                        "langs": {},
+                    }
+                    voices_grouped[rel_path.lower()] = grp
+                grp["langs"][normalize_voice_lang(lang)] = (pck_str, off, sz, stem)
+            elif etype == "Wwise WEM":
+                res = amap.get_key(stem, addLang=True) if amap is not None else None
+                rel_path = str(res[0]) if (isinstance(res, list) and res and res[0]) else f"{pck.stem}/{stem}"
+                lang = str(res[1]) if (isinstance(res, list) and len(res) > 1 and res[1]) else "SFX"
+                rel_unix = rel_path.replace("\\", "/").lstrip("/")
+                rel_p = Path(rel_unix)
+                folder = str(rel_p.parent).replace("\\", "/")
+                music_sfx.append({
+                    "id": f"{pck.stem}:{stem}",
+                    "name": rel_p.name or stem,
+                    "rel_path": rel_path,
+                    "folder": "" if folder == "." else folder,
+                    "lang": lang,
+                    "pck_path": pck_str,
+                    "offset": off,
+                    "size": sz,
+                    "stem": stem,
+                })
+            elif etype == "Wwise BNK":
+                bnk_entries.append(e)
+
+        if bnk_entries:
+            try:
+                with pck.open("rb") as fh:
+                    for be in bnk_entries:
+                        boff = int(be.get("offset") or 0)
+                        bsz = int(be.get("size") or 0)
+                        bank_id, wem_ids = _scan_bnk_didx_stream(fh, boff, bsz)
+                        ev_names: list[str] = []
+                        if amap is not None:
+                            for wid in wem_ids[:40]:
+                                hit = amap.get_key(str(wid), addLang=False)
+                                if hit:
+                                    ev_names.append(str(hit).replace("\\", "/"))
+                        soundbanks.append({
+                            "id": f"{pck.stem}:{be['id']}.bnk",
+                            "name": str(be.get("name") or f"{be['id']}.bnk"),
+                            "bank_id": str(bank_id or be.get("id") or ""),
+                            "pck_path": pck_str,
+                            "offset": boff,
+                            "size": bsz,
+                            "wem_ids": wem_ids[:200],
+                            "wem_count": len(wem_ids),
+                            "event_names": ev_names[:12],
+                        })
+            except OSError:
+                pass
+
+    out["voices"] = sorted(voices_grouped.values(), key=lambda d: d["rel_path"].lower())
+    out["music_sfx"] = sorted(music_sfx, key=lambda d: (d["rel_path"].lower(), d["id"]))
+    out["soundbanks"] = sorted(soundbanks, key=lambda d: d["id"].lower())
+    return out
