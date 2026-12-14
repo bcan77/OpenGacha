@@ -1,6 +1,7 @@
 """Pure-stdlib unit tests for OpenZenless v1.4.0 features (storage, rust_bridge, textmap, audio tracks, config, CLI)."""
 from __future__ import annotations
 
+import ast
 import contextlib
 import io
 import json
@@ -356,6 +357,37 @@ class V14FeaturesTests(unittest.TestCase):
                 kv, used_blk = indexer.extract_english_textmap(base)
                 self.assertEqual(kv, {"CS_01": "Hello Proxy"})
                 self.assertEqual(used_blk, blk)
+
+    def test_gui_ux_more_drawer_queue_click_and_uncapped_blk_inspection(self):
+        from openzenless import gui
+
+        gui_path = Path(__file__).resolve().parents[1] / "openzenless" / "gui.py"
+        src = gui_path.read_text(encoding="utf-8")
+        ast.parse(src, filename=str(gui_path))
+
+        # Queue button must not pass QPushButton.clicked(bool) directly into _toggle_queue_drawer(force)
+        self.assertIn("btn_queue_toggle.clicked.connect(lambda _checked=False: self._toggle_queue_drawer())", src)
+        self.assertNotIn("btn_queue_toggle.clicked.connect(self._toggle_queue_drawer)", src)
+
+        # Basic/Character detail actions must cap row1 to 2 normal buttons + More ▾ reveal toggle
+        self.assertIn("self.btn_basic_more", src)
+        self.assertIn("self.basic_more_panel", src)
+        self.assertNotIn("uniq[:250]", src)
+
+        # Inspecting >250 map blocks must report all present blocks instead of truncating at 250
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            bdir = base / "com.HoYoverse.Nap" / "files" / "Blocks"
+            bdir.mkdir(parents=True, exist_ok=True)
+            names = []
+            for i in range(310):
+                p = bdir / f"{100000 + i}.blk"
+                p.write_bytes(b"ABCD")
+                names.append(f"Blocks/{p.name}")
+            found, total, total_bytes = gui.inspect_blk_sources(base, names)
+            self.assertEqual(found, 310)
+            self.assertEqual(total, 310)
+            self.assertEqual(total_bytes, 310 * 4)
 
 
 if __name__ == "__main__":

@@ -89,6 +89,42 @@ except Exception as _viewer_exc:
     _VIEWER_IMPORT_ERR = str(_viewer_exc)
 
 
+def inspect_blk_sources(game_root: Path | None, blocks: list[str]) -> tuple[int, int, int]:
+    """Count how many unique `.blk` references exist under `game_root` and sum their bytes."""
+    uniq: list[str] = []
+    seen: set[str] = set()
+    for b in blocks:
+        bn = Path(str(b).replace("\\", "/")).name
+        if bn and bn.lower() not in seen:
+            seen.add(bn.lower())
+            uniq.append(b)
+    if not uniq:
+        return 0, 0, 0
+    blk_map: dict[str, Path] = {}
+    try:
+        _, ordered, _ = cfg.collect_ordered_blks_with_prio(game_root, use_cache=True)
+        for p in ordered:
+            kl = p.name.lower()
+            if kl not in blk_map:
+                blk_map[kl] = p
+    except Exception:
+        blk_map = {}
+    found = 0
+    total_bytes = 0
+    for b in uniq:
+        bn = Path(str(b).replace("\\", "/")).name.lower()
+        rp = blk_map.get(bn)
+        if rp is None or not rp.is_file():
+            rp = cfg.resolve_blk_path(game_root, b)
+        if rp is not None and rp.is_file():
+            found += 1
+            try:
+                total_bytes += rp.stat().st_size
+            except OSError:
+                pass
+    return found, len(uniq), total_bytes
+
+
 def launch_gui(root_path: Path):
     from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, QUrl, Signal
     from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QKeySequence, QPainter, QPainterPath, QPixmap, QShortcut
@@ -2912,7 +2948,7 @@ def launch_gui(root_path: Path):
             self.btn_queue_toggle = QPushButton("Queue (0)")
             self.btn_queue_toggle.setObjectName("queueBtn")
             self.btn_queue_toggle.setToolTip("Toggle background export queue drawer (Ctrl+Shift+Q)")
-            self.btn_queue_toggle.clicked.connect(self._toggle_queue_drawer)
+            self.btn_queue_toggle.clicked.connect(lambda _checked=False: self._toggle_queue_drawer())
             h_lay.addWidget(self.btn_queue_toggle)
 
             self.btn_more = QToolButton()
@@ -3363,7 +3399,7 @@ def launch_gui(root_path: Path):
             self.btn_q_clear = QPushButton("Clear Done")
             self.btn_q_clear.clicked.connect(self._queue_clear_clicked)
             self.btn_q_close = QPushButton("Hide")
-            self.btn_q_close.clicked.connect(lambda: self._toggle_queue_drawer(False))
+            self.btn_q_close.clicked.connect(lambda _checked=False: self._toggle_queue_drawer(False))
 
             for b in (
                 self.btn_q_pause, self.btn_q_cancel, self.btn_q_up, self.btn_q_down,
@@ -3399,17 +3435,17 @@ def launch_gui(root_path: Path):
             lay.addWidget(qsplit, 1)
             return drawer
 
-        def _toggle_queue_drawer(self, checked: bool | None = None):
-            show = (not self.queue_drawer.isVisible()) if checked is None else bool(checked)
+        def _toggle_queue_drawer(self, force: bool | None = None):
+            show = (not self.queue_drawer.isVisible()) if force is None else bool(force)
             self.queue_drawer.setVisible(show)
             if show:
                 self._refresh_queue_drawer()
                 sizes = self.main_vsplitter.sizes()
                 tot = sum(sizes) or max(600, self.height())
-                if len(sizes) == 2 and sizes[1] < 120:
-                    self.main_vsplitter.setSizes([max(260, int(tot * 0.72)), max(180, int(tot * 0.28))])
+                if len(sizes) == 2 and sizes[1] < 140:
+                    self.main_vsplitter.setSizes([max(240, int(tot * 0.70)), max(200, int(tot * 0.30))])
 
-        def _show_queue_drawer(self):
+        def _show_queue_drawer(self, *_args):
             self._toggle_queue_drawer(True)
 
         def _enqueue_export(self, title: str, fn, *, category: str = "", dest_dir: Path | None = None, on_done=None, open_drawer: bool = False, item_id: str = ""):
@@ -4341,23 +4377,44 @@ def launch_gui(root_path: Path):
             out_lay.addWidget(self.btn_out_open)
             d_lay.addWidget(out_strip)
 
+            self.btn_basic_more = QPushButton("More ▾")
+            self.btn_basic_more.setObjectName("viewerBtn")
+            self.btn_basic_more.setCheckable(True)
+            self.btn_basic_more.setChecked(False)
+            self.btn_basic_more.setEnabled(False)
+            self.btn_basic_more.setToolTip("Show additional export actions and options")
+            self.btn_basic_more.toggled.connect(self._toggle_basic_more_options)
+
             btn_row1 = QHBoxLayout()
             btn_row1.setSpacing(6)
             btn_row1.addWidget(self.btn_basic_export1, 1)
-            btn_row1.addWidget(self.btn_basic_export_to)
             btn_row1.addWidget(self.btn_basic_view3d)
+            btn_row1.addWidget(self.btn_basic_more)
             d_lay.addLayout(btn_row1)
 
-            btn_row2 = QHBoxLayout()
-            btn_row2.setSpacing(6)
-            btn_row2.addWidget(self.btn_basic_export2)
-            btn_row2.addWidget(self.btn_basic_export_group)
-            btn_row2.addWidget(self.btn_basic_export_fx)
-            btn_row2.addWidget(self.btn_basic_audio_map)
-            btn_row2.addWidget(self.btn_basic_fav)
-            btn_row2.addWidget(self.btn_basic_inspect)
-            btn_row2.addStretch()
-            d_lay.addLayout(btn_row2)
+            self.basic_more_panel = QFrame()
+            self.basic_more_panel.setObjectName("outputStrip")
+            self.basic_more_panel.setVisible(False)
+            more_lay = QVBoxLayout(self.basic_more_panel)
+            more_lay.setContentsMargins(8, 6, 8, 6)
+            more_lay.setSpacing(6)
+
+            more_row1 = QHBoxLayout()
+            more_row1.setSpacing(6)
+            more_row1.addWidget(self.btn_basic_export_to)
+            more_row1.addWidget(self.btn_basic_export2)
+            more_row1.addWidget(self.btn_basic_export_group)
+            more_row1.addWidget(self.btn_basic_export_fx)
+            more_row1.addWidget(self.btn_basic_audio_map)
+            more_row1.addStretch()
+            more_lay.addLayout(more_row1)
+
+            more_row2 = QHBoxLayout()
+            more_row2.setSpacing(6)
+            more_row2.addWidget(self.btn_basic_fav)
+            more_row2.addWidget(self.btn_basic_inspect)
+            more_row2.addStretch()
+            more_lay.addLayout(more_row2)
 
             opt_row = QHBoxLayout()
             opt_row.setSpacing(12)
@@ -4365,7 +4422,8 @@ def launch_gui(root_path: Path):
             opt_row.addWidget(self.chk_basic_toon_blend)
             opt_row.addWidget(self.chk_basic_bnk)
             opt_row.addStretch()
-            d_lay.addLayout(opt_row)
+            more_lay.addLayout(opt_row)
+            d_lay.addWidget(self.basic_more_panel)
 
             page.addWidget(detail)
             page.setSizes([185, 815, 420])
@@ -4442,25 +4500,14 @@ def launch_gui(root_path: Path):
                 self._pix_cache[fb_k] = _make_fallback_avatar(label, size, accent=accent)
             return self._pix_cache[fb_k], url
 
+        def _toggle_basic_more_options(self, expanded: bool):
+            if hasattr(self, "basic_more_panel"):
+                self.basic_more_panel.setVisible(bool(expanded))
+            if hasattr(self, "btn_basic_more"):
+                self.btn_basic_more.setText("Less ▴" if expanded else "More ▾")
+
         def _inspect_blk_sources(self, blocks: list[str]) -> tuple[int, int, int]:
-            uniq: list[str] = []
-            seen: set[str] = set()
-            for b in blocks:
-                bn = Path(str(b)).name
-                if bn and bn.lower() not in seen:
-                    seen.add(bn.lower())
-                    uniq.append(b)
-            found = 0
-            total_bytes = 0
-            for b in uniq[:250]:
-                rp = cfg.resolve_blk_path(self.game_root, b)
-                if rp is not None and rp.is_file():
-                    found += 1
-                    try:
-                        total_bytes += rp.stat().st_size
-                    except OSError:
-                        pass
-            return found, len(uniq), total_bytes
+            return inspect_blk_sources(self.game_root, blocks)
 
         def _icon_for_tree_row(self, vis: dict, row_d: dict, size: int = 26) -> tuple[QIcon, str]:
             if row_d.get("is_folder") and not row_d.get("is_group_container"):
@@ -5670,6 +5717,12 @@ def launch_gui(root_path: Path):
                 self.chk_basic_shaders.setVisible(False)
                 self.chk_basic_toon_blend.setVisible(False)
                 self.chk_basic_bnk.setVisible(False)
+                self.btn_basic_more.setEnabled(False)
+                self.btn_basic_more.blockSignals(True)
+                self.btn_basic_more.setChecked(False)
+                self.btn_basic_more.setText("More ▾")
+                self.btn_basic_more.blockSignals(False)
+                self.basic_more_panel.setVisible(False)
                 self._update_fav_button(None)
                 if hasattr(self, "sprite_gallery"):
                     self.sprite_gallery.set_item(None)
@@ -5699,6 +5752,9 @@ def launch_gui(root_path: Path):
             self.chk_basic_toon_blend.setVisible(cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "props") and (not is_folder or is_group_ctr))
             self.chk_basic_bnk.setVisible(cat == "audio" and r.get("subkind") not in ("voice_line", "music_sfx"))
             self._update_fav_button(r)
+            has_more = (not is_folder) or is_group_ctr or can_inspect or self.btn_basic_fav.isEnabled()
+            self.btn_basic_more.setEnabled(has_more)
+            self.basic_more_panel.setVisible(has_more and self.btn_basic_more.isChecked())
             if hasattr(self, "sprite_gallery"):
                 self.sprite_gallery.set_item(r if (not is_folder and cat in ("media2d", "spine") and r.get("blocks")) else None)
             if not (cat == "audio" and r.get("subkind") in ("voice_line", "music_sfx", "bnk_sfx")):
