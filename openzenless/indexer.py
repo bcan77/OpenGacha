@@ -18,6 +18,7 @@ from typing import Sequence
 
 from . import catalog
 from . import config as cfg
+from . import rust_bridge
 
 _WWISE_MAPPER_CACHE = None
 
@@ -1919,7 +1920,7 @@ def find_english_textmap_blk(game_root: Path | None = None) -> Path | None:
             return rp
     files_root = cfg.resolve_files_root(groot)
     data_dir = files_root / "Blocks" / "Data"
-    if not data_dir.is_dir() or not cfg.can_run_cli():
+    if not data_dir.is_dir() or (not cfg.can_run_cli() and not rust_bridge.is_rust_accelerator_available()):
         return None
     big_blks = sorted(
         (p for p in data_dir.glob("*.blk") if p.stat().st_size >= 8_000_000),
@@ -1929,15 +1930,18 @@ def find_english_textmap_blk(game_root: Path | None = None) -> Path | None:
     try:
         for blk in big_blks:
             od = tmp / blk.stem
-            cmd = cfg.build_cli_cmd([
-                cfg.to_cli_path(blk), cfg.to_cli_path(od),
-                "--game", "ZZZ", "--types", "TextAsset", "--export_type", "Raw",
-            ])
-            subprocess.run(
-                cmd, cwd=str(cfg.CLI_DIR), env=cfg.build_cli_env(),
-                capture_output=True, **cfg.subprocess_no_window_kwargs(),
-            )
-            for dat in sorted(od.rglob("*"), key=lambda p: p.stat().st_size if p.is_file() else 0, reverse=True):
+            dats = rust_bridge.unpack_text_assets_fast(blk, od)
+            if not dats and cfg.can_run_cli():
+                cmd = cfg.build_cli_cmd([
+                    cfg.to_cli_path(blk), cfg.to_cli_path(od),
+                    "--game", "ZZZ", "--types", "TextAsset", "--export_type", "Raw",
+                ])
+                subprocess.run(
+                    cmd, cwd=str(cfg.CLI_DIR), env=cfg.build_cli_env(),
+                    capture_output=True, **cfg.subprocess_no_window_kwargs(),
+                )
+                dats = sorted(od.rglob("*"), key=lambda p: p.stat().st_size if p.is_file() else 0, reverse=True)
+            for dat in (dats or ()):
                 if not dat.is_file() or dat.stat().st_size < 5_000_000:
                     continue
                 head_kv = parse_zzz_flatbuffer_textmap(dat.read_bytes(), limit=5)
@@ -1969,23 +1973,25 @@ def extract_english_textmap(game_root: Path | None = None, log_cb=None) -> tuple
                     break
         except Exception as exc:
             _emit(log_cb, f"[WARN] Could not pull English TextMap .blk from CDN: {exc}")
-    if blk is None or not cfg.can_run_cli():
+    if blk is None or (not cfg.can_run_cli() and not rust_bridge.is_rust_accelerator_available()):
         return {}, blk
     tmp = Path(tempfile.mkdtemp(prefix="oz_tm_dec_"))
     try:
-        cmd = cfg.build_cli_cmd([
-            cfg.to_cli_path(blk), cfg.to_cli_path(tmp),
-            "--game", "ZZZ", "--types", "TextAsset", "--export_type", "Raw",
-        ])
-        res = subprocess.run(
-            cmd, cwd=str(cfg.CLI_DIR), env=cfg.build_cli_env(),
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            **cfg.subprocess_no_window_kwargs(),
-        )
-        if res.returncode != 0:
-            return {}, blk
-        dats = sorted((p for p in tmp.rglob("*") if p.is_file()), key=lambda p: p.stat().st_size, reverse=True)
-        for dat in dats:
+        dats = rust_bridge.unpack_text_assets_fast(blk, tmp, log_cb=log_cb)
+        if not dats and cfg.can_run_cli():
+            cmd = cfg.build_cli_cmd([
+                cfg.to_cli_path(blk), cfg.to_cli_path(tmp),
+                "--game", "ZZZ", "--types", "TextAsset", "--export_type", "Raw",
+            ])
+            res = subprocess.run(
+                cmd, cwd=str(cfg.CLI_DIR), env=cfg.build_cli_env(),
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                **cfg.subprocess_no_window_kwargs(),
+            )
+            if res.returncode != 0:
+                return {}, blk
+            dats = sorted((p for p in tmp.rglob("*") if p.is_file()), key=lambda p: p.stat().st_size, reverse=True)
+        for dat in (dats or ()):
             if dat.stat().st_size < 1_000_000:
                 continue
             kv = parse_zzz_flatbuffer_textmap(dat.read_bytes())

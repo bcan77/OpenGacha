@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from openzenless import audio_map, cli, config as cfg, indexer, rust_bridge, storage
+from openzenless import audio_map, cdn_downloader, cli, config as cfg, indexer, rust_bridge, storage
 
 
 def _build_synthetic_bnk(bank_id: int, wem_ids: list[int]) -> bytes:
@@ -60,6 +60,7 @@ class V14FeaturesTests(unittest.TestCase):
                     cfg.record_export_history({
                         "title": "Export: Ellen",
                         "category": "characters",
+                        "item_id": "Avatar_Female_Size02_Ellen",
                         "status": "done",
                         "duration_ms": 1450,
                         "dest_dir": td,
@@ -67,6 +68,7 @@ class V14FeaturesTests(unittest.TestCase):
                     hist = cfg.get_export_history(10)
                     self.assertEqual(len(hist), 1)
                     self.assertEqual(hist[0]["category"], "characters")
+                    self.assertEqual(hist[0]["item_id"], "Avatar_Female_Size02_Ellen")
                     self.assertEqual(hist[0]["duration_ms"], 1450)
                     cfg.clear_export_history()
                     self.assertEqual(cfg.get_export_history(10), [])
@@ -236,6 +238,124 @@ class V14FeaturesTests(unittest.TestCase):
                 self.assertEqual(t_rows, [{"id": "Avatar_Ellen", "text": "Ellen Joe"}])
             finally:
                 cfg.TOOLS_DIR, cfg.CACHE_DIR, cfg.CRASH_REPORTS_DIR = old_tools, old_cache, old_crash
+
+    def test_rust_bridge_preview_and_text_unpack_helpers(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            blk = base / "100.blk"
+            blk.write_bytes(b"mhy1")
+            out_tex = base / "tex"
+            out_txt = base / "txt"
+
+            with mock.patch("openzenless.rust_bridge.find_rust_bin", return_value=None):
+                self.assertIsNone(rust_bridge.export_preview_textures_fast([blk], out_tex))
+                self.assertIsNone(rust_bridge.unpack_text_assets_fast(blk, out_txt))
+
+            fake_bin = base / "openzenless-rs"
+            fake_bin.write_bytes(b"rs")
+
+            def _fake_export_run(cmd, **_kwargs):
+                out_dir = Path(cmd[cmd.index("--out") + 1])
+                png = out_dir / "Texture2D" / "UI_Icon.png"
+                png.parent.mkdir(parents=True, exist_ok=True)
+                png.write_bytes(b"\x89PNG\r\n\x1a\n1234")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch("openzenless.rust_bridge.find_rust_bin", return_value=fake_bin),
+                mock.patch("subprocess.run", side_effect=_fake_export_run) as mrun,
+            ):
+                pngs = rust_bridge.export_preview_textures_fast([blk], out_tex, asset_filter="UI_")
+                self.assertIsNotNone(pngs)
+                self.assertEqual([p.name for p in pngs], ["UI_Icon.png"])
+                called_cmd = mrun.call_args[0][0]
+                self.assertEqual(called_cmd[:2], [str(fake_bin), "export"])
+                self.assertIn("--filter", called_cmd)
+
+            def _fake_unpack_run(cmd, **_kwargs):
+                out_dir = Path(cmd[cmd.index("--out") + 1])
+                dat = out_dir / "TextMap_EN.bytes"
+                dat.parent.mkdir(parents=True, exist_ok=True)
+                dat.write_bytes(b"TMAP" * 64)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch("openzenless.rust_bridge.find_rust_bin", return_value=fake_bin),
+                mock.patch("subprocess.run", side_effect=_fake_unpack_run),
+            ):
+                files = rust_bridge.unpack_text_assets_fast(blk, out_txt)
+                self.assertIsNotNone(files)
+                self.assertEqual([p.name for p in files], ["TextMap_EN.bytes"])
+
+    def test_targeted_cdn_download_respects_voice_langs_for_pcks(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            old_cfg = cfg.CONFIG_FILE
+            cfg.CONFIG_FILE = base / "config.json"
+            try:
+                cfg.set_cdn_voice_langs(["ja-jp"])
+                game_asset = cdn_downloader.SophonAsset(
+                    name="ZenlessZoneZero_Data/StreamingAssets/Blocks/100.blk",
+                    size=10,
+                    md5="a",
+                    asset_type=0,
+                    chunks=(),
+                )
+                jp_asset = cdn_downloader.SophonAsset(
+                    name="ZenlessZoneZero_Data/StreamingAssets/Audio/JP/Voice.pck",
+                    size=20,
+                    md5="b",
+                    asset_type=0,
+                    chunks=(),
+                )
+                game_man = {"manifest": {"id": "m_game"}}
+                jp_man = {"manifest": {"id": "m_jp"}}
+                info = {
+                    "version": "2.6.0",
+                    "manifests_by_field": {"game": game_man, "ja-jp": jp_man},
+                }
+
+                def _fake_load(man):
+                    if man is game_man:
+                        return [game_asset]
+                    if man is jp_man:
+                        return [jp_asset]
+                    return []
+
+                with (
+                    mock.patch("openzenless.cdn_downloader.fetch_zzz_cdn_info", return_value=info),
+                    mock.patch("openzenless.cdn_downloader._load_manifest_assets", side_effect=_fake_load),
+                    mock.patch("openzenless.cdn_downloader.download_pc_build", return_value=base) as mdl,
+                ):
+                    cdn_downloader.download_targeted_assets(base, ["Voice.pck"], region="global")
+                    self.assertEqual(mdl.call_args.kwargs["profile"], "assets")
+                    self.assertEqual(mdl.call_args.kwargs["voice_langs"], ("ja-jp",))
+
+                    cdn_downloader.download_targeted_assets(base, ["100.blk"], region="global")
+                    self.assertEqual(mdl.call_args.kwargs["profile"], "blocks")
+                    self.assertEqual(mdl.call_args.kwargs["voice_langs"], ())
+            finally:
+                cfg.CONFIG_FILE = old_cfg
+
+    def test_extract_english_textmap_uses_rust_bridge_without_cli(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            blk = base / "files" / "Blocks" / "Data" / "tm.blk"
+            blk.parent.mkdir(parents=True, exist_ok=True)
+            blk.write_bytes(b"mhy1")
+            fake_dat = base / "TextMap_EN.bytes"
+            fake_dat.write_bytes(b"X" * 1_100_000)
+
+            with (
+                mock.patch("openzenless.indexer.find_english_textmap_blk", return_value=blk),
+                mock.patch("openzenless.config.can_run_cli", return_value=False),
+                mock.patch("openzenless.rust_bridge.is_rust_accelerator_available", return_value=True),
+                mock.patch("openzenless.rust_bridge.unpack_text_assets_fast", return_value=[fake_dat]),
+                mock.patch("openzenless.indexer.parse_zzz_flatbuffer_textmap", return_value={"CS_01": "Hello Proxy"}),
+            ):
+                kv, used_blk = indexer.extract_english_textmap(base)
+                self.assertEqual(kv, {"CS_01": "Hello Proxy"})
+                self.assertEqual(used_blk, blk)
 
 
 if __name__ == "__main__":

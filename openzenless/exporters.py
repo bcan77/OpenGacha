@@ -16,6 +16,7 @@ from typing import Sequence
 
 from . import cdn_downloader
 from . import config as cfg
+from . import rust_bridge
 from .containers import extract_bnk_wems, parse_akpk
 from .indexer import (
     _emit,
@@ -2602,14 +2603,23 @@ def extract_preview_textures(
         raise FileNotFoundError(f"No .blk containers found for preview '{safe_key}'")
     stage_dir = Path(tempfile.mkdtemp(prefix="oz_prev2d_"))
     try:
-        export_blks_batch(
+        pngs = rust_bridge.export_preview_textures_fast(
             resolved[:4],
             stage_dir,
-            ["Sprite", "Texture2D"],
-            "Convert",
-            name_filter=asset_filter,
-        )
-        pngs = sorted((p for p in stage_dir.rglob("*.png") if p.is_file() and p.stat().st_size > 0), key=lambda p: p.name.lower())
+            asset_filter=asset_filter,
+        ) or []
+        if not pngs:
+            export_blks_batch(
+                resolved[:4],
+                stage_dir,
+                ["Sprite", "Texture2D"],
+                "Convert",
+                name_filter=asset_filter,
+            )
+            pngs = sorted(
+                (p for p in stage_dir.rglob("*.png") if p.is_file() and p.stat().st_size > 0),
+                key=lambda p: p.name.lower(),
+            )
         saved: list[Path] = []
         seen_names: set[str] = set()
         for src in pngs[: max(1, int(max_items))]:

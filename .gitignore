@@ -18,3 +18,4 @@ build/
 *.blend
 .DS_Store
 Sticker Packs/
+target/

@@ -123,3 +123,88 @@ def parse_res_dat_stats_fast(res_dat_path: Path) -> dict | None:
         if m:
             info[key] = int(m.group(1))
     return info or None
+
+
+def export_preview_textures_fast(
+    blk_paths: list[Path],
+    out_dir: Path,
+    *,
+    asset_filter: str = "",
+    log_cb=None,
+) -> list[Path] | None:
+    """Export Texture2D/Sprite PNGs natively via `openzenless-rs export`, or return `None`."""
+    bin_p = find_rust_bin()
+    if bin_p is None or not blk_paths:
+        return None
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        str(bin_p),
+        "export",
+        *(str(Path(p)) for p in blk_paths),
+        "--out",
+        str(out_p),
+        "--types",
+        "Texture2D,Sprite",
+    ]
+    filt = str(asset_filter or "").strip()
+    if filt:
+        cmd.extend(["--filter", filt])
+    if log_cb is not None:
+        log_cb(f"[rust-v2] Running native 2D preview export ({len(blk_paths)} .blk)")
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            **cfg.subprocess_no_window_kwargs(),
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    pngs = sorted(
+        (p for p in out_p.rglob("*.png") if p.is_file() and p.stat().st_size > 0),
+        key=lambda p: p.name.lower(),
+    )
+    return pngs or None
+
+
+def unpack_text_assets_fast(
+    blk_path: Path,
+    out_dir: Path,
+    *,
+    log_cb=None,
+) -> list[Path] | None:
+    """Unpack TextAsset payloads natively via `openzenless-rs blk-unpack`, or return `None`."""
+    bin_p = find_rust_bin()
+    src = Path(blk_path)
+    if bin_p is None or not src.is_file():
+        return None
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    if log_cb is not None:
+        log_cb(f"[rust-v2] Unpacking TextAssets via {bin_p.name}: {src.name}")
+    try:
+        proc = subprocess.run(
+            [str(bin_p), "blk-unpack", str(src), "--out", str(out_p), "--text-assets-only"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            **cfg.subprocess_no_window_kwargs(),
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    files = sorted(
+        (p for p in out_p.rglob("*") if p.is_file() and p.stat().st_size > 0),
+        key=lambda p: p.stat().st_size,
+        reverse=True,
+    )
+    return files or None

@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 from . import __version__, audio_map, catalog, cdn_downloader, config as cfg, diff, error_reporting, portraits, telemetry, updater, vfx
@@ -74,8 +75,10 @@ from .indexer import (
 from .tools import (
     ensure_adb,
     ensure_blender,
+    ensure_dotnet,
     ensure_extractor_tools,
     ensure_vgmstream,
+    ensure_wine,
     get_environment_status,
 )
 try:
@@ -199,6 +202,63 @@ def launch_gui(root_path: Path):
         p.drawText(out.rect(), Qt.AlignCenter, mono)
         p.end()
         return out
+
+    def _badge_exported_pixmap(base: QPixmap) -> QPixmap:
+        """Overlay a compact green checkmark circle onto an exported tree item's icon."""
+        if base.isNull():
+            return base
+        out = QPixmap(base)
+        sz = min(out.width(), out.height())
+        badge_d = max(10, min(14, int(sz * 0.46)))
+        bx = out.width() - badge_d - 1
+        by = out.height() - badge_d - 1
+        p = QPainter(out)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(QColor("#0b0f19"))
+        p.setBrush(QColor("#22c55e"))
+        p.drawEllipse(bx, by, badge_d, badge_d)
+        pen = p.pen()
+        pen.setColor(QColor("#ffffff"))
+        pen.setWidthF(max(1.4, badge_d * 0.16))
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.drawLine(
+            int(round(bx + badge_d * 0.26)), int(round(by + badge_d * 0.54)),
+            int(round(bx + badge_d * 0.44)), int(round(by + badge_d * 0.72)),
+        )
+        p.drawLine(
+            int(round(bx + badge_d * 0.44)), int(round(by + badge_d * 0.72)),
+            int(round(bx + badge_d * 0.76)), int(round(by + badge_d * 0.30)),
+        )
+        p.end()
+        return out
+
+    def _make_exported_check_icon(size: int = 18) -> QIcon:
+        """Standalone green checkmark icon for exported rows without a portrait."""
+        out = QPixmap(size, size)
+        out.fill(Qt.transparent)
+        p = QPainter(out)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(QColor("#14532d"))
+        p.setBrush(QColor("#22c55e"))
+        p.drawEllipse(1, 1, size - 2, size - 2)
+        pen = p.pen()
+        pen.setColor(QColor("#ffffff"))
+        pen.setWidthF(max(1.6, size * 0.14))
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.drawLine(
+            int(round(size * 0.25)), int(round(size * 0.54)),
+            int(round(size * 0.44)), int(round(size * 0.72)),
+        )
+        p.drawLine(
+            int(round(size * 0.44)), int(round(size * 0.72)),
+            int(round(size * 0.76)), int(round(size * 0.30)),
+        )
+        p.end()
+        return QIcon(out)
 
     DARK_QSS = """
     QMainWindow, QWidget, QDialog {
@@ -2746,6 +2806,8 @@ def launch_gui(root_path: Path):
             self._selected_portrait_url: str = ""
             self._closing_app = False
             self._err_dialog_open = False
+            self._export_prompt_open = False
+            self._last_prompt_ts = 0.0
             self.portrait_sigs = _PortraitSignals(self)
             self.portrait_sigs.catalog_ready.connect(self._on_portrait_catalog_ready)
             self.portrait_sigs.image_ready.connect(self._on_portrait_image_ready)
@@ -2758,6 +2820,7 @@ def launch_gui(root_path: Path):
                 reset_cancel_cb=reset_export_cancel,
             )
             self._queue_done_callbacks: dict[str, object] = {}
+            self._queue_task_meta: dict[str, dict] = {}
             self._queue_selected_id: str | None = None
 
             self._build_ui()
@@ -3349,11 +3412,12 @@ def launch_gui(root_path: Path):
         def _show_queue_drawer(self):
             self._toggle_queue_drawer(True)
 
-        def _enqueue_export(self, title: str, fn, *, category: str = "", dest_dir: Path | None = None, on_done=None, open_drawer: bool = False):
+        def _enqueue_export(self, title: str, fn, *, category: str = "", dest_dir: Path | None = None, on_done=None, open_drawer: bool = False, item_id: str = ""):
             self._release_viewer_before_heavy_task("starting export")
             error_reporting.record_breadcrumb(f"Queue export: {title}")
             dest_str = str(dest_dir) if dest_dir is not None else ""
             task = self.task_queue.enqueue(title, fn, category=category, dest_dir=dest_str)
+            self._queue_task_meta[task.task_id] = {"item_id": str(item_id or "")}
             if on_done is not None:
                 self._queue_done_callbacks[task.task_id] = on_done
             self._queue_selected_id = task.task_id
@@ -3478,6 +3542,7 @@ def launch_gui(root_path: Path):
             elif event_name == "finished" and isinstance(payload, dict):
                 tid = str(payload.get("task_id") or "")
                 cb = self._queue_done_callbacks.pop(tid, None)
+                meta = self._queue_task_meta.pop(tid, {})
                 cat = str(payload.get("category") or "")
                 if cat in ("audio_map", "map"):
                     if cat == "audio_map":
@@ -3493,6 +3558,7 @@ def launch_gui(root_path: Path):
                 cfg.record_export_history({
                     "title": str(payload.get("title") or ""),
                     "category": cat or "general",
+                    "item_id": str(meta.get("item_id") or ""),
                     "status": fin_status,
                     "duration_ms": dur_ms,
                     "dest_dir": str(payload.get("dest_dir") or ""),
@@ -3508,6 +3574,7 @@ def launch_gui(root_path: Path):
                 if payload.get("status") == "done":
                     self.viewer_widget.refresh_catalog()
                     self._refresh_version_badge()
+                    self._refresh_basic_exported_badges()
                     self._on_basic_item_selected()
                     dest = payload.get("dest_dir") or ""
                     self.toast_banner.show_toast(
@@ -3678,12 +3745,31 @@ def launch_gui(root_path: Path):
             is_fav = can_fav and self._is_row_favorite(r)
             self.btn_basic_fav.setText("★ Favorited" if is_fav else "☆ Favorite")
 
+        def _is_row_exported(self, row_d: dict | None) -> bool:
+            if not isinstance(row_d, dict):
+                return False
+            if row_d.get("is_folder") and not row_d.get("is_group_container"):
+                return False
+            return bool(row_d.get("exported"))
+
+        @staticmethod
+        def _tree_row_has_exported(row_d: dict) -> bool:
+            if row_d.get("exported"):
+                return True
+            return any(BlkExplorerWindow._tree_row_has_exported(c) for c in (row_d.get("children") or ()))
+
+        def _format_tree_row_label(self, row_d: dict) -> str:
+            base = str(row_d.get("name") or "")
+            is_fav = self._is_row_favorite(row_d)
+            is_exp = self._is_row_exported(row_d)
+            prefix = f"{'★ ' if is_fav else ''}{'✓ ' if is_exp else ''}"
+            return f"{prefix}{base}"
+
         def _refresh_tree_fav_labels(self):
             def _walk(item: QTreeWidgetItem):
                 row_d = item.data(0, Qt.UserRole)
-                if isinstance(row_d, dict) and not row_d.get("is_folder"):
-                    base = str(row_d.get("name") or "")
-                    item.setText(0, f"★ {base}" if self._is_row_favorite(row_d) else base)
+                if isinstance(row_d, dict) and (not row_d.get("is_folder") or row_d.get("is_group_container")):
+                    item.setText(0, self._format_tree_row_label(row_d))
                 for i in range(item.childCount()):
                     _walk(item.child(i))
 
@@ -4056,7 +4142,8 @@ def launch_gui(root_path: Path):
             hdr.setSectionResizeMode(2, QHeaderView.Stretch)
             self.basic_tree.setColumnWidth(0, 260)
             self.basic_tree.itemSelectionChanged.connect(self._on_basic_item_selected)
-            self.basic_tree.itemDoubleClicked.connect(lambda _it, _col: self._basic_inspect_in_advanced())
+            self.basic_tree.itemClicked.connect(self._on_basic_tree_item_clicked)
+            self.basic_tree.itemDoubleClicked.connect(self._on_basic_tree_item_double_clicked)
             mid_lay.addWidget(self.basic_tree)
             page.addWidget(mid)
 
@@ -4375,6 +4462,19 @@ def launch_gui(root_path: Path):
                         pass
             return found, len(uniq), total_bytes
 
+        def _icon_for_tree_row(self, vis: dict, row_d: dict, size: int = 26) -> tuple[QIcon, str]:
+            if row_d.get("is_folder") and not row_d.get("is_group_container"):
+                return QIcon(), ""
+            is_exp = self._is_row_exported(row_d)
+            if row_d.get("cat") in ("characters", "weapons"):
+                pix, url = self._pixmap_for_visual(vis, row_d.get("name", "?"), size)
+                if is_exp:
+                    pix = _badge_exported_pixmap(pix)
+                return QIcon(pix), url
+            if is_exp:
+                return _make_exported_check_icon(18), ""
+            return QIcon(), ""
+
         def _on_portrait_catalog_ready(self, new_cat):
             self.portrait_catalog = new_cat
             self._pix_cache.clear()
@@ -4390,11 +4490,10 @@ def launch_gui(root_path: Path):
                     r = node.data(0, Qt.UserRole)
                     if not isinstance(r, dict):
                         continue
-                    if (r.get("is_folder") and not r.get("is_group_container")) or r.get("cat") not in ("characters", "weapons"):
-                        continue
                     vis = self._resolve_item_visual(r)
-                    pix, url = self._pixmap_for_visual(vis, r.get("name", "?"), 26)
-                    node.setIcon(0, QIcon(pix))
+                    icon, url = self._icon_for_tree_row(vis, r, 26)
+                    if not icon.isNull():
+                        node.setIcon(0, icon)
                     if url:
                         self._url_tree_items.setdefault(url, []).append(node)
                         if self.portrait_store.get_cached_image_path(url) is None:
@@ -4407,8 +4506,9 @@ def launch_gui(root_path: Path):
                     r = node.data(0, Qt.UserRole)
                     if isinstance(r, dict):
                         vis = self._resolve_item_visual(r)
-                        pix, _ = self._pixmap_for_visual(vis, r.get("name", "?"), 26)
-                        node.setIcon(0, QIcon(pix))
+                        icon, _ = self._icon_for_tree_row(vis, r, 26)
+                        if not icon.isNull():
+                            node.setIcon(0, icon)
                 except RuntimeError:
                     pass
             if self._selected_portrait_url == url:
@@ -4449,15 +4549,15 @@ def launch_gui(root_path: Path):
                 ("weapons", f"Weapons & W-Engines ({n_gear})"),
                 ("props", f"Props & World Objects ({n_props})"),
                 (None, "WORLDS & EFFECTS"),
-                ("maps", f"Curated Maps ({len(self.curated_maps)})"),
-                ("vfx", f"Effects / VFX ({n_vfx})"),
+                ("maps", f"Maps & Stages ({len(self.curated_maps)})"),
+                ("vfx", f"VFX & Particles ({n_vfx})"),
                 (None, "2D & AUDIO"),
                 ("media2d", f"UI & Sprites ({n_sprites + n_clean_tex})"),
                 ("spine", f"Spine 2D Rigs ({n_spine})"),
                 ("audio", audio_lbl),
                 (None, "TEXT & DATA"),
                 ("textmap", "Subtitles & TextMap"),
-                ("fonts", f"Fonts, Shaders & Data ({n_data})"),
+                ("fonts", f"Fonts, Shaders & Configs ({n_data})"),
             ]
             hdr_font = QFont(self.basic_cats.font())
             hdr_font.setBold(True)
@@ -4554,6 +4654,7 @@ def launch_gui(root_path: Path):
                     ("Companions & Weapons", "companions"),
                     ("Limited / Model only", "limited_model"),
                     ("Needs attention / Empty stubs", "issues"),
+                    ("✓ Exported Only", "exported"),
                     ("All Characters", "all"),
                 ):
                     self.basic_kind_combo.addItem(label, key)
@@ -4601,6 +4702,7 @@ def launch_gui(root_path: Path):
                                 "name": cname,
                                 "status": c_st,
                                 "id": cid,
+                                "exported": bool(c_glb),
                                 "blocks": c_blks,
                                 "kind_key": node["kind"],
                                 "role": "agent",
@@ -4634,16 +4736,20 @@ def launch_gui(root_path: Path):
                             child_search_tokens.extend([sig_w[0].lower(), sig_w[1].lower()])
 
                         if is_multi_persona:
+                            fam_exp = any(self._tree_row_has_exported(c) for c in child_rows)
                             stat_parts = [f"{len(child_rows)} personas"]
                             if grp["skin_count"]:
                                 stat_parts.append(f"{grp['skin_count']} skin{'s' if grp['skin_count'] > 1 else ''}")
                             if grp["attachment_count"]:
                                 stat_parts.append(f"{grp['attachment_count']} wpn/part")
+                            if fam_exp:
+                                stat_parts.append("GLB Ready")
                             items.append({
                                 "cat": "characters",
                                 "name": grp.get("group_label") or grp["family_display"],
                                 "status": " • ".join(stat_parts),
                                 "id": pid,
+                                "exported": fam_exp,
                                 "blocks": p_blks,
                                 "is_folder": True,
                                 "is_group_container": True,
@@ -4678,6 +4784,7 @@ def launch_gui(root_path: Path):
                                 "name": p_name,
                                 "status": " • ".join(stat_parts),
                                 "id": pid,
+                                "exported": bool(has_glb),
                                 "blocks": p_blks,
                                 "kind_key": pinfo["kind"],
                                 "role": grp["role"],
@@ -4696,6 +4803,7 @@ def launch_gui(root_path: Path):
                             "name": self.char_names.get(cid) or catalog.display_name(cid),
                             "status": f"{len(self.char_blocks[cid])} .blk" + (" • GLB Ready" if has_glb else ""),
                             "id": cid,
+                            "exported": bool(has_glb),
                             "blocks": self.char_blocks[cid],
                             "kind_key": "character",
                             "role": "agent",
@@ -4710,6 +4818,7 @@ def launch_gui(root_path: Path):
                     ("Playable / Full Bangboo (default)", "valid"),
                     ("All Bangboo", "all"),
                     ("Needs attention", "issues"),
+                    ("✓ Exported Only", "exported"),
                 ):
                     self.basic_kind_combo.addItem(label, key)
                 self.basic_kind_combo.setVisible(True)
@@ -4729,6 +4838,7 @@ def launch_gui(root_path: Path):
                         "name": info["display"],
                         "status": " • ".join(st_parts),
                         "id": bid,
+                        "exported": bool(has_glb),
                         "blocks": blks,
                         "kind_key": info["kind"],
                         "issues": info["issues"],
@@ -4742,6 +4852,7 @@ def launch_gui(root_path: Path):
                     ("Elites", "elite"),
                     ("Regular Enemies", "enemy"),
                     ("Has Animations", "animated"),
+                    ("✓ Exported Only", "exported"),
                 ):
                     self.basic_kind_combo.addItem(label, key)
                 self.basic_kind_combo.setVisible(True)
@@ -4762,6 +4873,7 @@ def launch_gui(root_path: Path):
                         "name": info["display"],
                         "status": " • ".join(st_parts),
                         "id": mid,
+                        "exported": bool(has_glb),
                         "blocks": blks,
                         "kind_key": info["kind"],
                         "anim_count": info["anim_count"],
@@ -4777,6 +4889,7 @@ def launch_gui(root_path: Path):
                     ("Interactables & Markers", "object_npc"),
                     ("Numeric / Crowd NPCs", "numeric"),
                     ("Has Animations", "animated"),
+                    ("✓ Exported Only", "exported"),
                 ):
                     self.basic_kind_combo.addItem(label, key)
                 self.basic_kind_combo.setVisible(True)
@@ -4803,6 +4916,7 @@ def launch_gui(root_path: Path):
                         "name": info["display"],
                         "status": " • ".join(st_parts),
                         "id": nid,
+                        "exported": bool(has_glb),
                         "blocks": blks,
                         "kind_key": info["kind"],
                         "anim_count": info["anim_count"],
@@ -4817,6 +4931,7 @@ def launch_gui(root_path: Path):
                         ("W-Engines", "wengine"),
                         ("Character Weapons", "char_weapon"),
                         ("Proxy Accessories (Belle / Wise)", "accessory"),
+                        ("✓ Exported Only", "exported"),
                     )
                     if is_weapons
                     else (
@@ -4825,6 +4940,7 @@ def launch_gui(root_path: Path):
                         ("Devices & Interactables", "device"),
                         ("Destructibles", "destruction"),
                         ("Game Props", "prop"),
+                        ("✓ Exported Only", "exported"),
                     )
                 )
                 for label, key in opts:
@@ -4855,6 +4971,7 @@ def launch_gui(root_path: Path):
                         "name": info["display"],
                         "status": st,
                         "id": eid,
+                        "exported": bool(has_glb),
                         "blocks": blks,
                         "kind_key": info["kind"],
                         "category_src": info["category_src"],
@@ -4884,6 +5001,7 @@ def launch_gui(root_path: Path):
                             "name": cinfo["display"],
                             "status": " • ".join(st_parts),
                             "id": cid,
+                            "exported": bool(has_glb),
                             "blocks": cblks,
                             "kind_key": "char_weapon",
                             "category_src": "characters",
@@ -4925,6 +5043,7 @@ def launch_gui(root_path: Path):
                     ("VR / training", "vr"),
                     ("Minigames", "minigame"),
                     ("Internal / test", "internal"),
+                    ("✓ Exported Only", "exported"),
                 ):
                     self.basic_kind_combo.addItem(label, key)
                 self.basic_kind_combo.setVisible(True)
@@ -4947,7 +5066,8 @@ def launch_gui(root_path: Path):
                         status += " • GLB Ready"
                     items.append({
                         "cat": cat, "name": st if disp == st else f"{disp}", "status": status, "id": st,
-                        "blocks": blks, "kind_key": cat_key, "issues": (info or {}).get("issues", []),
+                        "exported": bool(has_glb), "blocks": blks, "kind_key": cat_key,
+                        "issues": (info or {}).get("issues", []),
                         "curated": st in self.curated_maps, "info": info,
                     })
 
@@ -4958,6 +5078,7 @@ def launch_gui(root_path: Path):
                     ("Trails & Slashes", "trail"),
                     ("Scene & Ambient (Loop)", "loop"),
                     ("Story & Event", "story"),
+                    ("✓ Exported Only", "exported"),
                 ):
                     self.basic_kind_combo.addItem(label, key)
                 self.basic_kind_combo.setVisible(True)
@@ -4979,13 +5100,15 @@ def launch_gui(root_path: Path):
                     else:
                         kk = "combat"
                     st = Path(rec.get("blk") or "").name or "indexed"
-                    if vfx.sanitize_name(enm).lower() in ready_vfx:
+                    vfx_ready = vfx.sanitize_name(enm).lower() in ready_vfx
+                    if vfx_ready:
                         st += " • Ready"
                     items.append({
                         "cat": "vfx",
                         "name": enm,
                         "status": st,
                         "id": enm,
+                        "exported": vfx_ready,
                         "blocks": [rec["blk"]] if rec.get("blk") else [],
                         "kind_key": kk,
                         "vfx_rec": rec,
@@ -5280,6 +5403,8 @@ def launch_gui(root_path: Path):
                     return _has_kind_recursive(r, lambda n: (n.get("info") or n).get("kind_key", (n.get("info") or {}).get("kind")) in ("limited", "model"))
                 if kf == "issues":
                     return bool(r.get("issues"))
+                if kf == "exported":
+                    return self._tree_row_has_exported(r)
                 if kf == "valid":
                     return r.get("kind_key") == "bangboo"
                 if kf == "animated":
@@ -5305,6 +5430,8 @@ def launch_gui(root_path: Path):
                     ]
                 elif kf == "issues":
                     ch_list = [c for c in ch_list if c.get("issues") or any(sc.get("issues") for sc in c.get("children", ()))]
+                elif kf == "exported":
+                    ch_list = [c for c in ch_list if self._tree_row_has_exported(c)]
                 elif kf == "limited_model":
                     ch_list = [
                         c for c in ch_list
@@ -5343,11 +5470,10 @@ def launch_gui(root_path: Path):
 
             def _apply_node_icon(node: QTreeWidgetItem, row_d: dict):
                 nonlocal fetch_budget
-                if (row_d.get("is_folder") and not row_d.get("is_group_container")) or row_d.get("cat") not in ("characters", "weapons"):
-                    return
                 vis = self._resolve_item_visual(row_d)
-                pix, url = self._pixmap_for_visual(vis, row_d.get("name", "?"), 26)
-                node.setIcon(0, QIcon(pix))
+                icon, url = self._icon_for_tree_row(vis, row_d, 26)
+                if not icon.isNull():
+                    node.setIcon(0, icon)
                 if url:
                     self._url_tree_items.setdefault(url, []).append(node)
                     if fetch_budget > 0 and self.portrait_store.get_cached_image_path(url) is None:
@@ -5355,9 +5481,12 @@ def launch_gui(root_path: Path):
                         self.portrait_store.fetch_image_async(url, on_ready=self.portrait_sigs.image_ready.emit)
 
             def _build_tree_node(row_d: dict) -> QTreeWidgetItem:
-                title0 = f"★ {row_d['name']}" if self._is_row_favorite(row_d) else row_d["name"]
+                title0 = self._format_tree_row_label(row_d)
                 node = QTreeWidgetItem([title0, row_d["status"], row_d["id"]])
                 node.setData(0, Qt.UserRole, row_d)
+                if self._is_row_exported(row_d):
+                    node.setForeground(1, QColor("#86efac"))
+                    node.setToolTip(0, "Already exported — click or double-click to open or overwrite")
                 _apply_node_icon(node, row_d)
                 vis_children, expand_node = _visible_children(row_d)
                 for c in vis_children:
@@ -5943,6 +6072,10 @@ def launch_gui(root_path: Path):
                 glb_ready = catalog.find_exported_glb(r["id"], cfg.get_export_search_roots())
             elif (not is_folder) and cat == "vfx":
                 sidecar_ready = self._find_exported_sidecar("vfx", r["id"])
+            if glb_ready is not None or sidecar_ready is not None:
+                self.basic_avatar_lbl.setPixmap(_badge_exported_pixmap(av_pix))
+                if self.btn_basic_export1.isEnabled():
+                    self.btn_basic_export1.setText("✓ Open / Re-export")
 
             html_parts = [
                 "<style>"
@@ -6194,6 +6327,7 @@ def launch_gui(root_path: Path):
                     dest_dir=out_dir,
                     on_done=_on_vfx_done,
                     open_drawer=True,
+                    item_id=r["id"],
                 )
                 return
 
@@ -6227,7 +6361,10 @@ def launch_gui(root_path: Path):
                         f"Could not find an exported .glb for {item_name}. Ensure Blender is installed so FBX/OBJ converts to GLB.",
                     )
 
-            self._enqueue_export(title, fn, category=cat, dest_dir=out_dir, on_done=_on_3d_done, open_drawer=True)
+            self._enqueue_export(
+                title, fn, category=cat, dest_dir=out_dir, on_done=_on_3d_done,
+                open_drawer=True, item_id=r["id"],
+            )
 
         def _resolve_basic_export_dir(self, prompt: str, prompt_dir: bool = False, default_dir: Path | None = None) -> Path | None:
             base = default_dir or cfg.get_default_export_dir()
@@ -6379,7 +6516,277 @@ def launch_gui(root_path: Path):
                 lambda cb: export_fonts(self.game_root, out_dir / "Fonts", log_cb=cb),
             )
 
-        def _basic_export_primary(self, prompt_dir: bool = False):
+        def _find_exported_target(self, r: dict, *, search_roots: list[Path] | None = None) -> tuple[Path | None, Path | None]:
+            """Return `(viewer_file, export_dir)` when an entry is already exported on disk."""
+            cat = str(r.get("cat") or "")
+            item_id = str(r.get("id") or "")
+            if not item_id or (r.get("is_folder") and not r.get("is_group_container")):
+                return None, None
+            roots = list(search_roots) if search_roots is not None else cfg.get_export_search_roots()
+            if cat == "vfx":
+                for gr in roots:
+                    cand = vfx.effects_root(gr) / vfx.sanitize_name(item_id) / "vfx_bundle.json"
+                    if cand.is_file():
+                        return cand, cand.parent
+                return None, None
+            if cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "props", "maps"):
+                glb_p = catalog.find_exported_glb(item_id, roots)
+                if glb_p is not None and glb_p.is_file():
+                    return glb_p, glb_p.parent
+                src_cat = r.get("category_src") if cat in ("weapons", "props") else cat
+                rel_cands = {
+                    "characters": [Path("Characters") / item_id, Path(item_id)],
+                    "bangboo": [Path("Exports") / item_id, Path("Characters") / item_id],
+                    "monsters": [Path("Exports") / "Monsters" / item_id],
+                    "npcs": [Path("Exports") / "NPCs" / item_id],
+                    "weapons": [Path("Exports") / "Weapons" / item_id, Path("Characters") / item_id],
+                    "props": [Path("Exports") / "Props" / item_id],
+                    "maps": [Path("Exports") / "Maps" / item_id, Path(item_id)],
+                }.get(src_cat or cat, [])
+                for gr in roots:
+                    for rel in rel_cands:
+                        cand_dir = gr / rel
+                        if cand_dir.is_dir() and any(cand_dir.iterdir()):
+                            return None, cand_dir
+            return None, None
+
+        def _refresh_basic_exported_badges(self):
+            """Recompute exported status across Basic Mode items and refresh tree checkmarks."""
+            if not self.basic_all_items:
+                return
+            roots = cfg.get_export_search_roots()
+            ready_vfx: set[str] = set()
+            for gr in roots:
+                er = vfx.effects_root(gr)
+                if er.is_dir():
+                    for m in er.glob("*/vfx_bundle.json"):
+                        ready_vfx.add(m.parent.name.lower())
+
+            def _update_row(row_d: dict) -> bool:
+                any_child_exp = False
+                for ch in (row_d.get("children") or ()):
+                    if _update_row(ch):
+                        any_child_exp = True
+                cat = row_d.get("cat")
+                if row_d.get("is_group_container"):
+                    is_exp = any_child_exp
+                elif row_d.get("is_folder"):
+                    is_exp = False
+                elif cat == "vfx":
+                    is_exp = vfx.sanitize_name(str(row_d.get("id") or "")).lower() in ready_vfx
+                elif cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "props", "maps"):
+                    is_exp = catalog.find_exported_glb(str(row_d.get("id") or ""), roots) is not None
+                else:
+                    is_exp = bool(row_d.get("exported"))
+                row_d["exported"] = is_exp
+                if is_exp and not (row_d.get("is_folder") and not row_d.get("is_group_container")):
+                    tag = "Ready" if cat == "vfx" else "GLB Ready"
+                    st = str(row_d.get("status") or "")
+                    if tag not in st:
+                        row_d["status"] = f"{st} • {tag}" if st else tag
+                return is_exp
+
+            for r in self.basic_all_items:
+                _update_row(r)
+
+            cur = self._selected_basic_item()
+            cur_id = str(cur.get("id") or "") if isinstance(cur, dict) else ""
+            expanded_ids: set[str] = set()
+
+            def _collect_exp(node: QTreeWidgetItem):
+                d = node.data(0, Qt.UserRole)
+                if node.isExpanded() and isinstance(d, dict) and d.get("id"):
+                    expanded_ids.add(str(d["id"]))
+                for j in range(node.childCount()):
+                    _collect_exp(node.child(j))
+
+            for i in range(self.basic_tree.topLevelItemCount()):
+                _collect_exp(self.basic_tree.topLevelItem(i))
+
+            self._filter_basic_items()
+
+            def _restore(node: QTreeWidgetItem) -> QTreeWidgetItem | None:
+                d = node.data(0, Qt.UserRole)
+                did = str(d.get("id") or "") if isinstance(d, dict) else ""
+                if did and did in expanded_ids:
+                    node.setExpanded(True)
+                found = node if (cur_id and did == cur_id) else None
+                for j in range(node.childCount()):
+                    sub = _restore(node.child(j))
+                    if found is None and sub is not None:
+                        found = sub
+                return found
+
+            target_node = None
+            for i in range(self.basic_tree.topLevelItemCount()):
+                hit = _restore(self.basic_tree.topLevelItem(i))
+                if target_node is None and hit is not None:
+                    target_node = hit
+            if target_node is not None:
+                self.basic_tree.setCurrentItem(target_node)
+
+        def _prompt_already_exported(self, r: dict, *, allow_inspect_label: bool = False) -> str:
+            """Ask user whether to open an already-exported asset or overwrite it."""
+            viewer_file, export_dir = self._find_exported_target(r)
+            if viewer_file is None and export_dir is None:
+                return "overwrite"
+            if self._export_prompt_open or self._closing_app:
+                return "cancel"
+            if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen" and not getattr(self, "_allow_offscreen_export_prompt", False):
+                return "cancel" if allow_inspect_label else "overwrite"
+            self._export_prompt_open = True
+            self._last_prompt_ts = time.monotonic()
+            try:
+                loc_txt = str(viewer_file or export_dir)
+                box = QMessageBox(self)
+                box.setWindowTitle(f"Already Exported — {r['name']}")
+                box.setIcon(QMessageBox.Question)
+                box.setText(f"<b>{r['name']}</b> is already exported on disk.")
+                box.setInformativeText(
+                    f"Found: {loc_txt}\n\n"
+                    "Would you like to open your exported copy right now, or overwrite (re-export) it?"
+                )
+                btn_viewer = None
+                if viewer_file is not None:
+                    btn_viewer = box.addButton("Open in 3D Viewer", QMessageBox.AcceptRole)
+                btn_folder = None
+                if export_dir is not None:
+                    btn_folder = box.addButton("Open Folder", QMessageBox.ActionRole)
+                btn_overwrite = box.addButton("Overwrite (Re-export)", QMessageBox.DestructiveRole)
+                btn_cancel = box.addButton("Just Inspect" if allow_inspect_label else "Cancel", QMessageBox.RejectRole)
+                if btn_viewer is not None:
+                    box.setDefaultButton(btn_viewer)
+                elif btn_folder is not None:
+                    box.setDefaultButton(btn_folder)
+                box.setEscapeButton(btn_cancel)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked is not None and clicked == btn_viewer:
+                    return "open_viewer"
+                if clicked is not None and clicked == btn_folder:
+                    return "open_folder"
+                if clicked == btn_overwrite:
+                    return "overwrite"
+                return "cancel"
+            finally:
+                self._export_prompt_open = False
+                self._last_prompt_ts = time.monotonic()
+
+        def _open_exported_target(self, r: dict, action: str) -> bool:
+            """Execute 'open_viewer', 'open_folder', or 'cancel'; return False for 'overwrite'."""
+            if action == "overwrite":
+                return False
+            viewer_file, export_dir = self._find_exported_target(r)
+            if action == "open_viewer":
+                if viewer_file is not None and viewer_file.is_file():
+                    self._switch_mode(2)
+                    if r.get("cat") == "vfx":
+                        self.viewer_widget.load_vfx_preview(viewer_file)
+                    else:
+                        self.viewer_widget.load_model(viewer_file)
+                    return True
+                if export_dir is not None and export_dir.exists():
+                    self._open_path_in_os(export_dir)
+                    return True
+            elif action == "open_folder":
+                target_dir = export_dir or (viewer_file.parent if viewer_file is not None else None)
+                if target_dir is not None and target_dir.exists():
+                    self._open_path_in_os(target_dir)
+                    return True
+            return True
+
+        def _enqueue_row_export(self, r: dict, *, out_dir: Path | None = None, prompt_dir: bool = False):
+            dest = out_dir or self._resolve_basic_export_dir("Select Export Destination", prompt_dir=prompt_dir)
+            if dest is None:
+                return
+            export_shaders = self.chk_basic_shaders.isChecked()
+            toon_blend = self.chk_basic_toon_blend.isChecked()
+            extract_bnk = self.chk_basic_bnk.isChecked()
+            title, fn = self._make_basic_primary_task(
+                r, dest, export_shaders=export_shaders, toon_blend=toon_blend, extract_bnk=extract_bnk,
+            )
+            self._enqueue_export(title, fn, category=r["cat"], dest_dir=dest, item_id=str(r.get("id") or ""))
+
+        def _handle_exported_item_activation(self, r: dict, *, allow_inspect_label: bool = False):
+            if self._export_prompt_open or self._closing_app:
+                return
+            act = self._prompt_already_exported(r, allow_inspect_label=allow_inspect_label)
+            if not self._open_exported_target(r, act):
+                self._enqueue_row_export(r, prompt_dir=False)
+
+        def _on_basic_tree_item_clicked(self, item: QTreeWidgetItem, _col: int):
+            if QApplication.keyboardModifiers() & (Qt.ControlModifier | Qt.ShiftModifier):
+                return
+            r = item.data(0, Qt.UserRole)
+            if not isinstance(r, dict) or r.get("is_folder") or not self._is_row_exported(r):
+                return
+            if self._export_prompt_open or (time.monotonic() - self._last_prompt_ts) < 0.35:
+                return
+            QTimer.singleShot(0, lambda d=r: self._handle_exported_item_activation(d, allow_inspect_label=True))
+
+        def _on_basic_tree_item_double_clicked(self, item: QTreeWidgetItem, _col: int):
+            r = item.data(0, Qt.UserRole)
+            if isinstance(r, dict):
+                if r.get("is_folder"):
+                    return
+                if r.get("subkind") == "textmap_browser":
+                    self.show_textmap_browser(initial_mode=str(r.get("mode") or "all"))
+                    return
+                if self._is_row_exported(r):
+                    if (time.monotonic() - self._last_prompt_ts) >= 0.35:
+                        self._handle_exported_item_activation(r, allow_inspect_label=True)
+                    return
+            self._basic_inspect_in_advanced()
+
+        def _requeue_history_entry(self, h: dict):
+            cat = str(h.get("category") or "")
+            item_id = str(h.get("item_id") or "").strip()
+            dest_s = str(h.get("dest_dir") or "").strip()
+            dest = Path(dest_s) if dest_s else cfg.get_default_export_dir()
+            if not item_id:
+                return
+            export_shaders = self.chk_basic_shaders.isChecked() if hasattr(self, "chk_basic_shaders") else False
+            toon_blend = self.chk_basic_toon_blend.isChecked() if hasattr(self, "chk_basic_toon_blend") else True
+            if cat in ("characters", "bangboo"):
+                disp = self.char_names.get(item_id) or catalog.display_name(item_id)
+                self._enqueue_export(
+                    f"Re-Queue: {disp}",
+                    lambda cb, iid=item_id, od=dest: export_character_full(
+                        iid, out_dir=od, convert_glb=True, log_cb=cb,
+                        game_root=self.game_root, export_shaders=export_shaders,
+                        blender_toon_shader=toon_blend,
+                    ),
+                    category=cat, dest_dir=dest, open_drawer=True, item_id=item_id,
+                )
+            elif cat in ("monsters", "npcs", "weapons", "props"):
+                self._enqueue_export(
+                    f"Re-Queue: {item_id}",
+                    lambda cb, iid=item_id, c=cat, od=dest: export_entity_full(
+                        iid, category=c, out_dir=od, convert_glb=True,
+                        log_cb=cb, game_root=self.game_root, export_shaders=export_shaders,
+                        blender_toon_shader=toon_blend,
+                    ),
+                    category=cat, dest_dir=dest, open_drawer=True, item_id=item_id,
+                )
+            elif cat == "maps":
+                self._enqueue_export(
+                    f"Re-Queue Map: {item_id}",
+                    lambda cb, iid=item_id, od=dest: export_scene_map(
+                        iid, resume=True, workers=cfg.default_worker_count(4),
+                        out_dir=od, log_cb=cb, game_root=self.game_root, export_shaders=export_shaders,
+                    ),
+                    category="maps", dest_dir=dest, open_drawer=True, item_id=item_id,
+                )
+            elif cat == "vfx":
+                self._enqueue_export(
+                    f"Re-Queue VFX: {item_id}",
+                    lambda cb, iid=item_id, od=dest: export_vfx_prefab(
+                        iid, game_root=self.game_root, out_root=od, log_cb=cb,
+                    ),
+                    category="vfx", dest_dir=dest, open_drawer=True, item_id=item_id,
+                )
+
+        def _basic_export_primary(self, prompt_dir: bool = False, *, skip_overwrite_prompt: bool = False):
             items = self._selected_basic_items()
             if not items:
                 r = self._selected_basic_item()
@@ -6393,6 +6800,36 @@ def launch_gui(root_path: Path):
             out_dir = self._resolve_basic_export_dir("Select Export Destination", prompt_dir=prompt_dir)
             if out_dir is None:
                 return
+            search_scope = [out_dir] if prompt_dir else None
+            if not skip_overwrite_prompt and len(items) == 1:
+                vf, ed = self._find_exported_target(items[0], search_roots=search_scope)
+                if vf is not None or ed is not None:
+                    act = self._prompt_already_exported(items[0], allow_inspect_label=False)
+                    if self._open_exported_target(items[0], act):
+                        return
+            elif not skip_overwrite_prompt and len(items) > 1:
+                already = [it for it in items if any(x is not None for x in self._find_exported_target(it, search_roots=search_scope))]
+                if already and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                    box = QMessageBox(self)
+                    box.setWindowTitle("Some Items Already Exported")
+                    box.setIcon(QMessageBox.Question)
+                    box.setText(f"{len(already)} of {len(items)} selected item(s) are already exported.")
+                    box.setInformativeText("Overwrite all selected items, skip already-exported ones, or cancel?")
+                    btn_all = box.addButton("Overwrite All", QMessageBox.DestructiveRole)
+                    btn_skip = box.addButton("Skip Exported", QMessageBox.AcceptRole)
+                    btn_cancel = box.addButton("Cancel", QMessageBox.RejectRole)
+                    box.setDefaultButton(btn_skip)
+                    box.exec()
+                    cbtn = box.clickedButton()
+                    if cbtn == btn_cancel:
+                        return
+                    if cbtn == btn_skip:
+                        skip_ids = {id(it) for it in already}
+                        items = [it for it in items if id(it) not in skip_ids]
+                        if not items:
+                            return
+                    elif cbtn != btn_all:
+                        return
             export_shaders = self.chk_basic_shaders.isChecked()
             toon_blend = self.chk_basic_toon_blend.isChecked()
             extract_bnk = self.chk_basic_bnk.isChecked()
@@ -6400,7 +6837,7 @@ def launch_gui(root_path: Path):
                 title, fn = self._make_basic_primary_task(
                     r, out_dir, export_shaders=export_shaders, toon_blend=toon_blend, extract_bnk=extract_bnk,
                 )
-                self._enqueue_export(title, fn, category=r["cat"], dest_dir=out_dir)
+                self._enqueue_export(title, fn, category=r["cat"], dest_dir=out_dir, item_id=str(r.get("id") or ""))
 
         def _basic_export_secondary(self, prompt_dir: bool = False):
             r = self._selected_basic_item()
@@ -6419,19 +6856,19 @@ def launch_gui(root_path: Path):
                 self._enqueue_export(
                     f"Export Map Lights: {item_name}",
                     lambda cb: export_map_lights(item_id, map_dir, game_root=self.game_root, log_cb=cb),
-                    category=cat, dest_dir=out_dir,
+                    category=cat, dest_dir=out_dir, item_id=item_id,
                 )
             elif cat in ("characters", "bangboo"):
                 self._enqueue_export(
                     f"Export Animations: {item_name}",
                     lambda cb: export_character_animations_only(item_id, self.game_root, out_dir, log_cb=cb),
-                    category=cat, dest_dir=out_dir,
+                    category=cat, dest_dir=out_dir, item_id=item_id,
                 )
             else:
                 self._enqueue_export(
                     f"Export Animations: {item_name}",
                     lambda cb: export_entity_animations_only(item_id, self.game_root, out_dir, category=cat, log_cb=cb),
-                    category=cat, dest_dir=out_dir,
+                    category=cat, dest_dir=out_dir, item_id=item_id,
                 )
 
         def _basic_export_group(self, prompt_dir: bool = False):
@@ -6454,7 +6891,7 @@ def launch_gui(root_path: Path):
                     game_root=self.game_root, export_shaders=export_shaders,
                     blender_toon_shader=toon_blend,
                 ),
-                category="characters", dest_dir=out_dir,
+                category="characters", dest_dir=out_dir, item_id=str(r.get("id") or ""),
             )
 
         def _basic_export_fx(self, prompt_dir: bool = False):
@@ -6475,7 +6912,7 @@ def launch_gui(root_path: Path):
                     lambda cb: export_character_effects(
                         item_id, target_dir, game_root=self.game_root, out_root=out_dir, log_cb=cb,
                     ),
-                    category=cat, dest_dir=out_dir,
+                    category=cat, dest_dir=out_dir, item_id=item_id,
                 )
             else:
                 self._enqueue_export(
@@ -6483,7 +6920,7 @@ def launch_gui(root_path: Path):
                     lambda cb: export_scene_effects(
                         item_id, target_dir, game_root=self.game_root, out_root=out_dir, log_cb=cb,
                     ),
-                    category=cat, dest_dir=out_dir,
+                    category=cat, dest_dir=out_dir, item_id=item_id,
                 )
 
         def _show_basic_tree_context_menu(self, pos):
@@ -6800,20 +7237,37 @@ def launch_gui(root_path: Path):
         def show_storage_manager(self):
             cbs = {
                 "blender": lambda: self._enqueue_export("Install Blender Portable", lambda cb: (ensure_blender(log_cb=cb), 0)[1], category="tools", open_drawer=True),
+                "wine": lambda: self._enqueue_export("Install Wine Runtime", lambda cb: (ensure_wine(log_cb=cb), 0)[1], category="tools", open_drawer=True),
+                "dotnet": lambda: self._enqueue_export("Install .NET 9 SDK", lambda cb: (ensure_dotnet(log_cb=cb), 0)[1], category="tools", open_drawer=True),
                 "vgmstream": lambda: self._enqueue_export("Install vgmstream-cli", lambda cb: (ensure_vgmstream(log_cb=cb), 0)[1], category="tools", open_drawer=True),
                 "adb": lambda: self._enqueue_export("Install Android ADB", lambda cb: (ensure_adb(log_cb=cb), 0)[1], category="tools", open_drawer=True),
                 "animestudio": lambda: self._enqueue_export("Install AnimeStudio.CLI Tools", lambda cb: (ensure_extractor_tools(log_cb=cb), 0)[1], category="tools", open_drawer=True),
             }
-            self._StorageManagerDialog(self, self.game_root, install_callbacks=cbs).exec()
+            self._StorageManagerDialog(
+                self,
+                self.game_root,
+                install_callbacks=cbs,
+                requeue_callback=self._requeue_history_entry,
+            ).exec()
 
-        def show_textmap_browser(self, initial_mode: str = "all"):
-            self._TextMapBrowserDialog(self.game_root, self, initial_mode=str(initial_mode or "all")).exec()
+        def show_textmap_browser(self, initial_mode: str = "all", initial_query: str = ""):
+            self._TextMapBrowserDialog(
+                self.game_root,
+                self,
+                initial_mode=str(initial_mode or "all"),
+                initial_query=str(initial_query or ""),
+            ).exec()
 
         def show_quick_jump(self):
             entries: list[dict] = []
             for cid in sorted(self.char_blocks):
                 disp = catalog.char_full_name(cid) or cid
                 entries.append({"cat": "characters", "cat_label": "Character", "id": cid, "name": disp, "hay": f"{disp} {cid}".lower()})
+            oz_chars = load_oz_character_index()
+            if oz_chars:
+                for bid, binfo in sorted(catalog.classify_bangboo(oz_chars).items()):
+                    bdisp = str(binfo.get("display") or bid)
+                    entries.append({"cat": "bangboo", "cat_label": "Bangboo", "id": bid, "name": bdisp, "hay": f"{bdisp} {bid}".lower()})
             for eid in sorted(self.entities_index.get("monsters") or {}):
                 entries.append({"cat": "monsters", "cat_label": "Enemy", "id": eid, "name": eid, "hay": eid.lower()})
             for eid in sorted(self.entities_index.get("npcs") or {}):
@@ -6839,6 +7293,9 @@ def launch_gui(root_path: Path):
             dlg = self._QuickJumpDialog(entries, self)
             if dlg.exec() == QDialog.Accepted and dlg.selected_entry:
                 target = dlg.selected_entry
+                if target.get("subkind") == "textmap_search":
+                    self.show_textmap_browser(initial_mode="all", initial_query=str(target.get("id") or ""))
+                    return
                 self._switch_mode(0)
                 for i in range(self.basic_cats.count()):
                     if self.basic_cats.item(i).data(Qt.UserRole) == target["cat"]:

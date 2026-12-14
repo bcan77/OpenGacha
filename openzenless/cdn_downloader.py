@@ -749,6 +749,7 @@ def download_targeted_assets(
     progress_cb: Callable[[int, str], None] | None = None,
     cancel_event: threading.Event | None = None,
     ignore_space_check: bool = False,
+    voice_langs: Sequence[str] | None = None,
 ) -> list[Path]:
     """Download only specific `.blk` (or `.pck`) files for targeted exporting from HoYoverse Sophon CDN."""
     dest_root = Path(dest_root).expanduser()
@@ -781,12 +782,28 @@ def download_targeted_assets(
     )
     meta_names = {"res_version", "data_version", "res_revision"} if not has_res_meta else set()
 
+    profile = "assets" if need_audio_profile else "blocks"
+    active_voice_langs: tuple[str, ...] = (
+        tuple(
+            str(x).strip().lower()
+            for x in (voice_langs if voice_langs is not None else cfg.get_cdn_voice_langs())
+            if str(x).strip()
+        )
+        if need_audio_profile
+        else ()
+    )
+
     reg = (region or cfg.get_cdn_region() or "global").strip().lower()
     info = fetch_zzz_cdn_info(region=reg, parse_game_manifest=False)
     by_field = info["manifests_by_field"]
     game_assets = _load_manifest_assets(by_field["game"])
+    candidate_assets = list(game_assets)
+    for lang in active_voice_langs:
+        v_man = by_field.get(lang)
+        if v_man:
+            candidate_assets.extend(_load_manifest_assets(v_man))
     matched_assets = [
-        a.name for a in game_assets
+        a.name for a in candidate_assets
         if (
             a.name.replace("\\", "/").rsplit("/", 1)[-1].lower() in wanted_low
             or a.name.replace("\\", "/").rsplit("/", 1)[-1].lower() in meta_names
@@ -809,11 +826,11 @@ def download_targeted_assets(
         b = aname.replace("\\", "/").lstrip("/").rsplit("/", 1)[-1].lower()
         return b in wanted_low or b in meta_names
 
-    profile = "assets" if need_audio_profile else "blocks"
     download_pc_build(
         dest_root=dest_root,
         region=reg,
         profile=profile,
+        voice_langs=active_voice_langs,
         workers=workers,
         log_cb=log_cb,
         progress_cb=progress_cb,

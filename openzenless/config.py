@@ -309,6 +309,7 @@ def record_export_history(entry: dict) -> None:
         "timestamp": str(entry.get("timestamp") or time.strftime("%Y-%m-%d %H:%M:%S")),
         "title": str(entry.get("title") or "Export")[:180],
         "category": str(entry.get("category") or "general")[:48],
+        "item_id": str(entry.get("item_id") or "")[:180],
         "status": str(entry.get("status") or "done")[:24],
         "duration_ms": max(0, int(entry.get("duration_ms") or 0)),
         "dest_dir": str(entry.get("dest_dir") or ""),

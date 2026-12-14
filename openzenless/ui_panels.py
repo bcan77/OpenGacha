@@ -17,8 +17,8 @@ def build_ui_panel_classes():
     from PySide6.QtWidgets import (
         QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFrame,
         QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-        QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QTabWidget,
-        QTextBrowser, QVBoxLayout, QWidget,
+        QMessageBox, QPushButton, QScrollArea, QSlider, QTableWidget, QTableWidgetItem,
+        QTabWidget, QTextBrowser, QVBoxLayout, QWidget,
     )
 
     class _SignalRelay(QObject):
@@ -150,10 +150,11 @@ def build_ui_panel_classes():
     class StorageManagerDialog(QDialog):
         """Remove or reinstall portable tools, clear safe caches, and inspect export history."""
 
-        def __init__(self, parent, game_root: Path, install_callbacks: dict | None = None):
+        def __init__(self, parent, game_root: Path, install_callbacks: dict | None = None, requeue_callback=None):
             super().__init__(parent)
             self.game_root = Path(game_root)
             self.install_callbacks = dict(install_callbacks or {})
+            self.requeue_callback = requeue_callback
             self.setWindowTitle("Storage, Components & Export History")
             self.resize(840, 560)
 
@@ -206,6 +207,7 @@ def build_ui_panel_classes():
             self.hist_table.setSelectionBehavior(QAbstractItemView.SelectRows)
             self.hist_table.setSelectionMode(QAbstractItemView.SingleSelection)
             self.hist_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            self.hist_table.itemSelectionChanged.connect(self._update_hist_buttons)
             hdr2 = self.hist_table.horizontalHeader()
             hdr2.setSectionResizeMode(0, QHeaderView.ResizeToContents)
             hdr2.setSectionResizeMode(1, QHeaderView.Stretch)
@@ -218,9 +220,13 @@ def build_ui_panel_classes():
             row2_btns = QHBoxLayout()
             self.btn_hist_open = QPushButton("Open Export Folder")
             self.btn_hist_open.clicked.connect(self._open_selected_history_dir)
+            self.btn_hist_requeue = QPushButton("Re-Queue Export")
+            self.btn_hist_requeue.clicked.connect(self._requeue_selected_history)
+            self.btn_hist_requeue.setEnabled(False)
             self.btn_hist_clear = QPushButton("Clear History")
             self.btn_hist_clear.clicked.connect(self._clear_history)
             row2_btns.addWidget(self.btn_hist_open)
+            row2_btns.addWidget(self.btn_hist_requeue)
             row2_btns.addWidget(self.btn_hist_clear)
             row2_btns.addStretch()
             t2_lay.addLayout(row2_btns)
@@ -266,6 +272,7 @@ def build_ui_panel_classes():
                 self.hist_table.setItem(r_idx, 3, QTableWidgetItem(str(h.get("status") or "")))
                 self.hist_table.setItem(r_idx, 4, QTableWidgetItem(dur_s))
                 self.hist_table.setItem(r_idx, 5, QTableWidgetItem(str(h.get("dest_dir") or "")))
+            self._update_hist_buttons()
 
         def _selected_comp(self):
             row = self.comp_table.currentRow()
@@ -315,15 +322,33 @@ def build_ui_panel_classes():
                 cb()
                 self.refresh()
 
-        def _open_selected_history_dir(self):
+        def _selected_history(self) -> dict | None:
             row = self.hist_table.currentRow()
             if row < 0:
-                return
+                return None
             it = self.hist_table.item(row, 0)
             h = it.data(Qt.UserRole) if it is not None else None
-            dest = Path(str((h or {}).get("dest_dir") or ""))
+            return h if isinstance(h, dict) else None
+
+        def _update_hist_buttons(self):
+            h = self._selected_history()
+            can_req = bool(self.requeue_callback is not None and h and str(h.get("item_id") or "").strip())
+            if hasattr(self, "btn_hist_requeue"):
+                self.btn_hist_requeue.setEnabled(can_req)
+
+        def _open_selected_history_dir(self):
+            h = self._selected_history()
+            if not h:
+                return
+            dest = Path(str(h.get("dest_dir") or ""))
             if dest.exists():
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(dest.resolve())))
+
+        def _requeue_selected_history(self):
+            h = self._selected_history()
+            if not h or self.requeue_callback is None:
+                return
+            self.requeue_callback(h)
 
         def _clear_history(self):
             cfg.clear_export_history()
@@ -356,7 +381,8 @@ def build_ui_panel_classes():
             self.search_edit.setFocus()
 
         def _refilter(self):
-            terms = [t for t in self.search_edit.text().strip().lower().split() if t]
+            raw_q = self.search_edit.text().strip()
+            terms = [t for t in raw_q.lower().split() if t]
             self.results_list.clear()
             count = 0
             for e in self.entries:
@@ -368,6 +394,17 @@ def build_ui_panel_classes():
                 count += 1
                 if count >= 150:
                     break
+            if raw_q:
+                tm_entry = {
+                    "cat": "textmap",
+                    "subkind": "textmap_search",
+                    "cat_label": "Subtitles",
+                    "id": raw_q,
+                    "name": f'Search Subtitles & TextMap for "{raw_q}"',
+                }
+                it_tm = QListWidgetItem(f"[Subtitles]  {tm_entry['name']}")
+                it_tm.setData(Qt.UserRole, tm_entry)
+                self.results_list.addItem(it_tm)
             if self.results_list.count() > 0:
                 self.results_list.setCurrentRow(0)
 
@@ -405,7 +442,17 @@ def build_ui_panel_classes():
             self.channel_combo.addItems(["RGBA", "RGB", "Alpha"])
             self.channel_combo.currentTextChanged.connect(self._render_active_image)
             top.addWidget(self.channel_combo)
+            self.zoom_combo = QComboBox()
+            for lbl_z, pct in (("Fit", 0), ("50%", 50), ("100%", 100), ("150%", 150), ("200%", 200), ("300%", 300), ("400%", 400)):
+                self.zoom_combo.addItem(lbl_z, pct)
+            self.zoom_combo.currentIndexChanged.connect(self._render_active_image)
+            top.addWidget(self.zoom_combo)
             top.addStretch()
+            self.btn_zoom_full = QPushButton("Full View")
+            self.btn_zoom_full.setObjectName("viewerBtn")
+            self.btn_zoom_full.setEnabled(False)
+            self.btn_zoom_full.clicked.connect(self._open_lightbox)
+            top.addWidget(self.btn_zoom_full)
             self.btn_load = QPushButton("Load Previews")
             self.btn_load.setObjectName("viewerBtn")
             self.btn_load.clicked.connect(self.load_current)
@@ -422,18 +469,28 @@ def build_ui_panel_classes():
             self.thumb_list.currentRowChanged.connect(self._on_thumb_selected)
             lay.addWidget(self.thumb_list)
 
+            self.preview_scroll = QScrollArea()
+            self.preview_scroll.setMinimumHeight(150)
+            self.preview_scroll.setMaximumHeight(220)
+            self.preview_scroll.setAlignment(Qt.AlignCenter)
+            self.preview_scroll.setWidgetResizable(True)
+            self.preview_scroll.setStyleSheet("QScrollArea { background-color: #0b0f19; border-radius: 6px; border: 1px solid #1e293b; }")
+
             self.preview_lbl = QLabel("Click 'Load Previews' to decode PNG thumbnails.")
             self.preview_lbl.setAlignment(Qt.AlignCenter)
-            self.preview_lbl.setMinimumHeight(140)
-            self.preview_lbl.setMaximumHeight(200)
-            self.preview_lbl.setStyleSheet("background-color: #0b0f19; border-radius: 6px; color: #94a3b8; font-size: 11px;")
-            lay.addWidget(self.preview_lbl)
+            self.preview_lbl.setStyleSheet("background-color: transparent; color: #94a3b8; font-size: 11px;")
+            self.preview_scroll.setWidget(self.preview_lbl)
+            lay.addWidget(self.preview_scroll)
 
         def set_item(self, row_d: dict | None):
             self._cur_row = row_d
             self._cur_paths = []
             self._active_img = None
             self.thumb_list.clear()
+            if hasattr(self, "btn_zoom_full"):
+                self.btn_zoom_full.setEnabled(False)
+            if hasattr(self, "preview_scroll"):
+                self.preview_scroll.setWidgetResizable(True)
             if not row_d or not row_d.get("blocks"):
                 self.setVisible(False)
                 return
@@ -455,6 +512,10 @@ def build_ui_panel_classes():
             self._req_id += 1
             req_id = self._req_id
             self.btn_load.setEnabled(False)
+            if hasattr(self, "btn_zoom_full"):
+                self.btn_zoom_full.setEnabled(False)
+            if hasattr(self, "preview_scroll"):
+                self.preview_scroll.setWidgetResizable(True)
             self.preview_lbl.setPixmap(QPixmap())
             self.preview_lbl.setText("Decoding 2D PNG previews...")
             groot = self.get_game_root_cb()
@@ -507,9 +568,22 @@ def build_ui_panel_classes():
         def _render_active_image(self):
             if self._active_img is None or self._active_img.isNull():
                 return
-            fit_img = self._active_img.scaled(
-                QSize(340, 185), Qt.KeepAspectRatio, Qt.SmoothTransformation
-            )
+            if hasattr(self, "btn_zoom_full"):
+                self.btn_zoom_full.setEnabled(True)
+            pct = int(self.zoom_combo.currentData() or 0) if hasattr(self, "zoom_combo") else 0
+            if pct > 0:
+                tw = max(1, int(round(self._active_img.width() * pct / 100.0)))
+                th = max(1, int(round(self._active_img.height() * pct / 100.0)))
+                fit_img = self._active_img.scaled(
+                    tw, th, Qt.KeepAspectRatio,
+                    Qt.FastTransformation if pct >= 150 else Qt.SmoothTransformation,
+                )
+                self.preview_scroll.setWidgetResizable(False)
+            else:
+                fit_img = self._active_img.scaled(
+                    QSize(340, 185), Qt.KeepAspectRatio, Qt.SmoothTransformation
+                )
+                self.preview_scroll.setWidgetResizable(True)
             chan_img = _apply_image_channel(fit_img, self.channel_combo.currentText())
             scaled = QPixmap.fromImage(chan_img)
             bg = _checkerboard_pixmap(scaled.width(), scaled.height())
@@ -517,11 +591,73 @@ def build_ui_panel_classes():
             p.drawPixmap(0, 0, scaled)
             p.end()
             self.preview_lbl.setPixmap(bg)
+            if pct > 0:
+                self.preview_lbl.resize(bg.size())
+
+        def _open_lightbox(self):
+            if self._active_img is None or self._active_img.isNull():
+                return
+            row = self.thumb_list.currentRow()
+            title_name = self._cur_paths[row].name if 0 <= row < len(self._cur_paths) else "2D Texture Preview"
+            dlg = QDialog(self)
+            dlg.setWindowTitle(f"2D Full View — {title_name} ({self._active_img.width()}×{self._active_img.height()})")
+            dlg.resize(780, 620)
+            vlay = QVBoxLayout(dlg)
+            bar = QHBoxLayout()
+            bar.addWidget(QLabel("Channel:"))
+            ch_box = QComboBox()
+            ch_box.addItems(["RGBA", "RGB", "Alpha"])
+            ch_box.setCurrentText(self.channel_combo.currentText())
+            bar.addWidget(ch_box)
+            bar.addWidget(QLabel("Zoom:"))
+            z_slider = QSlider(Qt.Horizontal)
+            z_slider.setRange(25, 400)
+            cur_pct = int(self.zoom_combo.currentData() or 100) if hasattr(self, "zoom_combo") else 100
+            z_slider.setValue(max(25, min(400, cur_pct)))
+            bar.addWidget(z_slider, 1)
+            z_lbl = QLabel(f"{z_slider.value()}%")
+            bar.addWidget(z_lbl)
+            vlay.addLayout(bar)
+
+            scroll = QScrollArea()
+            scroll.setAlignment(Qt.AlignCenter)
+            scroll.setWidgetResizable(False)
+            scroll.setStyleSheet("QScrollArea { background-color: #0b0f19; border: 1px solid #1e293b; }")
+            img_lbl = QLabel()
+            img_lbl.setAlignment(Qt.AlignCenter)
+            scroll.setWidget(img_lbl)
+            vlay.addWidget(scroll, 1)
+
+            def _redraw():
+                z = z_slider.value()
+                z_lbl.setText(f"{z}%")
+                tw = max(1, int(round(self._active_img.width() * z / 100.0)))
+                th = max(1, int(round(self._active_img.height() * z / 100.0)))
+                sc_img = self._active_img.scaled(
+                    tw, th, Qt.KeepAspectRatio,
+                    Qt.FastTransformation if z >= 150 else Qt.SmoothTransformation,
+                )
+                ch_img = _apply_image_channel(sc_img, ch_box.currentText())
+                px = QPixmap.fromImage(ch_img)
+                bg = _checkerboard_pixmap(px.width(), px.height())
+                pt = QPainter(bg)
+                pt.drawPixmap(0, 0, px)
+                pt.end()
+                img_lbl.setPixmap(bg)
+                img_lbl.resize(bg.size())
+
+            ch_box.currentTextChanged.connect(_redraw)
+            z_slider.valueChanged.connect(_redraw)
+            _redraw()
+            btn_close = QPushButton("Close")
+            btn_close.clicked.connect(dlg.accept)
+            vlay.addWidget(btn_close, alignment=Qt.AlignRight)
+            dlg.exec()
 
     class TextMapBrowserDialog(QDialog):
         """Searchable browser & exporter for ZZZ FlatBuffer TextMap strings & subtitles."""
 
-        def __init__(self, game_root: Path, parent=None, *, initial_mode: str = "all"):
+        def __init__(self, game_root: Path, parent=None, *, initial_mode: str = "all", initial_query: str = ""):
             super().__init__(parent)
             self.game_root = Path(game_root)
             self._kv: dict[str, str] = {}
@@ -541,6 +677,8 @@ def build_ui_panel_classes():
             self.search_edit = QLineEdit()
             self.search_edit.setPlaceholderText("Search dialogue, subtitles, W-Engines, character bios, or ID...")
             self.search_edit.setClearButtonEnabled(True)
+            if initial_query:
+                self.search_edit.setText(str(initial_query))
             self._timer = QTimer(self)
             self._timer.setSingleShot(True)
             self._timer.timeout.connect(self._run_search)
@@ -588,6 +726,8 @@ def build_ui_panel_classes():
             btn_copy_id.clicked.connect(self._copy_id)
             btn_exp_json = QPushButton("Export Filtered (.json)")
             btn_exp_json.clicked.connect(lambda: self._export_filtered("json"))
+            btn_exp_txt = QPushButton("Export Filtered (.txt)")
+            btn_exp_txt.clicked.connect(lambda: self._export_filtered("txt"))
             btn_exp_srt = QPushButton("Export Subtitles (.srt)")
             btn_exp_srt.clicked.connect(lambda: self._export_filtered("srt"))
             btn_close = QPushButton("Close")
@@ -595,6 +735,7 @@ def build_ui_panel_classes():
             foot.addWidget(btn_copy_txt)
             foot.addWidget(btn_copy_id)
             foot.addWidget(btn_exp_json)
+            foot.addWidget(btn_exp_txt)
             foot.addWidget(btn_exp_srt)
             foot.addStretch()
             foot.addWidget(btn_close)
@@ -663,7 +804,7 @@ def build_ui_panel_classes():
         def _export_filtered(self, fmt: str):
             if not self._rows:
                 return
-            ext = "srt" if fmt == "srt" else "json"
+            ext = "srt" if fmt == "srt" else ("txt" if fmt == "txt" else "json")
             p, _ = QFileDialog.getSaveFileName(
                 self,
                 "Save Filtered TextMap",
