@@ -389,6 +389,20 @@ class V14FeaturesTests(unittest.TestCase):
             self.assertEqual(total, 310)
             self.assertEqual(total_bytes, 310 * 4)
 
+    def test_blender_convert_cached_numpy_alpha_stats_and_progress(self):
+        bc_path = Path(__file__).resolve().parents[1] / "openzenless" / "blender_convert.py"
+        src = bc_path.read_text(encoding="utf-8")
+        ast.parse(src, filename=str(bc_path))
+
+        # Must cache and vectorize alpha stats via PNG IHDR fast-path + NumPy foreach_get
+        self.assertIn("_img_alpha_cache = {}", src)
+        self.assertIn("img.pixels.foreach_get(_buf)", src)
+        self.assertIn("b'IHDR'", src)
+        self.assertNotIn("vals = [px[i] for i in range(3, n, step)]", src)
+        self.assertIn("if not (_gm['alpha_clip'] or _gm['blend']):", src)
+        self.assertIn("print(f'Polishing {len(bpy.data.materials)} material(s)", src)
+        self.assertIn("print(f'Exporting GLB ({len(bpy.data.objects)} objects", src)
+
 
 if __name__ == "__main__":
     unittest.main()

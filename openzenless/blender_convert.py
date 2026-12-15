@@ -425,7 +425,7 @@ for idx, fp in enumerate(fbxs, 1):
         print(f'SKIP FBX {fp}: {_e}', flush=True)
     if idx % 50 == 0:
         _dedup_imgs()
-    if idx % 250 == 0:
+    if idx % 100 == 0:
         print(f'Imported FBX {idx}/{len(fbxs)} (unique images={len(bpy.data.images)})', flush=True)
 
 _imported_objs = False
@@ -749,19 +749,53 @@ def _has_base_tex(mat):
                     return True
     return False
 
+_img_alpha_cache = {}
+
+
 def _img_alpha_stats(img):
-    if img is None or img.depth not in (32, 64, 128) or not img.has_data:
+    if img is None:
         return (1.0, 1.0)
     try:
-        px = img.pixels
-        n = len(px)
-        step = max(4, (n // 4096) * 4)
-        vals = [px[i] for i in range(3, n, step)]
-        if vals:
-            return (min(vals), sum(vals) / len(vals))
+        _ckey = (img.as_pointer(), img.name)
     except Exception:
-        pass
-    return (1.0, 1.0)
+        _ckey = None
+    if _ckey is not None and _ckey in _img_alpha_cache:
+        return _img_alpha_cache[_ckey]
+
+    _res = (1.0, 1.0)
+    # Fast path: inspect PNG IHDR header before forcing Blender to decode pixel buffers.
+    _fast_opaque = False
+    try:
+        if getattr(img, 'packed_file', None) is None:
+            _fp = getattr(img, 'filepath', '') or ''
+            _ap = bpy.path.abspath(_fp) if _fp else ''
+            if _ap.lower().endswith('.png') and os.path.isfile(_ap):
+                with open(_ap, 'rb') as _fh:
+                    _hdr = _fh.read(4096)
+                if len(_hdr) >= 26 and _hdr[:8] == b'\x89PNG\r\n\x1a\n' and _hdr[12:16] == b'IHDR':
+                    _ctype = _hdr[25]
+                    _idat = _hdr.find(b'IDAT')
+                    if _idat > 0 and _ctype in (0, 2) and b'tRNS' not in _hdr[:_idat]:
+                        _fast_opaque = True
+    except Exception:
+        _fast_opaque = False
+
+    if not _fast_opaque and img.depth in (32, 64, 128) and img.has_data:
+        try:
+            _w, _h = int(img.size[0]), int(img.size[1])
+            _ch = int(getattr(img, 'channels', 4) or 4)
+            if _w > 0 and _h > 0 and _ch >= 4:
+                _buf = _np.empty(_w * _h * _ch, dtype=_np.float32)
+                img.pixels.foreach_get(_buf)
+                _a = _buf[3::_ch]
+                if _a.size:
+                    _res = (float(_a.min()), float(_a.mean()))
+        except Exception:
+            pass
+
+    if _ckey is not None:
+        _img_alpha_cache[_ckey] = _res
+    return _res
 
 def _img_has_alpha(img):
     min_a, _mean_a = _img_alpha_stats(img)
@@ -971,29 +1005,32 @@ if _allow_fuzzy and _png_by_stem:
         nt.links.new(tex.outputs['Color'], bsdf.inputs['Base Color'])
         _obj_clean = _re.sub(r'\.[0-9]+$', '', obj_name.lower())
         _gm = _mat_meta_json.get(_obj_clean) or _mat_meta_json.get('mat_' + _obj_clean)
-        _min_a, _mean_a = _img_alpha_stats(img)
         if _gm is not None:
-            if _gm['alpha_clip'] and _min_a < 0.98:
-                nt.links.new(tex.outputs['Alpha'], bsdf.inputs['Alpha'])
-                if hasattr(mat, 'blend_method'):
-                    mat.blend_method = 'CLIP'
-                if hasattr(mat, 'alpha_threshold'):
-                    mat.alpha_threshold = _gm['cutoff']
-            elif _gm['blend'] and _min_a < 0.98:
-                nt.links.new(tex.outputs['Alpha'], bsdf.inputs['Alpha'])
-                if hasattr(mat, 'blend_method'):
-                    mat.blend_method = 'BLEND'
+            if _gm['alpha_clip'] or _gm['blend']:
+                _min_a, _mean_a = _img_alpha_stats(img)
+                if _gm['alpha_clip'] and _min_a < 0.98:
+                    nt.links.new(tex.outputs['Alpha'], bsdf.inputs['Alpha'])
+                    if hasattr(mat, 'blend_method'):
+                        mat.blend_method = 'CLIP'
+                    if hasattr(mat, 'alpha_threshold'):
+                        mat.alpha_threshold = _gm['cutoff']
+                elif _gm['blend'] and _min_a < 0.98:
+                    nt.links.new(tex.outputs['Alpha'], bsdf.inputs['Alpha'])
+                    if hasattr(mat, 'blend_method'):
+                        mat.blend_method = 'BLEND'
             if _gm['double_sided']:
                 mat.use_backface_culling = False
         else:
             is_trans_hint = is_sky or any(t in nl for t in ('decal', 'glass', 'eff', 'fx', 'floodlight'))
-            has_real_cutout = is_cutout and (_min_a < 0.25 and _mean_a < 0.96)
-            if (is_trans_hint and _min_a < 0.98) or has_real_cutout:
-                nt.links.new(tex.outputs['Alpha'], bsdf.inputs['Alpha'])
-                if hasattr(mat, 'blend_method'):
-                    mat.blend_method = 'CLIP' if (has_real_cutout or 'decal' in nl) else 'BLEND'
-                if hasattr(mat, 'alpha_threshold'):
-                    mat.alpha_threshold = 0.45
+            if is_trans_hint or is_cutout:
+                _min_a, _mean_a = _img_alpha_stats(img)
+                has_real_cutout = is_cutout and (_min_a < 0.25 and _mean_a < 0.96)
+                if (is_trans_hint and _min_a < 0.98) or has_real_cutout:
+                    nt.links.new(tex.outputs['Alpha'], bsdf.inputs['Alpha'])
+                    if hasattr(mat, 'blend_method'):
+                        mat.blend_method = 'CLIP' if (has_real_cutout or 'decal' in nl) else 'BLEND'
+                    if hasattr(mat, 'alpha_threshold'):
+                        mat.alpha_threshold = 0.45
         if is_sky or is_cutout:
             mat.use_backface_culling = False
         _mat_cache[key] = mat
@@ -1135,6 +1172,7 @@ def _make_glass_alpha_img(src_img, alpha_val=0.28):
     _glass_alpha_img_cache[_ckey] = _new_img
     return _new_img
 
+print(f'Polishing {len(bpy.data.materials)} material(s) ({len(bpy.data.images)} unique image(s))...', flush=True)
 for mat in bpy.data.materials:
     if not _mat_nodes_ok(mat):
         continue
@@ -1159,9 +1197,12 @@ for mat in bpy.data.materials:
         for _lk in list(bsdf.inputs['Alpha'].links):
             _src_sock = _lk.from_socket
             _src_img = getattr(_lk.from_node, 'image', None)
-            _min_a, _mean_a = _img_alpha_stats(_src_img)
             if not _is_char_dir:
                 if _gm is not None:
+                    if not (_gm['alpha_clip'] or _gm['blend']):
+                        nt.links.remove(_lk)
+                        continue
+                    _min_a, _mean_a = _img_alpha_stats(_src_img)
                     if _gm['alpha_clip'] and _min_a < 0.98:
                         nt.links.remove(_lk)
                         _wire_alpha_clip(nt, _src_sock, bsdf, _gm['cutoff'])
@@ -1183,21 +1224,29 @@ for mat in bpy.data.materials:
                         mat.use_backface_culling = False
                     else:
                         nt.links.remove(_lk)
-                elif _fbx_clip_cutoff is not None and _min_a < 0.98:
-                    nt.links.remove(_lk)
-                    _wire_alpha_clip(nt, _src_sock, bsdf, _fbx_clip_cutoff)
-                    if hasattr(mat, 'blend_method'):
-                        mat.blend_method = 'CLIP'
-                    if hasattr(mat, 'alpha_threshold'):
-                        mat.alpha_threshold = _fbx_clip_cutoff
-                    mat.use_backface_culling = False
-                elif _fbx_is_blend and _min_a < 0.98:
-                    if hasattr(mat, 'blend_method'):
-                        mat.blend_method = 'BLEND'
-                    mat.use_backface_culling = False
+                elif _fbx_clip_cutoff is not None or _fbx_is_blend:
+                    _min_a, _mean_a = _img_alpha_stats(_src_img)
+                    if _fbx_clip_cutoff is not None and _min_a < 0.98:
+                        nt.links.remove(_lk)
+                        _wire_alpha_clip(nt, _src_sock, bsdf, _fbx_clip_cutoff)
+                        if hasattr(mat, 'blend_method'):
+                            mat.blend_method = 'CLIP'
+                        if hasattr(mat, 'alpha_threshold'):
+                            mat.alpha_threshold = _fbx_clip_cutoff
+                        mat.use_backface_culling = False
+                    elif _fbx_is_blend and _min_a < 0.98:
+                        if hasattr(mat, 'blend_method'):
+                            mat.blend_method = 'BLEND'
+                        mat.use_backface_culling = False
+                    else:
+                        nt.links.remove(_lk)
                 else:
                     nt.links.remove(_lk)
             elif _gm is not None:
+                if not (_gm['alpha_clip'] or _gm['blend']):
+                    nt.links.remove(_lk)
+                    continue
+                _min_a, _mean_a = _img_alpha_stats(_src_img)
                 if _gm['alpha_clip'] and _min_a < 0.98:
                     if hasattr(mat, 'blend_method'):
                         mat.blend_method = 'CLIP'
@@ -1208,13 +1257,17 @@ for mat in bpy.data.materials:
                         mat.blend_method = 'BLEND'
                 else:
                     nt.links.remove(_lk)
-            elif is_trans_m and _min_a < 0.98:
-                pass
-            elif is_cutout_m and _min_a < 0.25 and _mean_a < 0.96:
-                if hasattr(mat, 'blend_method'):
-                    mat.blend_method = 'CLIP'
-                if hasattr(mat, 'alpha_threshold'):
-                    mat.alpha_threshold = 0.45
+            elif is_trans_m or is_cutout_m:
+                _min_a, _mean_a = _img_alpha_stats(_src_img)
+                if is_trans_m and _min_a < 0.98:
+                    pass
+                elif is_cutout_m and _min_a < 0.25 and _mean_a < 0.96:
+                    if hasattr(mat, 'blend_method'):
+                        mat.blend_method = 'CLIP'
+                    if hasattr(mat, 'alpha_threshold'):
+                        mat.alpha_threshold = 0.45
+                else:
+                    nt.links.remove(_lk)
             else:
                 nt.links.remove(_lk)
         if _fbx_clip_cutoff is not None or _fbx_is_blend:
@@ -1799,7 +1852,9 @@ if _is_char_dir:
                 _gltf_kw['export_nla_strips'] = True
     except Exception:
         pass
+print(f'Exporting GLB ({len(bpy.data.objects)} objects, {len(bpy.data.materials)} materials, {len(bpy.data.images)} images) -> {os.path.basename(_out_glb)}...', flush=True)
 bpy.ops.export_scene.gltf(**_gltf_kw)
+print(f'Exported GLB -> {os.path.basename(_out_glb)}', flush=True)
 
 # Convert master armature bone orientations to clean Blender limb-aligned orientations + conjugate Actions & save .blend
 if _save_blend:
