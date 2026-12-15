@@ -14,6 +14,7 @@ from typing import Callable
 
 from . import config as cfg
 from . import indexer
+from . import rust_bridge
 
 LogCb = Callable[[str], None]
 
@@ -1423,7 +1424,7 @@ def export_vfx_batch(
     log_cb: LogCb | None = None,
 ) -> dict[str, Path]:
     """Export one or more `Eff_*` prefabs into `<out_root>/Effects/<name>/vfx_bundle.json`."""
-    if not eff_names or not cfg.can_run_cli():
+    if not eff_names or not (rust_bridge.is_rust_accelerator_available() or cfg.can_run_cli()):
         return {}
     root = game_root or cfg.GAME_ROOT
     if not root:
@@ -1466,20 +1467,30 @@ def export_vfx_batch(
                 continue
             rdir = tmp / "raw" / sanitize_name(nm)
             rdir.mkdir(parents=True, exist_ok=True)
-            env_cab = cfg.build_cli_env({"AS_CAB_FILTER": rec["cab"]} if rec["cab"] else None)
-            cmd = cfg.build_cli_cmd([
-                cfg.to_cli_path(blk_p),
-                cfg.to_cli_path(rdir),
-                "--game", "ZZZ",
-                "--types", "GameObject", "Transform", "ParticleSystem", "ParticleSystemRenderer", "MeshRenderer", "MeshFilter",
-                "--group_assets", "ByType",
-                "--export_type", "Raw",
-            ])
-            subprocess.run(
-                cmd, cwd=str(cfg.CLI_DIR), env=env_cab,
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
-                **cfg.subprocess_no_window_kwargs(),
+            raw_types = ["GameObject", "Transform", "ParticleSystem", "ParticleSystemRenderer", "MeshRenderer", "MeshFilter"]
+            rust_rc = rust_bridge.export_blks_fast(
+                [blk_p],
+                rdir,
+                types=raw_types,
+                export_mode="Raw",
+                cab_filter=rec["cab"] or "",
+                group_assets="ByType",
             )
+            if rust_rc != 0 and cfg.can_run_cli():
+                env_cab = cfg.build_cli_env({"AS_CAB_FILTER": rec["cab"]} if rec["cab"] else None)
+                cmd = cfg.build_cli_cmd([
+                    cfg.to_cli_path(blk_p),
+                    cfg.to_cli_path(rdir),
+                    "--game", "ZZZ",
+                    "--types", *raw_types,
+                    "--group_assets", "ByType",
+                    "--export_type", "Raw",
+                ])
+                subprocess.run(
+                    cmd, cwd=str(cfg.CLI_DIR), env=env_cab,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
+                    **cfg.subprocess_no_window_kwargs(),
+                )
             raw_by_name[nm] = rdir
             if graph is not None and rec.get("key"):
                 blks_h, bh_h = collect_dep_bundles_hops(graph, path_hashes=[rec["key"]], hops=2)
@@ -1497,26 +1508,41 @@ def export_vfx_batch(
         valid_blks = [p for p in blk_paths if p is not None]
         if valid_blks:
             _emit(log_cb, f"Extracting VFX dependencies for {len(raw_by_name)} effect(s) from {len(valid_blks)} blk(s)...")
-            blklist = tmp / "vfx_deps.blklist"
-            blklist.write_text("\n".join(cfg.to_cli_path(p) for p in valid_blks), encoding="utf-8")
-            extra_env = dict(env_base)
+            hfile: Path | None = None
             if dep_bhashes_all:
                 hfile = tmp / "vfx_hashes.txt"
                 hfile.write_text("\n".join(sorted(dep_bhashes_all)), encoding="utf-8")
-                extra_env["AS_CONTAINER_HASH_FILE"] = cfg.to_cli_path(hfile)
-            cmd_dep = cfg.build_cli_cmd([
-                cfg.to_cli_path(blklist),
-                cfg.to_cli_path(shared_dep_dir),
-                "--game", "ZZZ",
-                "--types", "Material", "Texture2D", "Mesh", "AnimationClip",
-                "--group_assets", "ByType",
-                "--export_type", "Convert",
-            ])
-            subprocess.run(
-                cmd_dep, cwd=str(cfg.CLI_DIR), env=extra_env,
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240,
-                **cfg.subprocess_no_window_kwargs(),
+            dep_types = ["Material", "Texture2D", "Mesh", "AnimationClip"]
+            rust_rc = rust_bridge.export_blks_fast(
+                valid_blks,
+                shared_dep_dir,
+                types=dep_types,
+                export_mode="Convert",
+                container_hash_file=hfile,
+                group_assets="ByType",
+                mesh_format="obj",
+                log_cb=log_cb,
+                timeout=240,
             )
+            if rust_rc != 0 and cfg.can_run_cli():
+                blklist = tmp / "vfx_deps.blklist"
+                blklist.write_text("\n".join(cfg.to_cli_path(p) for p in valid_blks), encoding="utf-8")
+                extra_env = dict(env_base)
+                if hfile is not None:
+                    extra_env["AS_CONTAINER_HASH_FILE"] = cfg.to_cli_path(hfile)
+                cmd_dep = cfg.build_cli_cmd([
+                    cfg.to_cli_path(blklist),
+                    cfg.to_cli_path(shared_dep_dir),
+                    "--game", "ZZZ",
+                    "--types", *dep_types,
+                    "--group_assets", "ByType",
+                    "--export_type", "Convert",
+                ])
+                subprocess.run(
+                    cmd_dep, cwd=str(cfg.CLI_DIR), env=extra_env,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240,
+                    **cfg.subprocess_no_window_kwargs(),
+                )
 
         # 3. Map each bundle hash to its own asset names & pre-parse shared Material JSONs once
         bh_to_names = _map_bhashes_to_asset_names(graph, dep_bhashes_all) if dep_bhashes_all else {}
@@ -1570,7 +1596,7 @@ def export_character_effects(
     log_cb: LogCb | None = None,
 ) -> Path | None:
     """Extract `AnimatorEventPattern_*_Effect` triggers + referenced `Eff_*` VFX bundles for a character."""
-    if not cfg.can_run_cli():
+    if not (rust_bridge.is_rust_accelerator_available() or cfg.can_run_cli()):
         return None
     root = Path(game_root) if game_root else cfg.GAME_ROOT
     if not root:
@@ -1594,21 +1620,31 @@ def export_character_effects(
                 continue
             od = tmp / sanitize_name(pat["name"])
             od.mkdir(parents=True, exist_ok=True)
-            env = cfg.build_cli_env({"AS_CAB_FILTER": pat["cab"]} if pat.get("cab") else None)
-            cmd = cfg.build_cli_cmd([
-                cfg.to_cli_path(blk_p),
-                cfg.to_cli_path(od),
-                "--game", "ZZZ",
-                "--types", "MonoBehaviour",
-                "--names", pat["name"],
-                "--group_assets", "ByType",
-                "--export_type", "Raw",
-            ])
-            subprocess.run(
-                cmd, cwd=str(cfg.CLI_DIR), env=env,
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
-                **cfg.subprocess_no_window_kwargs(),
+            rust_rc = rust_bridge.export_blks_fast(
+                [blk_p],
+                od,
+                types=["MonoBehaviour"],
+                export_mode="Raw",
+                name_filter=pat["name"],
+                cab_filter=pat.get("cab") or "",
+                group_assets="ByType",
             )
+            if rust_rc != 0 and cfg.can_run_cli():
+                env = cfg.build_cli_env({"AS_CAB_FILTER": pat["cab"]} if pat.get("cab") else None)
+                cmd = cfg.build_cli_cmd([
+                    cfg.to_cli_path(blk_p),
+                    cfg.to_cli_path(od),
+                    "--game", "ZZZ",
+                    "--types", "MonoBehaviour",
+                    "--names", pat["name"],
+                    "--group_assets", "ByType",
+                    "--export_type", "Raw",
+                ])
+                subprocess.run(
+                    cmd, cwd=str(cfg.CLI_DIR), env=env,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
+                    **cfg.subprocess_no_window_kwargs(),
+                )
             for dat in od.rglob("*.dat"):
                 parsed = parse_animator_event_pattern_raw(dat.read_bytes())
                 for st, trigs in parsed.items():
@@ -1658,7 +1694,7 @@ def export_scene_effects(
     log_cb: LogCb | None = None,
 ) -> Path | None:
     """Extract `Eff_*` ambient/prop VFX prefabs matching a map/stage and write `scene_effects.json`."""
-    if not cfg.can_run_cli():
+    if not (rust_bridge.is_rust_accelerator_available() or cfg.can_run_cli()):
         return None
     root = Path(game_root) if game_root else cfg.GAME_ROOT
     if not root:

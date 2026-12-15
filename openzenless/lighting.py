@@ -9,6 +9,7 @@ from pathlib import Path
 import struct
 
 from . import config as cfg
+from . import rust_bridge
 from . import vfx
 from .indexer import load_oz_map_index
 
@@ -285,7 +286,7 @@ def extract_map_lights(
     log_cb=None,
 ) -> Path | None:
     """Extract Unity `Light` & `RenderSettings` from map `.blk`s into `<map_dir>/scene_lights.json`."""
-    if not cfg.can_run_cli():
+    if not (rust_bridge.is_rust_accelerator_available() or cfg.can_run_cli()):
         return None
     root = Path(game_root) if game_root else cfg.GAME_ROOT
     if not root:
@@ -343,6 +344,18 @@ def extract_map_lights(
         return None
 
     _emit(log_cb, f"Extracting map lights for {map_name} across {len(targets)} scene source(s)...")
+    rust_out = rust_bridge.extract_map_lights_fast(
+        map_name,
+        [(bp, cab) for bp, cab, _ in targets],
+        Path(map_dir) / "scene_lights.json",
+        max_lights=max_lights,
+        log_cb=log_cb,
+    )
+    if rust_out is not None:
+        return rust_out
+    if not cfg.can_run_cli():
+        return None
+
     dir_lights: list[dict] = []
     local_lights: list[dict] = []
     render_settings_list: list[dict] = []

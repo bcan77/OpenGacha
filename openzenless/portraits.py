@@ -14,6 +14,7 @@ import urllib.request
 from pathlib import Path
 
 from . import config as cfg
+from . import rust_bridge
 
 ENKA_AVATARS_URL = "https://raw.githubusercontent.com/EnkaNetwork/API-docs/master/store/zzz/avatars.json"
 ENKA_WEAPONS_URL = "https://raw.githubusercontent.com/EnkaNetwork/API-docs/master/store/zzz/weapons.json"
@@ -534,7 +535,7 @@ class PortraitStore:
         }
         missing = {nm for nm in targets if not (self.local_dir / f"{nm}.png").is_file()}
         extracted: dict[str, Path] = {}
-        if not missing or not root or not cfg.can_run_cli():
+        if not missing or not root or not (rust_bridge.is_rust_accelerator_available() or cfg.can_run_cli()):
             return extracted
 
         records_file = cfg.CACHE_DIR / "asset_map" / "oz_index_records.jsonl"
@@ -574,19 +575,26 @@ class PortraitStore:
             for blk_path, wanted in sorted(blk_to_icons.items()):
                 sub_out = tmp_dir / blk_path.stem
                 sub_out.mkdir(parents=True, exist_ok=True)
-                cmd = cfg.build_cli_cmd([
-                    cfg.to_cli_path(blk_path),
-                    cfg.to_cli_path(sub_out),
-                    "--game", "ZZZ",
-                    "--types", "Texture2D",
-                ])
-                subprocess.run(
-                    cmd,
-                    cwd=str(cfg.CLI_DIR),
-                    env=cfg.build_cli_env(),
-                    capture_output=True,
-                    **cfg.subprocess_no_window_kwargs(),
+                rust_rc = rust_bridge.export_blks_fast(
+                    [blk_path],
+                    sub_out,
+                    types=["Texture2D"],
+                    export_mode="Convert",
                 )
+                if rust_rc != 0 and cfg.can_run_cli():
+                    cmd = cfg.build_cli_cmd([
+                        cfg.to_cli_path(blk_path),
+                        cfg.to_cli_path(sub_out),
+                        "--game", "ZZZ",
+                        "--types", "Texture2D",
+                    ])
+                    subprocess.run(
+                        cmd,
+                        cwd=str(cfg.CLI_DIR),
+                        env=cfg.build_cli_env(),
+                        capture_output=True,
+                        **cfg.subprocess_no_window_kwargs(),
+                    )
                 for png in sub_out.rglob("*.png"):
                     if png.stem in wanted and png.is_file() and png.stat().st_size > 64:
                         dest = self.local_dir / f"{png.stem}.png"

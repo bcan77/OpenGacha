@@ -106,6 +106,27 @@ def run_streaming_cmd(cmd: list[str], cwd: Path | None = None, env: dict | None 
             _ACTIVE_PROCS.discard(proc)
 
 
+def _can_use_rust_export(
+    types: list[str],
+    export_mode: str,
+    *,
+    diffuse_only: bool = False,
+    skip_proxies: bool = False,
+    stage_tokens: str = "",
+    extra_cabs: str = "",
+    skip_animations: bool = False,
+) -> bool:
+    if diffuse_only or skip_proxies or stage_tokens or extra_cabs or skip_animations:
+        return False
+    mode = (export_mode or "Convert").strip().lower()
+    if mode in ("raw", "json"):
+        return bool(types)
+    if mode == "convert":
+        clean = {t.strip() for t in (types or ()) if t and t.strip()}
+        return bool(clean) and clean <= rust_bridge.RUST_NATIVE_CONVERT_TYPES
+    return False
+
+
 def export_blk_asset_types(
     source_path: Path,
     out_dir: Path,
@@ -126,6 +147,37 @@ def export_blk_asset_types(
 ) -> int:
     if not source_path.exists():
         raise FileNotFoundError(f"Source path not found: {source_path}")
+    if _can_use_rust_export(
+        types,
+        export_mode,
+        diffuse_only=diffuse_only,
+        skip_proxies=skip_proxies,
+        stage_tokens=stage_tokens,
+        extra_cabs=extra_cabs,
+        skip_animations=skip_animations,
+    ) and rust_bridge.is_rust_accelerator_available():
+        if source_path.suffix.lower() == ".blklist":
+            blk_list = [
+                Path(ln.strip())
+                for ln in source_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if ln.strip() and Path(ln.strip()).is_file()
+            ]
+        else:
+            blk_list = [source_path]
+        if blk_list:
+            rust_rc = rust_bridge.export_blks_fast(
+                blk_list,
+                out_dir,
+                types=types,
+                export_mode=export_mode,
+                name_filter=name_filter,
+                container_hash_file=container_hash_file,
+                cab_filter=cab_filter,
+                group_assets=group_assets,
+                log_cb=log_cb,
+            )
+            if rust_rc == 0:
+                return 0
     if export_mode == "Raw" and not cfg.CLI_EXE.exists():
         out_dir.mkdir(parents=True, exist_ok=True)
         blks = [source_path] if source_path.is_file() else sorted(source_path.rglob("*.blk"))
@@ -239,6 +291,28 @@ def export_blks_batch(
 ) -> int:
     if not blk_paths:
         return 0
+    if _can_use_rust_export(
+        types,
+        export_mode,
+        diffuse_only=diffuse_only,
+        skip_proxies=skip_proxies,
+        stage_tokens=stage_tokens,
+        extra_cabs=extra_cabs,
+        skip_animations=skip_animations,
+    ) and rust_bridge.is_rust_accelerator_available():
+        rust_rc = rust_bridge.export_blks_fast(
+            blk_paths,
+            out_dir,
+            types=types,
+            export_mode=export_mode,
+            name_filter=name_filter,
+            container_hash_file=container_hash_file,
+            cab_filter=cab_filter,
+            group_assets=group_assets,
+            log_cb=log_cb,
+        )
+        if rust_rc == 0:
+            return 0
     cab_active = _zzz_cab_map_exists() if use_cab_map is None else (use_cab_map and _zzz_cab_map_exists())
     map_op = "CABMap" if cab_active else ""
     map_name = "ZZZ" if cab_active else ""
@@ -2236,6 +2310,12 @@ def _resolve_wem_dest(
 def _decode_wav_jobs(wav_jobs: list[tuple[Path, Path]]) -> None:
     if not wav_jobs:
         return
+    if rust_bridge.is_rust_accelerator_available():
+        rust_bridge.decode_wem_batch_fast(wav_jobs, delete_wem=True)
+    remaining = [(s, d) for s, d in wav_jobs if not d.is_file() and s.is_file()]
+    if not remaining or not cfg.VGMSTREAM_CLI.is_file():
+        return
+
     def _decode_one(job: tuple[Path, Path]):
         w_src, w_dst = job
         proc = subprocess.run(
@@ -2247,20 +2327,23 @@ def _decode_wav_jobs(wav_jobs: list[tuple[Path, Path]]) -> None:
         if proc.returncode == 0 and w_dst.is_file():
             w_src.unlink(missing_ok=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=cfg.adaptive_worker_count("audio", max_workers=12)) as pool:
-        list(pool.map(_decode_one, wav_jobs))
+        list(pool.map(_decode_one, remaining))
 
 
 def _ensure_audio_tools(need_map: bool, decode_wav: bool, log_cb=None, game_root: Path | None = None) -> bool:
     """Build native OpenZenless Audio Map and install `vgmstream-cli` when needed."""
+    has_rust = rust_bridge.is_rust_accelerator_available()
     if need_map and not cfg.AUDIO_MAP_FILE.is_file():
         try:
             from . import audio_map
 
-            if cfg.can_run_cli() and audio_map.find_voicedata_blks(game_root or cfg.GAME_ROOT):
+            if (has_rust or cfg.can_run_cli()) and audio_map.find_voicedata_blks(game_root or cfg.GAME_ROOT):
                 _emit(log_cb, f"Building native OpenZenless Audio Map -> {cfg.AUDIO_MAP_FILE.name}...")
                 audio_map.build_audio_map(game_root=game_root or cfg.GAME_ROOT, out_path=cfg.AUDIO_MAP_FILE, log_cb=log_cb)
         except Exception as exc:
             _emit(log_cb, f"[WARN] Native audio map build note: {exc}")
+    if decode_wav and has_rust:
+        return True
     if decode_wav and not cfg.VGMSTREAM_CLI.is_file():
         try:
             from . import tools
@@ -2509,23 +2592,29 @@ def export_audio_entries(
 
 
 def _decode_wem_bytes_to_wav(raw_wem: bytes, cache_key: str) -> Path:
-    """Decode raw WEM bytes to a cached `.wav` path via `vgmstream-cli`."""
+    """Decode raw WEM bytes to a cached `.wav` path via Rust native decode or `vgmstream-cli`."""
     safe_key = re.sub(r"[^A-Za-z0-9._-]+", "_", str(cache_key or "clip")).strip("._") or "clip"
     preview_dir = cfg.CACHE_DIR / "audio_preview"
     preview_dir.mkdir(parents=True, exist_ok=True)
     wav_path = preview_dir / f"{safe_key}.wav"
     if wav_path.is_file() and wav_path.stat().st_size > 44:
         return wav_path
-
-    if not _ensure_audio_tools(False, True):
-        raise RuntimeError(
-            "vgmstream-cli is not installed (Tools & Dependencies -> Install vgmstream)."
-        )
     if not raw_wem:
         raise ValueError("Empty audio payload")
 
     wem_path = preview_dir / f"{safe_key}.wem"
     wem_path.write_bytes(raw_wem)
+    if rust_bridge.decode_wem_to_wav_fast(wem_path, wav_path, delete_wem=True):
+        return wav_path
+
+    if not _ensure_audio_tools(False, True) or not cfg.VGMSTREAM_CLI.is_file():
+        wem_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            "vgmstream-cli is not installed (Tools & Dependencies -> Install vgmstream)."
+        )
+
+    if not wem_path.is_file():
+        wem_path.write_bytes(raw_wem)
     proc = subprocess.run(
         [str(cfg.VGMSTREAM_CLI), "-o", str(wav_path), str(wem_path)],
         capture_output=True,

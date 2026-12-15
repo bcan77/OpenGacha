@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -10,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import __version__, audio_map, catalog, cdn_downloader, config as cfg, diff, error_reporting, portraits, telemetry, updater, vfx
+from . import __version__, audio_map, catalog, cdn_downloader, config as cfg, diff, error_reporting, portraits, rust_bridge, telemetry, updater, vfx
 from .task_queue import TaskQueueEngine
 from .adb_import import (
     adb_connect_wireless,
@@ -709,38 +710,66 @@ def launch_gui(root_path: Path):
 
         def run(self):
             try:
-                if not cfg.can_run_cli():
-                    self.failed.emit("AnimeStudio.CLI.exe or Wine runtime is not available.")
+                has_rust = (
+                    self.asset_type in rust_bridge.RUST_NATIVE_CONVERT_TYPES
+                    and rust_bridge.is_rust_accelerator_available()
+                )
+                if not (has_rust or cfg.can_run_cli()):
+                    self.failed.emit("AnimeStudio.CLI.exe / Wine / openzenless-rs runtime is not available.")
                     return
                 out_dir = cfg.CACHE_DIR / "blk_convert" / self.blk_path.stem / self.asset_type
                 out_dir.mkdir(parents=True, exist_ok=True)
-                for ext in (".png", ".tga", ".fbx", ".wav", ".ogg", ".txt", ".bytes"):
+                for ext in (".png", ".tga", ".fbx", ".glb", ".obj", ".anim", ".ttf", ".otf", ".json", ".wav", ".ogg", ".txt", ".bytes"):
                     cand = list(out_dir.rglob(f"{self.asset_name}{ext}"))
                     if cand:
                         self.finished_ok.emit(str(cand[0]), "cached")
                         return
-                env = cfg.build_cli_env()
-                cmd = cfg.build_cli_cmd([
-                    cfg.to_cli_path(self.blk_path),
-                    cfg.to_cli_path(out_dir),
-                    "--game", "ZZZ",
-                    "--types", self.asset_type,
-                    "--names", self.asset_name,
-                    "--group_assets", "ByType",
-                    "--export_type", "Convert",
-                ])
-                proc = subprocess.run(
-                    cmd, cwd=cfg.CLI_DIR, env=env, capture_output=True, text=True,
-                    encoding="utf-8", errors="replace", timeout=180,
-                    **cfg.subprocess_no_window_kwargs(),
-                )
+
+                proc_out = ""
+                rc_val = -1
+                if has_rust:
+                    rust_logs: list[str] = []
+                    rust_rc = rust_bridge.export_blks_fast(
+                        [self.blk_path],
+                        out_dir,
+                        types=[self.asset_type],
+                        export_mode="Convert",
+                        name_filter=re.escape(self.asset_name),
+                        group_assets="ByType",
+                        log_cb=rust_logs.append,
+                    )
+                    if rust_rc is not None:
+                        rc_val = rust_rc
+                        proc_out = "\n".join(rust_logs)
+
                 files = [p for p in out_dir.rglob("*") if p.is_file() and self.asset_name.lower() in p.stem.lower()]
                 if not files:
                     files = [p for p in out_dir.rglob("*") if p.is_file()]
+                if not files and cfg.can_run_cli():
+                    env = cfg.build_cli_env()
+                    cmd = cfg.build_cli_cmd([
+                        cfg.to_cli_path(self.blk_path),
+                        cfg.to_cli_path(out_dir),
+                        "--game", "ZZZ",
+                        "--types", self.asset_type,
+                        "--names", self.asset_name,
+                        "--group_assets", "ByType",
+                        "--export_type", "Convert",
+                    ])
+                    proc = subprocess.run(
+                        cmd, cwd=cfg.CLI_DIR, env=env, capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", timeout=180,
+                        **cfg.subprocess_no_window_kwargs(),
+                    )
+                    rc_val = proc.returncode
+                    proc_out = proc.stdout
+                    files = [p for p in out_dir.rglob("*") if p.is_file() and self.asset_name.lower() in p.stem.lower()]
+                    if not files:
+                        files = [p for p in out_dir.rglob("*") if p.is_file()]
                 if not files:
-                    self.failed.emit(f"No converted output (rc={proc.returncode}):\n{proc.stdout[-800:]}")
+                    self.failed.emit(f"No converted output (rc={rc_val}):\n{proc_out[-800:]}")
                     return
-                self.finished_ok.emit(str(files[0]), proc.stdout[-800:])
+                self.finished_ok.emit(str(files[0]), proc_out[-800:])
             except Exception as exc:
                 self.failed.emit(str(exc))
 
@@ -970,8 +999,8 @@ def launch_gui(root_path: Path):
 
             self.chk_wwise_map = QCheckBox("Auto-name && Organize Voices (OpenZenless Audio Map)")
             self.chk_wwise_map.setChecked(True)
-            self.chk_wav = QCheckBox("Decode .wem -> .wav (vgmstream-cli)")
-            self.chk_wav.setChecked(cfg.VGMSTREAM_CLI.is_file())
+            self.chk_wav = QCheckBox("Decode .wem -> .wav (Rust native / vgmstream)")
+            self.chk_wav.setChecked(rust_bridge.is_rust_accelerator_available() or cfg.VGMSTREAM_CLI.is_file())
 
             self.chk_inc_chars = QCheckBox("Include Characters")
             self.chk_inc_chars.setChecked(True)
@@ -1033,13 +1062,15 @@ def launch_gui(root_path: Path):
         def _refresh_tool_status(self):
             cli_ok = cfg.CLI_EXE.is_file()
             rt_lbl = "Native" if cfg.is_windows() else ("OK" if cfg.find_wine() else "MISSING")
-            vgm_ok = cfg.VGMSTREAM_CLI.is_file()
+            rs_ok = rust_bridge.is_rust_accelerator_available()
+            vgm_ok = rs_ok or cfg.VGMSTREAM_CLI.is_file()
             adb_ok = find_adb() is not None
             bl_ok = cfg.find_blender() is not None
             self.tool_status_lbl.setText(
                 f"Tools — CLI: {'OK' if cli_ok else 'MISSING'} | "
                 f"Runtime: {rt_lbl} | "
-                f"vgmstream: {'OK' if vgm_ok else 'MISSING'} | "
+                f"Rust: {'OK' if rs_ok else 'No'} | "
+                f"Audio: {'Rust' if rs_ok else ('vgmstream OK' if vgm_ok else 'MISSING')} | "
                 f"ADB: {'OK' if adb_ok else 'Missing'} | "
                 f"Blender: {'OK' if bl_ok else 'No'}"
             )
@@ -6729,6 +6760,7 @@ def launch_gui(root_path: Path):
                     lambda cb: export_texture_section(item_id, blocks, self.game_root, out_dir, log_cb=cb),
                 )
             if cat == "audio":
+                can_wav = rust_bridge.is_rust_accelerator_available() or cfg.VGMSTREAM_CLI.is_file()
                 if r.get("subkind") == "voice_line":
                     rel_unix = str(r.get("rel_path") or item_id).replace("\\", "/").lstrip("/")
                     entries = [
@@ -6739,7 +6771,7 @@ def launch_gui(root_path: Path):
                         f"Extract Voice: {item_name}",
                         lambda cb: export_audio_entries(
                             entries, out_dir / "Audio",
-                            decode_wav=cfg.VGMSTREAM_CLI.is_file(), extract_bnk=False, log_cb=cb,
+                            decode_wav=can_wav, extract_bnk=False, log_cb=cb,
                         ),
                     )
                 if r.get("subkind") == "music_sfx":
@@ -6749,7 +6781,7 @@ def launch_gui(root_path: Path):
                         f"Extract Audio: {item_name}",
                         lambda cb: export_audio_entries(
                             entries, out_dir / "Audio",
-                            decode_wav=cfg.VGMSTREAM_CLI.is_file(), extract_bnk=False, log_cb=cb,
+                            decode_wav=can_wav, extract_bnk=False, log_cb=cb,
                         ),
                     )
                 if r.get("subkind") == "bnk_sfx":
@@ -6759,7 +6791,7 @@ def launch_gui(root_path: Path):
                         f"Extract SoundBank: {item_name}",
                         lambda cb: export_audio_entries(
                             entries, out_dir / "Audio",
-                            decode_wav=cfg.VGMSTREAM_CLI.is_file(), extract_bnk=extract_bnk, log_cb=cb,
+                            decode_wav=can_wav, extract_bnk=extract_bnk, log_cb=cb,
                         ),
                     )
                 if r.get("subkind") == "mapped_group":
@@ -6768,7 +6800,7 @@ def launch_gui(root_path: Path):
                         f"Extract Audio: {item_name}",
                         lambda cb: export_audio_entries(
                             entries, out_dir / "Audio",
-                            decode_wav=cfg.VGMSTREAM_CLI.is_file(), extract_bnk=extract_bnk, log_cb=cb,
+                            decode_wav=can_wav, extract_bnk=extract_bnk, log_cb=cb,
                         ),
                     )
                 pck_path = Path(r["path"])
@@ -6776,7 +6808,7 @@ def launch_gui(root_path: Path):
                     f"Unpack {item_name} (Audio Map)",
                     lambda cb: export_audio_pck(
                         pck_path, out_dir / "Audio",
-                        use_wwise_map=True, decode_wav=cfg.VGMSTREAM_CLI.is_file(),
+                        use_wwise_map=True, decode_wav=can_wav,
                         extract_bnk=extract_bnk, log_cb=cb, game_root=self.game_root,
                     ),
                 )
