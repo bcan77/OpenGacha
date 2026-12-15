@@ -1,4 +1,4 @@
-"""Modular PySide6 dialogs & preview panels for OpenZenless v1.4.0."""
+"""Modular PySide6 dialogs & preview panels for OpenZenless v1.5.0."""
 from __future__ import annotations
 
 import threading
@@ -106,7 +106,7 @@ def build_ui_panel_classes():
                 "<ul style='margin:4px 0 8px 18px;'>"
                 "<li><b>Anonymous Daily ID:</b> Daily-rotated SHA-256 hash of a random local UUID + UTC date "
                 "(rotates every 24h so days cannot be linked together).</li>"
-                "<li><b>App &amp; OS:</b> OpenZenless version (e.g. 1.4.0) and OS family (Windows / Linux / macOS).</li>"
+                "<li><b>App &amp; OS:</b> OpenZenless version (e.g. 1.5.0) and OS family (Windows / Linux / macOS).</li>"
                 "<li><b>Export Metrics:</b> Category name, elapsed milliseconds, and done/failed status.</li>"
                 "<li><b>Auto Crash Reports:</b> Exception type, sanitized stack trace (home folders redacted to <code>~/</code>), "
                 "and last 10 app breadcrumbs — no manual GitHub issue needed.</li>"
@@ -529,9 +529,15 @@ def build_ui_panel_classes():
             def _worker():
                 try:
                     paths = extract_preview_textures(blks, groot, cache_key, max_items=18, asset_filter=filt)
-                    self._sigs.done.emit(req_id, paths, "")
+                    try:
+                        self._sigs.done.emit(req_id, paths, "")
+                    except RuntimeError:
+                        pass
                 except Exception as exc:
-                    self._sigs.done.emit(req_id, [], str(exc))
+                    try:
+                        self._sigs.done.emit(req_id, [], str(exc))
+                    except RuntimeError:
+                        pass
 
             threading.Thread(target=_worker, daemon=True).start()
 
@@ -750,11 +756,21 @@ def build_ui_panel_classes():
             self.status_lbl.setText("Extracting/decoding TextMap (may take a moment if not cached)...")
 
             def _worker():
+                if self._closed:
+                    return
                 try:
                     kv = load_cached_textmap_entries(self.game_root, refresh=refresh)
-                    self._sigs.done.emit(req_id, kv, "")
+                    if not self._closed:
+                        try:
+                            self._sigs.done.emit(req_id, kv, "")
+                        except RuntimeError:
+                            pass
                 except Exception as exc:
-                    self._sigs.done.emit(req_id, {}, str(exc))
+                    if not self._closed:
+                        try:
+                            self._sigs.done.emit(req_id, {}, str(exc))
+                        except RuntimeError:
+                            pass
 
             threading.Thread(target=_worker, daemon=True).start()
 

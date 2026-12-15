@@ -125,6 +125,272 @@ def inspect_blk_sources(game_root: Path | None, blocks: list[str]) -> tuple[int,
     return found, len(uniq), total_bytes
 
 
+CATEGORY_ACCENTS: dict[str, str] = {
+    "characters": "#f59e0b",
+    "bangboo": "#fb923c",
+    "monsters": "#ef4444",
+    "npcs": "#22c55e",
+    "weapons": "#a855f7",
+    "props": "#fbbf24",
+    "maps": "#38bdf8",
+    "vfx": "#c084fc",
+    "media2d": "#e879f9",
+    "spine": "#f472b6",
+    "audio": "#2dd4bf",
+    "textmap": "#60a5fa",
+    "fonts": "#94a3b8",
+}
+
+
+def resolve_vector_icon_kind(cat: str, subkind: str = "", kind_key: str = "") -> str:
+    """Return the normalized vector glyph identifier for a catalog item or category."""
+    c = str(cat or "").strip().lower()
+    sk = str(subkind or "").strip().lower()
+    kk = str(kind_key or "").strip().lower()
+    if c == "maps":
+        return "maps"
+    if c == "characters":
+        return "characters"
+    if c == "bangboo":
+        return "bangboo"
+    if c == "monsters":
+        return "monsters"
+    if c == "npcs":
+        return "npcs"
+    if c == "weapons":
+        return "wengine" if kk == "wengine" else "weapons"
+    if c == "props":
+        return "props"
+    if c == "vfx":
+        return "vfx"
+    if c == "media2d":
+        return "spine" if sk == "spine" else "media2d"
+    if c == "spine":
+        return "spine"
+    if c == "audio":
+        return "voice" if sk == "voice_line" else "audio"
+    if c == "textmap":
+        return "textmap"
+    if c == "fonts":
+        return "fonts"
+    if c == "multi":
+        return "multi"
+    return "default"
+
+
+def render_vector_icon_pixmap(kind: str, size: int, accent: str = "#38bdf8", *, badge: bool = True):
+    """Render a crisp vector category/item icon onto a transparent QPixmap."""
+    from PySide6.QtCore import QPointF, QRectF, Qt
+    from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+
+    sz = max(12, int(size))
+    out = QPixmap(sz, sz)
+    out.fill(Qt.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.Antialiasing, True)
+
+    bg_c = QColor(accent)
+    if not bg_c.isValid():
+        bg_c = QColor("#38bdf8")
+
+    if badge:
+        backing = QColor("#111622")
+        p.setPen(Qt.NoPen)
+        p.setBrush(backing)
+        p.drawEllipse(QRectF(1.5, 1.5, sz - 3.0, sz - 3.0))
+
+        tint = QColor(bg_c)
+        tint.setAlpha(34)
+        ring_pen = QPen(bg_c, 1.75)
+        p.setPen(ring_pen)
+        p.setBrush(tint)
+        p.drawEllipse(QRectF(1.5, 1.5, sz - 3.0, sz - 3.0))
+
+        pad = sz * 0.22
+        inner = sz * 0.56
+        stroke_col = bg_c.lighter(135)
+    else:
+        pad = sz * 0.10
+        inner = sz * 0.80
+        stroke_col = bg_c.lighter(120)
+
+    p.save()
+    p.translate(pad, pad)
+    p.scale(inner / 24.0, inner / 24.0)
+    pen = QPen(stroke_col, 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+
+    if kind == "maps":
+        poly = QPolygonF([
+            QPointF(2.5, 6.2), QPointF(8.8, 3.2), QPointF(15.2, 6.2), QPointF(21.5, 3.2),
+            QPointF(21.5, 17.8), QPointF(15.2, 20.8), QPointF(8.8, 17.8), QPointF(2.5, 20.8),
+        ])
+        fill_c = QColor(stroke_col)
+        fill_c.setAlpha(28)
+        p.setBrush(fill_c)
+        p.drawPolygon(poly)
+        p.setBrush(Qt.NoBrush)
+        p.drawLine(QPointF(8.8, 3.2), QPointF(8.8, 17.8))
+        p.drawLine(QPointF(15.2, 6.2), QPointF(15.2, 20.8))
+    elif kind == "characters":
+        p.drawEllipse(QPointF(12.0, 8.0), 3.8, 3.8)
+        sh = QPainterPath()
+        sh.moveTo(4.5, 20.5)
+        sh.quadTo(12.0, 13.0, 19.5, 20.5)
+        p.drawPath(sh)
+    elif kind == "bangboo":
+        p.drawRoundedRect(QRectF(7.0, 2.5, 3.2, 6.6), 1.6, 1.6)
+        p.drawRoundedRect(QRectF(13.8, 2.5, 3.2, 6.6), 1.6, 1.6)
+        p.drawRoundedRect(QRectF(4.8, 8.8, 14.4, 12.2), 5.4, 5.4)
+        p.setBrush(stroke_col)
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(QPointF(9.5, 14.6), 1.25, 1.25)
+        p.drawEllipse(QPointF(14.5, 14.6), 1.25, 1.25)
+    elif kind == "monsters":
+        crest = QPolygonF([
+            QPointF(12.0, 2.5), QPointF(20.0, 6.4), QPointF(18.2, 15.6),
+            QPointF(12.0, 21.4), QPointF(5.8, 15.6), QPointF(4.0, 6.4),
+        ])
+        p.drawPolygon(crest)
+        p.drawLine(QPointF(7.6, 10.2), QPointF(10.6, 12.0))
+        p.drawLine(QPointF(16.4, 10.2), QPointF(13.4, 12.0))
+        p.drawLine(QPointF(9.2, 16.4), QPointF(14.8, 16.4))
+    elif kind == "npcs":
+        p.drawEllipse(QPointF(9.2, 8.2), 3.3, 3.3)
+        main_sh = QPainterPath()
+        main_sh.moveTo(3.0, 20.2)
+        main_sh.quadTo(9.2, 13.4, 15.4, 20.2)
+        p.drawPath(main_sh)
+        arc_head = QPainterPath()
+        arc_head.moveTo(15.6, 5.4)
+        arc_head.quadTo(18.6, 7.6, 15.6, 10.2)
+        p.drawPath(arc_head)
+        sub_sh = QPainterPath()
+        sub_sh.moveTo(17.2, 14.8)
+        sub_sh.quadTo(20.6, 16.6, 21.0, 20.0)
+        p.drawPath(sub_sh)
+    elif kind == "wengine":
+        p.drawEllipse(QPointF(12.0, 12.0), 8.2, 8.2)
+        p.drawEllipse(QPointF(12.0, 12.0), 3.0, 3.0)
+        p.drawLine(QPointF(4.0, 12.0), QPointF(8.8, 12.0))
+        p.drawLine(QPointF(15.2, 12.0), QPointF(20.0, 12.0))
+        p.drawLine(QPointF(12.0, 3.8), QPointF(12.0, 6.6))
+        p.drawLine(QPointF(12.0, 17.4), QPointF(12.0, 20.2))
+    elif kind == "weapons":
+        blade = QPolygonF([
+            QPointF(14.6, 17.2), QPointF(3.6, 6.2), QPointF(3.6, 3.6),
+            QPointF(6.2, 3.6), QPointF(17.2, 14.6),
+        ])
+        p.drawPolygon(blade)
+        p.drawLine(QPointF(12.4, 19.0), QPointF(19.0, 12.4))
+        p.drawLine(QPointF(16.0, 16.0), QPointF(20.4, 20.4))
+    elif kind == "props":
+        cube = QPolygonF([
+            QPointF(12.0, 2.5), QPointF(20.2, 7.2), QPointF(20.2, 16.8),
+            QPointF(12.0, 21.5), QPointF(3.8, 16.8), QPointF(3.8, 7.2),
+        ])
+        p.drawPolygon(cube)
+        p.drawLine(QPointF(12.0, 12.0), QPointF(3.8, 7.2))
+        p.drawLine(QPointF(12.0, 12.0), QPointF(20.2, 7.2))
+        p.drawLine(QPointF(12.0, 12.0), QPointF(12.0, 21.5))
+    elif kind == "vfx":
+        star = QPainterPath()
+        star.moveTo(10.8, 3.0)
+        star.quadTo(11.6, 10.8, 19.2, 11.8)
+        star.quadTo(11.6, 12.8, 10.8, 20.8)
+        star.quadTo(10.0, 12.8, 2.5, 11.8)
+        star.quadTo(10.0, 10.8, 10.8, 3.0)
+        p.drawPath(star)
+        p.drawLine(QPointF(18.6, 3.0), QPointF(18.6, 7.4))
+        p.drawLine(QPointF(16.4, 5.2), QPointF(20.8, 5.2))
+    elif kind == "media2d":
+        p.drawRoundedRect(QRectF(3.0, 4.0, 18.0, 16.0), 2.5, 2.5)
+        p.drawEllipse(QPointF(8.6, 9.2), 1.6, 1.6)
+        mtn = QPainterPath()
+        mtn.moveTo(4.2, 17.8)
+        mtn.lineTo(9.8, 12.2)
+        mtn.lineTo(13.6, 15.8)
+        mtn.lineTo(16.8, 13.0)
+        mtn.lineTo(20.2, 17.4)
+        p.drawPath(mtn)
+    elif kind == "spine":
+        p.drawLine(QPointF(7.2, 16.6), QPointF(10.6, 12.8))
+        p.drawLine(QPointF(13.4, 10.2), QPointF(16.8, 7.0))
+        p.drawLine(QPointF(13.4, 12.8), QPointF(16.8, 16.0))
+        p.drawEllipse(QPointF(5.8, 18.0), 2.1, 2.1)
+        p.drawEllipse(QPointF(12.0, 11.5), 2.1, 2.1)
+        p.drawEllipse(QPointF(18.2, 5.6), 2.0, 2.0)
+        p.drawEllipse(QPointF(18.2, 17.4), 1.9, 1.9)
+    elif kind == "voice":
+        p.drawRoundedRect(QRectF(9.0, 3.0, 6.0, 9.6), 3.0, 3.0)
+        cradle = QPainterPath()
+        cradle.moveTo(6.0, 10.6)
+        cradle.arcTo(QRectF(6.0, 6.0, 12.0, 10.0), 180.0, 180.0)
+        p.drawPath(cradle)
+        p.drawLine(QPointF(12.0, 16.0), QPointF(12.0, 20.4))
+        p.drawLine(QPointF(8.4, 20.4), QPointF(15.6, 20.4))
+    elif kind == "audio":
+        for bx, top_y, bot_y in (
+            (4.0, 10.0, 14.0),
+            (8.0, 6.2, 17.8),
+            (12.0, 3.4, 20.6),
+            (16.0, 7.0, 17.0),
+            (20.0, 10.0, 14.0),
+        ):
+            p.drawLine(QPointF(bx, top_y), QPointF(bx, bot_y))
+    elif kind == "textmap":
+        bub = QPainterPath()
+        bub.moveTo(5.5, 4.0)
+        bub.lineTo(18.5, 4.0)
+        bub.quadTo(21.0, 4.0, 21.0, 6.5)
+        bub.lineTo(21.0, 14.5)
+        bub.quadTo(21.0, 17.0, 18.5, 17.0)
+        bub.lineTo(9.5, 17.0)
+        bub.lineTo(5.2, 20.6)
+        bub.lineTo(6.2, 17.0)
+        bub.lineTo(5.5, 17.0)
+        bub.quadTo(3.0, 17.0, 3.0, 14.5)
+        bub.lineTo(3.0, 6.5)
+        bub.quadTo(3.0, 4.0, 5.5, 4.0)
+        p.drawPath(bub)
+        p.drawLine(QPointF(7.0, 9.2), QPointF(17.0, 9.2))
+        p.drawLine(QPointF(7.0, 12.8), QPointF(14.0, 12.8))
+    elif kind == "fonts":
+        doc = QPolygonF([
+            QPointF(5.5, 2.5), QPointF(14.5, 2.5), QPointF(18.8, 6.8),
+            QPointF(18.8, 21.5), QPointF(5.5, 21.5),
+        ])
+        p.drawPolygon(doc)
+        p.drawLine(QPointF(14.2, 2.5), QPointF(14.2, 7.0))
+        p.drawLine(QPointF(14.2, 7.0), QPointF(18.8, 7.0))
+        p.drawLine(QPointF(8.6, 11.4), QPointF(15.6, 11.4))
+        p.drawLine(QPointF(8.6, 14.8), QPointF(15.6, 14.8))
+        p.drawLine(QPointF(8.6, 18.2), QPointF(13.2, 18.2))
+    elif kind == "multi":
+        top = QPolygonF([
+            QPointF(12.0, 3.0), QPointF(20.5, 7.6), QPointF(12.0, 12.2), QPointF(3.5, 7.6),
+        ])
+        p.drawPolygon(top)
+        p.drawLine(QPointF(3.5, 12.2), QPointF(12.0, 16.8))
+        p.drawLine(QPointF(12.0, 16.8), QPointF(20.5, 12.2))
+        p.drawLine(QPointF(3.5, 16.6), QPointF(12.0, 21.2))
+        p.drawLine(QPointF(12.0, 21.2), QPointF(20.5, 16.6))
+    else:
+        outer = QPolygonF([
+            QPointF(12.0, 2.8), QPointF(21.2, 12.0), QPointF(12.0, 21.2), QPointF(2.8, 12.0),
+        ])
+        inner_d = QPolygonF([
+            QPointF(12.0, 7.6), QPointF(16.4, 12.0), QPointF(12.0, 16.4), QPointF(7.6, 12.0),
+        ])
+        p.drawPolygon(outer)
+        p.drawPolygon(inner_d)
+
+    p.restore()
+    p.end()
+    return out
+
+
 def launch_gui(root_path: Path):
     from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, QUrl, Signal
     from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QKeySequence, QPainter, QPainterPath, QPixmap, QShortcut
@@ -210,35 +476,6 @@ def launch_gui(root_path: Path):
         p.end()
         return out
 
-    def _make_fallback_avatar(label: str, size: int, accent: str = "#f59e0b") -> QPixmap:
-        words = [w for w in str(label or "?").replace("_", " ").replace("-", " ").split() if w and w[0].isalnum()]
-        if len(words) >= 2:
-            mono = (words[0][0] + words[1][0]).upper()
-        elif words:
-            mono = words[0][:2].upper()
-        else:
-            mono = "?"
-        out = QPixmap(size, size)
-        out.fill(Qt.transparent)
-        p = QPainter(out)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        bg_c = QColor(accent)
-        if not bg_c.isValid():
-            bg_c = QColor("#f59e0b")
-        dark_fill = QColor(bg_c)
-        dark_fill.setAlpha(42)
-        p.setBrush(dark_fill)
-        pen = p.pen()
-        pen.setColor(bg_c)
-        pen.setWidthF(1.75)
-        p.setPen(pen)
-        p.drawEllipse(2, 2, size - 4, size - 4)
-        p.setFont(QFont("Inter, Segoe UI, sans-serif", max(8, int(size * 0.34)), QFont.Bold))
-        p.setPen(bg_c.lighter(135))
-        p.drawText(out.rect(), Qt.AlignCenter, mono)
-        p.end()
-        return out
-
     def _badge_exported_pixmap(base: QPixmap) -> QPixmap:
         """Overlay a compact green checkmark circle onto an exported tree item's icon."""
         if base.isNull():
@@ -269,32 +506,6 @@ def launch_gui(root_path: Path):
         )
         p.end()
         return out
-
-    def _make_exported_check_icon(size: int = 18) -> QIcon:
-        """Standalone green checkmark icon for exported rows without a portrait."""
-        out = QPixmap(size, size)
-        out.fill(Qt.transparent)
-        p = QPainter(out)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.setPen(QColor("#14532d"))
-        p.setBrush(QColor("#22c55e"))
-        p.drawEllipse(1, 1, size - 2, size - 2)
-        pen = p.pen()
-        pen.setColor(QColor("#ffffff"))
-        pen.setWidthF(max(1.6, size * 0.14))
-        pen.setCapStyle(Qt.RoundCap)
-        pen.setJoinStyle(Qt.RoundJoin)
-        p.setPen(pen)
-        p.drawLine(
-            int(round(size * 0.25)), int(round(size * 0.54)),
-            int(round(size * 0.44)), int(round(size * 0.72)),
-        )
-        p.drawLine(
-            int(round(size * 0.44)), int(round(size * 0.72)),
-            int(round(size * 0.76)), int(round(size * 0.30)),
-        )
-        p.end()
-        return QIcon(out)
 
     DARK_QSS = """
     QMainWindow, QWidget, QDialog {
@@ -4122,6 +4333,7 @@ def launch_gui(root_path: Path):
             self.basic_cats = QListWidget()
             self.basic_cats.setMinimumWidth(185)
             self.basic_cats.setMaximumWidth(230)
+            self.basic_cats.setIconSize(QSize(18, 18))
             self.basic_cats.currentRowChanged.connect(self._on_basic_category_changed)
             page.addWidget(self.basic_cats)
 
@@ -4434,23 +4646,12 @@ def launch_gui(root_path: Path):
 
         def _resolve_item_visual(self, r: dict) -> dict:
             cat = r.get("cat", "")
-            accent_by_cat = {
-                "characters": "#f59e0b",
-                "bangboo": "#fb923c",
-                "monsters": "#ef4444",
-                "npcs": "#22c55e",
-                "weapons": "#a855f7",
-                "props": "#fbbf24",
-                "maps": "#38bdf8",
-                "media2d": "#e879f9",
-                "spine": "#f472b6",
-                "audio": "#2dd4bf",
-                "textmap": "#60a5fa",
-                "fonts": "#94a3b8",
-            }
+            subkind = str(r.get("subkind") or "")
+            kind_key = str(r.get("kind_key") or "")
             out = {
                 "url": "",
-                "accent": accent_by_cat.get(cat, "#94a3b8"),
+                "accent": CATEGORY_ACCENTS.get(cat, "#94a3b8"),
+                "icon_kind": resolve_vector_icon_kind(cat, subkind, kind_key),
                 "rank": "",
                 "rank_color": "#94a3b8",
                 "element": "",
@@ -4482,6 +4683,7 @@ def launch_gui(root_path: Path):
             return out
 
         def _pixmap_for_visual(self, vis: dict, label: str, size: int) -> tuple[QPixmap, str]:
+            _ = label
             url = vis.get("url", "")
             accent = vis.get("accent") or "#f59e0b"
             if url:
@@ -4495,9 +4697,10 @@ def launch_gui(root_path: Path):
                         circ = _make_circle_pixmap(raw, size, ring_color=accent)
                         self._pix_cache[ck] = circ
                         return circ, url
-            fb_k = (f"fb:{label[:12]}", size, accent)
+            icon_kind = str(vis.get("icon_kind") or "default")
+            fb_k = ("vec", icon_kind, size, accent)
             if fb_k not in self._pix_cache:
-                self._pix_cache[fb_k] = _make_fallback_avatar(label, size, accent=accent)
+                self._pix_cache[fb_k] = render_vector_icon_pixmap(icon_kind, size, accent=accent, badge=True)
             return self._pix_cache[fb_k], url
 
         def _toggle_basic_more_options(self, expanded: bool):
@@ -4513,14 +4716,18 @@ def launch_gui(root_path: Path):
             if row_d.get("is_folder") and not row_d.get("is_group_container"):
                 return QIcon(), ""
             is_exp = self._is_row_exported(row_d)
-            if row_d.get("cat") in ("characters", "weapons"):
-                pix, url = self._pixmap_for_visual(vis, row_d.get("name", "?"), size)
-                if is_exp:
-                    pix = _badge_exported_pixmap(pix)
-                return QIcon(pix), url
+            pix, url = self._pixmap_for_visual(vis, row_d.get("name", ""), size)
             if is_exp:
-                return _make_exported_check_icon(18), ""
-            return QIcon(), ""
+                if url:
+                    pix = _badge_exported_pixmap(pix)
+                else:
+                    icon_kind = str(vis.get("icon_kind") or "default")
+                    accent = vis.get("accent") or "#f59e0b"
+                    bk = ("vec_exp", icon_kind, size, accent)
+                    if bk not in self._pix_cache:
+                        self._pix_cache[bk] = _badge_exported_pixmap(pix)
+                    pix = self._pix_cache[bk]
+            return QIcon(pix), url
 
         def _on_portrait_catalog_ready(self, new_cat):
             self.portrait_catalog = new_cat
@@ -4617,8 +4824,15 @@ def launch_gui(root_path: Path):
                     it.setFlags(Qt.NoItemFlags)
                     it.setFont(hdr_font)
                     it.setForeground(QColor("#64748b"))
-                elif first_real_row < 0:
-                    first_real_row = self.basic_cats.count()
+                else:
+                    ic_kind = resolve_vector_icon_kind(key)
+                    ic_acc = CATEGORY_ACCENTS.get(key, "#94a3b8")
+                    ck = ("cat_side", ic_kind, 18, ic_acc)
+                    if ck not in self._pix_cache:
+                        self._pix_cache[ck] = render_vector_icon_pixmap(ic_kind, 18, accent=ic_acc, badge=False)
+                    it.setIcon(QIcon(self._pix_cache[ck]))
+                    if first_real_row < 0:
+                        first_real_row = self.basic_cats.count()
                 self.basic_cats.addItem(it)
             if first_real_row >= 0:
                 self.basic_cats.setCurrentRow(first_real_row)
@@ -5652,7 +5866,10 @@ def launch_gui(root_path: Path):
             sel_items = self._selected_basic_items()
             if len(sel_items) > 1:
                 self._selected_portrait_url = ""
-                self.basic_avatar_lbl.setPixmap(_make_fallback_avatar(str(len(sel_items)), 70, "#f59e0b"))
+                mk = ("vec", "multi", 70, "#f59e0b")
+                if mk not in self._pix_cache:
+                    self._pix_cache[mk] = render_vector_icon_pixmap("multi", 70, "#f59e0b", badge=True)
+                self.basic_avatar_lbl.setPixmap(self._pix_cache[mk])
                 self.basic_hero.setStyleSheet("QFrame#detailHero { background-color: #131824; border: 1px solid #f59e0b; border-radius: 10px; }")
                 self.basic_title.setText(f"{len(sel_items)} items selected")
                 cats = sorted({str(x.get("cat") or "").upper() for x in sel_items})
@@ -5687,6 +5904,8 @@ def launch_gui(root_path: Path):
                 self.chk_basic_shaders.setVisible(has_3d)
                 self.chk_basic_toon_blend.setVisible(has_char_ent)
                 self.chk_basic_bnk.setVisible(has_audio_bnk)
+                self.btn_basic_more.setEnabled(True)
+                self.basic_more_panel.setVisible(self.btn_basic_more.isChecked())
                 self._update_fav_button(None)
                 if hasattr(self, "sprite_gallery"):
                     self.sprite_gallery.set_item(None)
@@ -5699,7 +5918,10 @@ def launch_gui(root_path: Path):
             r = self._selected_basic_item()
             if not r:
                 self._selected_portrait_url = ""
-                self.basic_avatar_lbl.setPixmap(_make_fallback_avatar("OZ", 70, "#475569"))
+                dk = ("vec", "default", 70, "#475569")
+                if dk not in self._pix_cache:
+                    self._pix_cache[dk] = render_vector_icon_pixmap("default", 70, "#475569", badge=True)
+                self.basic_avatar_lbl.setPixmap(self._pix_cache[dk])
                 self.basic_hero.setStyleSheet("QFrame#detailHero { background-color: #131824; border: 1px solid #253047; border-radius: 10px; }")
                 self.basic_title.setText("Select an item to inspect")
                 self.basic_subtitle.setText("")
@@ -6121,6 +6343,7 @@ def launch_gui(root_path: Path):
                     else cfg.FINAL_ROOT / "Exports" / ("Weapons" if r.get("category_src") == "weapons" else "Props") / r["id"]
                 ),
                 "props": cfg.FINAL_ROOT / "Exports" / "Props" / r["id"],
+                "maps": cfg.FINAL_ROOT / "Exports" / r["id"],
             }.get(cat)
             glb_ready = None
             sidecar_ready = None
@@ -6128,6 +6351,8 @@ def launch_gui(root_path: Path):
                 glb_ready = catalog.find_exported_glb(r["id"], cfg.get_export_search_roots())
             elif (not is_folder) and cat == "vfx":
                 sidecar_ready = self._find_exported_sidecar("vfx", r["id"])
+            if glb_ready is not None and (exp_dir is None or not exp_dir.exists()):
+                exp_dir = glb_ready.parent
             if glb_ready is not None or sidecar_ready is not None:
                 self.basic_avatar_lbl.setPixmap(_badge_exported_pixmap(av_pix))
                 if self.btn_basic_export1.isEnabled():
@@ -6597,7 +6822,7 @@ def launch_gui(root_path: Path):
                     "npcs": [Path("Exports") / "NPCs" / item_id],
                     "weapons": [Path("Exports") / "Weapons" / item_id, Path("Characters") / item_id],
                     "props": [Path("Exports") / "Props" / item_id],
-                    "maps": [Path("Exports") / "Maps" / item_id, Path(item_id)],
+                    "maps": [Path("Exports") / item_id, Path("Exports") / "Maps" / item_id, Path(item_id)],
                 }.get(src_cat or cat, [])
                 for gr in roots:
                     for rel in rel_cands:

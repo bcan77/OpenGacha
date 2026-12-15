@@ -96,8 +96,8 @@ Powered by the **OZ v5 Indexer** (`AnimeStudio.CLI`, `openzenless/indexer.py`, `
 ## 🎮 Workspaces & 3D Viewer
 
 ### 1. Basic Mode — Curated Asset Studio
-- **Intuitive Grouped Sidebar & `✓` Exported Checkmarks**: Organized into `3D MODELS`, `WORLDS & EFFECTS`, `2D & AUDIO`, and `TEXT & DATA` with live search, **Agent ↔ Signature W-Engine** matching, favorites (`★`), and green `✓` checkmarks + `"✓ Exported Only"` filters for ready assets.
-- **Smart Open-or-Overwrite UX**: Clicking or queuing an already-exported character/model prompts you to jump straight to it (**Open in 3D Viewer** or **Open Folder**) or **Overwrite (Re-export)** instead of blindly re-running work.
+- **Intuitive Grouped Sidebar, Crisp Vector Icons & `✓` Exported Checkmarks**: Organized into `3D MODELS`, `WORLDS & EFFECTS`, `2D & AUDIO`, and `TEXT & DATA` with custom vector category/item icons (Maps, Bangboo, Enemies, NPCs, Weapons/W-Engines, Props, VFX, 2D Sprites, Spine, Audio & TextMap), live search, **Agent ↔ Signature W-Engine** matching, favorites (`★`), and green `✓` checkmarks + `"✓ Exported Only"` filters for ready assets.
+- **Streamlined Detail Actions, Queue Drawer & Smart Open-or-Overwrite**: Clean 2-button action row with a collapsible **More ▾** drawer, click-to-toggle background **Queue** drawer, vectorized Blender map export (`_img_alpha_stats` fast path), and instant **Open in 3D Viewer / Open Folder / Overwrite** prompts on exported items.
 - **Global Quick Jump (`Ctrl+K`)**: Jump immediately to any Character, Bangboo, Enemy, NPC, Weapon, Map, Spine rig, Sprite Pack, Voice Line, BGM/SoundBank, or search Subtitles & TextMap directly from one bar.
 - **Built-In Media Previews**: **2D Sprite Gallery** (`RGBA` / `RGB` / `Alpha` channel switcher, zoom presets & resizable **Full View** lightbox), **Full Audio Player** (Voices `EN`/`JP`/`CN`/`KR`, Music/SFX `.wem`, and embedded `.bnk` streams with volume slider & `Loop`), and **Subtitles & TextMap Browser** with `.json` / `.txt` / `.srt` export.
 - **Storage & Export History Manager** (`☰ → Storage & Components`): View disk usage across portable tools and safe caches, remove or reinstall individual components, browse past exports, open folders, and **Re-Queue** completed/failed tasks.
@@ -201,7 +201,7 @@ run.bat
 
   | Tool | Auto-Installed? | Used For |
   | :--- | :--- | :--- |
-  | `openzenless-rs` *(rust-v2 sidecar)* | Bundled *(x86_64 `.AppImage` / `.exe`, pure-Python fallback)* | Native 29x faster `.ozam` audio map builds, `Res.dat` stats, 2D texture previews & TextAsset unpack |
+  | `openzenless-rs` *(rust-v2 sidecar)* | Bundled *(x86_64 `.AppImage` / `.exe`, Phase 2c `2.0.0-alpha.3` + Python fallback)* | Native 29x faster `.ozam` audio map builds, `Res.dat` stats, 2D texture previews & TextAsset unpack |
   | `AnimeStudio.CLI.exe` | Yes *(self-contained `win-x64`, patched `SeparateMesh` &amp; `bonePathHash` support)* | `.blk` indexing, meshes, animations &amp; shaders |
   | `Wine WoW64` / Native | Yes *(Linux x86_64)* / Native on Windows | Running `AnimeStudio.CLI.exe` cleanly on Linux |
   | `.NET 9 SDK` (`dotnet`) | Yes *(official `dotnet-install`)* | Optional source builds of `AnimeStudio.CLI` |

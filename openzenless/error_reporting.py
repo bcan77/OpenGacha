@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import platform
 import re
-import shutil
 import sys
 import threading
 import time
@@ -110,7 +109,7 @@ def _game_root_kind(game_root: Path | None) -> str:
 
 def collect_diagnostics() -> dict[str, str]:
     """Collect lightweight, non-blocking runtime diagnostics safe to run inside a crash handler."""
-    from . import __version__
+    from . import __version__, rust_bridge
 
     qt_ver = "unavailable"
     py_qt = sys.modules.get("PySide6.QtCore")
@@ -118,8 +117,9 @@ def collect_diagnostics() -> dict[str, str]:
         qt_ver = str(getattr(py_qt, "__version__", "") or getattr(py_qt, "qVersion", lambda: "loaded")())
     tools_ok = {
         "cli": cfg.CLI_EXE.is_file(),
+        "rust": rust_bridge.is_rust_accelerator_available(),
         "vgmstream": cfg.VGMSTREAM_CLI.is_file(),
-        "blender": shutil.which("blender") is not None,
+        "blender": cfg.find_blender() is not None,
     }
     return {
         "app_version": f"v{__version__}",

@@ -387,13 +387,18 @@ def _apply_scene_lights_and_world(base_dir):
 
 
 if _glb_in and os.path.isfile(_glb_in) and not fbxs and not objs:
+    _sz_mb = os.path.getsize(_glb_in) / (1024 * 1024)
+    print(f'Importing merged GLB ({_sz_mb:.1f} MiB) into Blender...', flush=True)
     bpy.ops.import_scene.gltf(filepath=_glb_in)
+    print(f'GLB imported ({len(bpy.data.meshes)} meshes, {len(bpy.data.objects)} objects); applying map lighting...', flush=True)
     _apply_scene_lights_and_world(_char_dir)
     if _save_blend:
         try:
+            print('Packing textures into .blend...', flush=True)
             bpy.ops.file.pack_all()
         except Exception as _pe:
             print(f'WARN pack_all: {_pe}', flush=True)
+        print(f'Saving compressed .blend -> {_save_blend}', flush=True)
         bpy.ops.wm.save_as_mainfile(filepath=_save_blend, compress=True)
         print(f'Saved pre-lit Blender map -> {_save_blend}', flush=True)
     sys.stdout.flush()

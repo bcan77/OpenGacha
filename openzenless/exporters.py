@@ -836,7 +836,8 @@ def _convert_dir_to_glb(
         rc_merge = _merge_glbs(chunk_glbs, glb_path, log_cb=log_cb)
         if rc_merge == 0 and save_map_blend and blend_path is not None and (char_dir / "scene_lights.json").is_file():
             try:
-                _emit(log_cb, f"Building lit Blender scene -> {blend_path.name}")
+                _glb_mb = glb_path.stat().st_size / (1024 * 1024)
+                _emit(log_cb, f"Building lit Blender scene -> {blend_path.name} ({_glb_mb:.1f} MiB GLB)")
                 rc_bl = _blender_convert_chunk(
                     blender, char_dir, char_name, [], [], glb_path, {},
                     allow_fuzzy_fallback=False, log_cb=log_cb,

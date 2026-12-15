@@ -403,6 +403,73 @@ class V14FeaturesTests(unittest.TestCase):
         self.assertIn("print(f'Polishing {len(bpy.data.materials)} material(s)", src)
         self.assertIn("print(f'Exporting GLB ({len(bpy.data.objects)} objects", src)
 
+    def test_vector_icon_kind_resolution_and_rendering(self):
+        from openzenless import gui
+
+        gui_path = Path(__file__).resolve().parents[1] / "openzenless" / "gui.py"
+        src = gui_path.read_text(encoding="utf-8")
+        self.assertNotIn("_make_fallback_avatar", src)
+        self.assertEqual(gui.CATEGORY_ACCENTS.get("vfx"), "#c084fc")
+
+        expected_pairs = [
+            (("maps", "", ""), "maps"),
+            (("characters", "", ""), "characters"),
+            (("bangboo", "", ""), "bangboo"),
+            (("monsters", "", ""), "monsters"),
+            (("npcs", "", ""), "npcs"),
+            (("weapons", "", "wengine"), "wengine"),
+            (("weapons", "", "char_weapon"), "weapons"),
+            (("props", "", ""), "props"),
+            (("vfx", "", ""), "vfx"),
+            (("media2d", "sprite_pack", ""), "media2d"),
+            (("media2d", "spine", ""), "spine"),
+            (("spine", "", ""), "spine"),
+            (("audio", "voice_line", ""), "voice"),
+            (("audio", "mapped_group", ""), "audio"),
+            (("textmap", "", ""), "textmap"),
+            (("fonts", "", ""), "fonts"),
+            (("multi", "", ""), "multi"),
+            (("unknown", "", ""), "default"),
+        ]
+        for (cat, sub, kk), exp_kind in expected_pairs:
+            self.assertEqual(gui.resolve_vector_icon_kind(cat, sub, kk), exp_kind)
+
+        try:
+            import os
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+            from PySide6.QtWidgets import QApplication
+        except ImportError:
+            return
+
+        _app = QApplication.instance() or QApplication([])
+        for _, kind in expected_pairs:
+            for sz, badge in ((18, False), (26, True), (70, True)):
+                pix = gui.render_vector_icon_pixmap(kind, sz, "#38bdf8", badge=badge)
+                self.assertFalse(pix.isNull(), f"{kind}@{sz}")
+                self.assertEqual((pix.width(), pix.height()), (sz, sz))
+                img = pix.toImage()
+                non_empty = any(img.pixelColor(x, y).alpha() > 0 for y in range(sz) for x in range(sz))
+                self.assertTrue(non_empty, f"transparent bitmap for {kind}@{sz}")
+
+    def test_gui_multiselect_more_and_map_export_dir_fixes(self):
+        from openzenless import error_reporting
+
+        root = Path(__file__).resolve().parents[1]
+        gui_src = (root / "openzenless" / "gui.py").read_text(encoding="utf-8")
+        ui_src = (root / "openzenless" / "ui_panels.py").read_text(encoding="utf-8")
+        err_src = (root / "openzenless" / "error_reporting.py").read_text(encoding="utf-8")
+        bc_src = (root / "openzenless" / "blender_convert.py").read_text(encoding="utf-8")
+
+        self.assertIn("self.btn_basic_more.setEnabled(True)", gui_src)
+        self.assertIn('"maps": cfg.FINAL_ROOT / "Exports" / r["id"]', gui_src)
+        self.assertIn('"maps": [Path("Exports") / item_id, Path("Exports") / "Maps" / item_id', gui_src)
+        self.assertIn("except RuntimeError:", ui_src)
+        self.assertIn("cfg.find_blender()", err_src)
+        self.assertIn("Importing merged GLB", bc_src)
+        diag = error_reporting.collect_diagnostics()
+        self.assertIn("rust=", diag["tools_ok"])
+        self.assertIn("blender=", diag["tools_ok"])
+
 
 if __name__ == "__main__":
     unittest.main()
