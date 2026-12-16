@@ -40,7 +40,7 @@
 ---
 
 > [!WARNING]
-> **RELEASE NOTES:** Development is currently slowed down as the program basically can do everything and OpenZenless will now be moving to a mass-release system where updates are slower but there is more (and more polished) content on each update, please do not be worried about game version compatability, as the latest version (v1 and above) currently support the latest revision/patch of the game.
+> **Note on Windows:** As of 16.12.2026(DD/MM/YYYY), the Windows version of this project has been marked as UNSTABLE and will not work on your Windows PC (or it will idk feel free to try it out). The next version will hopefully patch all the Windows issues. Until then, we do NOT reccomend installing ANY windows build of the repository, sorry!
 
 ---
 
