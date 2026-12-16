@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -123,7 +124,12 @@ def _zstd_decompress(data: bytes) -> bytes:
         pass
     try:
         import zstandard as _zs  # type: ignore
-        return _zs.ZstdDecompressor().decompress(data)
+        dctx = _zs.ZstdDecompressor()
+        try:
+            return dctx.decompress(data)
+        except _zs.ZstdError:
+            with dctx.stream_reader(io.BytesIO(data)) as reader:
+                return reader.read()
     except ImportError:
         pass
     zstd_bin = shutil.which("zstd")
@@ -145,7 +151,12 @@ def _zstd_decompress(data: bytes) -> bytes:
 
             if tools.ensure_runtime_python_packages():
                 import zstandard as _zs  # type: ignore
-                return _zs.ZstdDecompressor().decompress(data)
+                dctx = _zs.ZstdDecompressor()
+                try:
+                    return dctx.decompress(data)
+                except _zs.ZstdError:
+                    with dctx.stream_reader(io.BytesIO(data)) as reader:
+                        return reader.read()
         except Exception as exc:
             cfg.get_logger(__name__).warning("zstandard fallback install failed: %s", exc)
     raise RuntimeError(

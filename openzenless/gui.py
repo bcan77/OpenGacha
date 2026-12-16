@@ -7565,6 +7565,32 @@ def launch_gui(root_path: Path):
             if self._closing_app or not cfg.needs_telemetry_prompt():
                 return
             self.show_telemetry_dialog()
+            self._maybe_prompt_missing_tools()
+
+        def _maybe_prompt_missing_tools(self):
+            if self._closing_app or os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+                return
+            missing = []
+            if not cfg.CLI_EXE.is_file():
+                missing.append("AnimeStudio.CLI (required for 3D character/map exports)")
+            if not cfg.is_windows() and not cfg.find_wine():
+                missing.append("Wine (required on Linux to run AnimeStudio.CLI)")
+            if not cfg.find_blender():
+                missing.append("Blender (optional, for .glb + toon shader conversion)")
+            if not missing:
+                return
+            ans = QMessageBox.question(
+                self,
+                "Install Required Tools?",
+                "Some export tools are not installed yet:\n\n• "
+                + "\n• ".join(missing)
+                + "\n\nOpen Tools & Dependencies now to install them?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            )
+            if ans == QMessageBox.Yes:
+                ToolsManagerDialog(self.game_root, self).exec()
+                self._refresh_version_badge()
 
         def show_telemetry_dialog(self):
             dlg = self._TelemetryConsentDialog(self)
