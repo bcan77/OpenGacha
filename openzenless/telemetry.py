@@ -42,12 +42,26 @@ def normalize_os_name(system: str | None = None) -> str:
     return "other"
 
 
+def _urlopen_with_retry(req: urllib.request.Request, *, timeout: float) -> tuple[int, str]:
+    last_exc: Exception | None = None
+    for _ in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status_code = int(getattr(resp, "status", 200))
+                body = resp.read().decode("utf-8", errors="replace")
+            return status_code, body
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_exc = exc
+    assert last_exc is not None
+    raise last_exc
+
+
 def send_daily_active_ping(
     *,
     app_version: str | None = None,
     endpoint: str | None = None,
     force: bool = False,
-    timeout: float = 4.0,
+    timeout: float = 10.0,
 ) -> dict:
     """Send at most one anonymous daily active user ping per UTC day when telemetry is enabled."""
     if not force and not cfg.is_telemetry_enabled():
@@ -80,9 +94,7 @@ def send_daily_active_ping(
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status_code = int(getattr(resp, "status", 200))
-            body = resp.read().decode("utf-8", errors="replace")
+        status_code, body = _urlopen_with_retry(req, timeout=timeout)
         if status_code < 200 or status_code >= 300:
             return {"status": "error", "day": day, "error": f"HTTP {status_code}"}
         parsed = json.loads(body) if body.strip() else {}
@@ -96,7 +108,7 @@ def send_daily_active_ping(
         return {"status": "error", "day": day, "error": str(exc)}
 
 
-def fetch_daily_stats(*, endpoint: str | None = None, timeout: float = 4.0) -> dict:
+def fetch_daily_stats(*, endpoint: str | None = None, timeout: float = 10.0) -> dict:
     """Fetch public aggregate daily active user statistics (`GET /stats`)."""
     base = (endpoint if endpoint is not None else cfg.get_dau_endpoint()).strip().rstrip("/")
     if not base:
@@ -140,7 +152,7 @@ def _post_telemetry_json(
     *,
     ver: str,
     endpoint: str | None = None,
-    timeout: float = 4.0,
+    timeout: float = 10.0,
 ) -> dict:
     base = (endpoint if endpoint is not None else cfg.get_dau_endpoint()).strip().rstrip("/")
     if not base:
@@ -155,9 +167,7 @@ def _post_telemetry_json(
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status_code = int(getattr(resp, "status", 200))
-            body = resp.read().decode("utf-8", errors="replace")
+        status_code, body = _urlopen_with_retry(req, timeout=timeout)
         if status_code < 200 or status_code >= 300:
             return {"status": "error", "error": f"HTTP {status_code}"}
         parsed = json.loads(body) if body.strip() else {}
@@ -176,7 +186,7 @@ def send_export_telemetry(
     app_version: str | None = None,
     endpoint: str | None = None,
     force: bool = False,
-    timeout: float = 4.0,
+    timeout: float = 10.0,
 ) -> dict:
     """Submit anonymized export duration/status metrics (`POST /telemetry/export`)."""
     if not force and not cfg.is_telemetry_enabled():
@@ -204,7 +214,7 @@ def send_crash_telemetry(
     app_version: str | None = None,
     endpoint: str | None = None,
     force: bool = False,
-    timeout: float = 5.0,
+    timeout: float = 10.0,
 ) -> dict:
     """Submit a sanitized crash/error report automatically (`POST /telemetry/crash`)."""
     if not isinstance(report, dict):

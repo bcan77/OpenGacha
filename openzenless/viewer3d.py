@@ -3389,64 +3389,70 @@ class GLBViewport(QOpenGLWidget):
             if "gdi generic" in rend_low:
                 self._gpu_skin_supported = False
 
-        gl.glClearColor(0.06, 0.075, 0.105, 1.0)
-        gl.glEnable(gl.GL_DEPTH_TEST)
-        gl.glEnable(gl.GL_NORMALIZE)
-        gl.glEnable(gl.GL_LIGHTING)
-        gl.glEnable(gl.GL_LIGHT0)
-        gl.glEnable(gl.GL_LIGHT1)
-        gl.glEnable(gl.GL_COLOR_MATERIAL)
-        gl.glColorMaterial(gl.GL_FRONT_AND_BACK, gl.GL_AMBIENT_AND_DIFFUSE)
-        gl.glLightfv(gl.GL_LIGHT0, gl.GL_POSITION, [4.0, 8.0, 6.0, 0.0])
-        gl.glLightfv(gl.GL_LIGHT0, gl.GL_DIFFUSE, [0.95, 0.95, 0.95, 1.0])
-        gl.glLightfv(gl.GL_LIGHT0, gl.GL_AMBIENT, [0.32, 0.34, 0.38, 1.0])
-        gl.glLightfv(gl.GL_LIGHT1, gl.GL_POSITION, [-5.0, -2.0, -4.0, 0.0])
-        gl.glLightfv(gl.GL_LIGHT1, gl.GL_DIFFUSE, [0.35, 0.42, 0.55, 1.0])
-        gl.glLightfv(gl.GL_LIGHT0, gl.GL_SPECULAR, [0.0, 0.0, 0.0, 1.0])
-        gl.glLightfv(gl.GL_LIGHT1, gl.GL_SPECULAR, [0.0, 0.0, 0.0, 1.0])
-        gl.glMaterialfv(gl.GL_FRONT_AND_BACK, gl.GL_SPECULAR, [0.0, 0.0, 0.0, 1.0])
-        gl.glMaterialf(gl.GL_FRONT_AND_BACK, gl.GL_SHININESS, 0.0)
-        prog = QOpenGLShaderProgram(self)
-        if prog.addShaderFromSourceCode(QOpenGLShader.Vertex, _TOON_VERT) and prog.addShaderFromSourceCode(QOpenGLShader.Fragment, _TOON_FRAG) and prog.link():
-            self._toon_prog = prog
-            self._u_locs = {
-                name: prog.uniformLocation(name)
-                for name in (
-                    "u_tex", "u_use_tex", "u_color", "u_emissive", "u_emissive_use_base", "u_alpha_mode", "u_alpha_cutoff",
-                    "u_is_sky", "u_is_face", "u_toon_enabled", "u_cam_pos", "u_light_dir",
-                    "u_toon_smooth", "u_toon_spec", "u_rim_glow", "u_rim_color",
-                    "u_shallow_tint", "u_shadow_tint", "u_spec_color",
-                    "u_metallic", "u_roughness",
-                    "u_key_color", "u_key_intensity", "u_preset_shallow", "u_preset_shadow",
-                    "u_term_tint", "u_sky_color", "u_ground_color", "u_preset_rim_color",
-                    "u_preset_rim_strength", "u_cel_threshold", "u_cel_smooth_scale",
-                    "u_sky_tint", "u_ramp_tex", "u_use_ramp", "u_ramp_mix",
-                    "u_lut_tex", "u_use_lut", "u_lut_strength",
-                    "u_bone_tex", "u_bone_tex_h", "u_skin_enabled",
-                    "u_num_lights", "u_light_pos_rng", "u_light_col_int", "u_light_dir_cos",
-                )
-            }
-        sprog = QOpenGLShaderProgram(self)
-        if sprog.addShaderFromSourceCode(QOpenGLShader.Vertex, _SKYBOX_VERT) and sprog.addShaderFromSourceCode(QOpenGLShader.Fragment, _SKYBOX_FRAG) and sprog.link():
-            self._sky_prog = sprog
-            self._sky_u_locs = {
-                name: sprog.uniformLocation(name)
-                for name in (
-                    "u_light_dir", "u_sky_zenith", "u_sky_mid", "u_sky_horizon", "u_sky_ground",
-                    "u_sun_color", "u_sun_size", "u_star_strength", "u_cloud_lit", "u_cloud_shadow",
-                    "u_cloud_density", "u_high_cloud_tex", "u_low_cloud_tex",
-                    "u_use_high_cloud", "u_use_low_cloud",
-                )
-            }
-        vprog = QOpenGLShaderProgram(self)
-        if vprog.addShaderFromSourceCode(QOpenGLShader.Vertex, _VFX_VERT) and vprog.addShaderFromSourceCode(QOpenGLShader.Fragment, _VFX_FRAG) and vprog.link():
-            self._vfx_prog = vprog
-            self._vfx_u_locs = {
-                name: vprog.uniformLocation(name)
-                for name in ("u_tex", "u_use_tex", "u_tint", "u_uv_offset", "u_additive", "u_is_billboard")
-            }
-        self._build_skybox_sphere()
-        self._load_preset_textures()
+        try:
+            gl.glClearColor(0.06, 0.075, 0.105, 1.0)
+            gl.glEnable(gl.GL_DEPTH_TEST)
+            gl.glEnable(gl.GL_NORMALIZE)
+            gl.glEnable(gl.GL_LIGHTING)
+            gl.glEnable(gl.GL_LIGHT0)
+            gl.glEnable(gl.GL_LIGHT1)
+            gl.glEnable(gl.GL_COLOR_MATERIAL)
+            gl.glColorMaterial(gl.GL_FRONT_AND_BACK, gl.GL_AMBIENT_AND_DIFFUSE)
+            gl.glLightfv(gl.GL_LIGHT0, gl.GL_POSITION, [4.0, 8.0, 6.0, 0.0])
+            gl.glLightfv(gl.GL_LIGHT0, gl.GL_DIFFUSE, [0.95, 0.95, 0.95, 1.0])
+            gl.glLightfv(gl.GL_LIGHT0, gl.GL_AMBIENT, [0.32, 0.34, 0.38, 1.0])
+            gl.glLightfv(gl.GL_LIGHT1, gl.GL_POSITION, [-5.0, -2.0, -4.0, 0.0])
+            gl.glLightfv(gl.GL_LIGHT1, gl.GL_DIFFUSE, [0.35, 0.42, 0.55, 1.0])
+            gl.glLightfv(gl.GL_LIGHT0, gl.GL_SPECULAR, [0.0, 0.0, 0.0, 1.0])
+            gl.glLightfv(gl.GL_LIGHT1, gl.GL_SPECULAR, [0.0, 0.0, 0.0, 1.0])
+            gl.glMaterialfv(gl.GL_FRONT_AND_BACK, gl.GL_SPECULAR, [0.0, 0.0, 0.0, 1.0])
+            gl.glMaterialf(gl.GL_FRONT_AND_BACK, gl.GL_SHININESS, 0.0)
+        except Exception:
+            pass
+        try:
+            prog = QOpenGLShaderProgram(self)
+            if prog.addShaderFromSourceCode(QOpenGLShader.Vertex, _TOON_VERT) and prog.addShaderFromSourceCode(QOpenGLShader.Fragment, _TOON_FRAG) and prog.link():
+                self._toon_prog = prog
+                self._u_locs = {
+                    name: prog.uniformLocation(name)
+                    for name in (
+                        "u_tex", "u_use_tex", "u_color", "u_emissive", "u_emissive_use_base", "u_alpha_mode", "u_alpha_cutoff",
+                        "u_is_sky", "u_is_face", "u_toon_enabled", "u_cam_pos", "u_light_dir",
+                        "u_toon_smooth", "u_toon_spec", "u_rim_glow", "u_rim_color",
+                        "u_shallow_tint", "u_shadow_tint", "u_spec_color",
+                        "u_metallic", "u_roughness",
+                        "u_key_color", "u_key_intensity", "u_preset_shallow", "u_preset_shadow",
+                        "u_term_tint", "u_sky_color", "u_ground_color", "u_preset_rim_color",
+                        "u_preset_rim_strength", "u_cel_threshold", "u_cel_smooth_scale",
+                        "u_sky_tint", "u_ramp_tex", "u_use_ramp", "u_ramp_mix",
+                        "u_lut_tex", "u_use_lut", "u_lut_strength",
+                        "u_bone_tex", "u_bone_tex_h", "u_skin_enabled",
+                        "u_num_lights", "u_light_pos_rng", "u_light_col_int", "u_light_dir_cos",
+                    )
+                }
+            sprog = QOpenGLShaderProgram(self)
+            if sprog.addShaderFromSourceCode(QOpenGLShader.Vertex, _SKYBOX_VERT) and sprog.addShaderFromSourceCode(QOpenGLShader.Fragment, _SKYBOX_FRAG) and sprog.link():
+                self._sky_prog = sprog
+                self._sky_u_locs = {
+                    name: sprog.uniformLocation(name)
+                    for name in (
+                        "u_light_dir", "u_sky_zenith", "u_sky_mid", "u_sky_horizon", "u_sky_ground",
+                        "u_sun_color", "u_sun_size", "u_star_strength", "u_cloud_lit", "u_cloud_shadow",
+                        "u_cloud_density", "u_high_cloud_tex", "u_low_cloud_tex",
+                        "u_use_high_cloud", "u_use_low_cloud",
+                    )
+                }
+            vprog = QOpenGLShaderProgram(self)
+            if vprog.addShaderFromSourceCode(QOpenGLShader.Vertex, _VFX_VERT) and vprog.addShaderFromSourceCode(QOpenGLShader.Fragment, _VFX_FRAG) and vprog.link():
+                self._vfx_prog = vprog
+                self._vfx_u_locs = {
+                    name: vprog.uniformLocation(name)
+                    for name in ("u_tex", "u_use_tex", "u_tint", "u_uv_offset", "u_additive", "u_is_billboard")
+                }
+            self._build_skybox_sphere()
+            self._load_preset_textures()
+        except Exception:
+            pass
         if self.scene is not None:
             if not self.tex_ids:
                 self._upload_textures()

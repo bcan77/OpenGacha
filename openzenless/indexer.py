@@ -869,12 +869,9 @@ def has_asset_map(game_root: Path) -> bool:
                         return True
         except Exception:
             pass
-    # On zero-install or partial On-Demand CDN workspaces, unpack the bundled index snapshot automatically.
-    blocks_dir = files_root / "Blocks"
-    local_blks = list(blocks_dir.glob("*.blk"))[:200] if blocks_dir.is_dir() else []
-    if cfg.is_cdn_workspace_root(game_root) or len(local_blks) < 200:
-        if ensure_prebuilt_index_loaded():
-            return True
+    # Unpack bundled prebuilt_index.zip automatically so local PC/Android & CDN users enter the UI immediately.
+    if ensure_prebuilt_index_loaded():
+        return True
     return False
 
 
@@ -3838,6 +3835,16 @@ def build_asset_map(
             auto_chars = len(d_c.get("characters", d_c))
             d_m = json.loads(oz_maps_file.read_text(encoding="utf-8", errors="ignore"))
             auto_stages = len(d_m.get("maps", d_m))
+        except Exception:
+            pass
+    if (auto_chars == 0 or auto_stages == 0) and ensure_prebuilt_index_loaded():
+        try:
+            if oz_chars_file.is_file():
+                d_c = json.loads(oz_chars_file.read_text(encoding="utf-8", errors="ignore"))
+                auto_chars = len(d_c.get("characters", d_c))
+            if oz_maps_file.is_file():
+                d_m = json.loads(oz_maps_file.read_text(encoding="utf-8", errors="ignore"))
+                auto_stages = len(d_m.get("maps", d_m))
         except Exception:
             pass
     prev_good = (oz_chars_file.is_file() and oz_maps_file.is_file() and auto_chars > 0 and auto_stages > 0)

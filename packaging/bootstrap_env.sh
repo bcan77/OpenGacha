@@ -170,11 +170,14 @@ _install_with_uv() {
   local py_sys
   py_sys="$(_sys_py310 || true)"
   if [ -n "$py_sys" ]; then
-    "$uv_exe" venv --clear --python "$py_sys" "$VENV_DIR" >> "$LOG_FILE" 2>&1 || \
-      "$uv_exe" venv --clear --python 3.12 "$VENV_DIR" >> "$LOG_FILE" 2>&1
-  else
-    "$uv_exe" venv --clear --python 3.12 "$VENV_DIR" >> "$LOG_FILE" 2>&1
+    if "$uv_exe" venv --clear --python "$py_sys" "$VENV_DIR" >> "$LOG_FILE" 2>&1; then
+      if "$uv_exe" pip install --python "$VENV_DIR/bin/python" -r "$REQ_FILE" >> "$LOG_FILE" 2>&1; then
+        return 0
+      fi
+    fi
   fi
+  "$uv_exe" venv --clear --python 3.12 --python-preference managed "$VENV_DIR" >> "$LOG_FILE" 2>&1 || \
+    "$uv_exe" venv --clear --python 3.12 "$VENV_DIR" >> "$LOG_FILE" 2>&1
   "$uv_exe" pip install --python "$VENV_DIR/bin/python" -r "$REQ_FILE" >> "$LOG_FILE" 2>&1
 }
 

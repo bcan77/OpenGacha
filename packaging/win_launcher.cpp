@@ -166,6 +166,51 @@ static std::wstring ReadLogTailW(const std::wstring& log_path, size_t max_bytes 
     return Utf8ToWide(buf);
 }
 
+static void LogLineW(const std::wstring& log_path, const std::string& line) {
+    HANDLE h = CreateFileW(log_path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::string msg = line + "\r\n";
+    DWORD nw = 0;
+    WriteFile(h, msg.data(), static_cast<DWORD>(msg.size()), &nw, nullptr);
+    CloseHandle(h);
+}
+
+static bool IsVmOrSoftwareDisplayW() {
+    if (GetSystemMetrics(SM_REMOTESESSION) != 0) {
+        return true;
+    }
+    DISPLAY_DEVICEW dd{};
+    dd.cb = sizeof(dd);
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i) {
+        if (!(dd.StateFlags & DISPLAY_DEVICE_ACTIVE)) continue;
+        std::wstring s(dd.DeviceString);
+        for (wchar_t& ch : s) {
+            if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch + 32);
+        }
+        static const wchar_t* const kVmTokens[] = {
+            L"microsoft basic", L"vmware", L"virtualbox", L"vbox",
+            L"qxl", L"virtio", L"parallels", L"hyper-v",
+            L"bochs", L"red hat", L"citrix", L"remote", L"llvmpipe"
+        };
+        for (const wchar_t* tok : kVmTokens) {
+            if (s.find(tok) != std::wstring::npos) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static std::wstring FormatErrorHintW(DWORD code) {
+    if (code == 0xC0000135u || code == 0xC000007Bu) {
+        return L"\nHint: Missing Visual C++ 2015-2022 x64 Redistributable or corrupt DLLs.";
+    }
+    if (code == 0xC0000005u || code == 0xC0000409u) {
+        return L"\nHint: Native crash (often GPU/OpenGL driver in VMs). Try launching with --safe-gl.";
+    }
+    return L"";
+}
+
 static bool ExtractZipArchiveW(const std::wstring& tmp_zip, const std::wstring& out_app_dir) {
     SetEnvironmentVariableW(L"OZ_ZIP", tmp_zip.c_str());
     SetEnvironmentVariableW(L"OZ_DST", out_app_dir.c_str());
@@ -333,23 +378,50 @@ static bool LaunchGuiAndCheckStartupW(
     const std::wstring& exe,
     const std::wstring& main_py,
     const std::wstring& app_dir,
+    const std::wstring& launch_log,
     bool hidden,
     bool& out_crashed_fast,
     DWORD& out_exit_code
 ) {
     out_crashed_fast = false;
     out_exit_code = 0;
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hLog = CreateFileW(
+        launch_log.c_str(),
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &sa,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+
     STARTUPINFOW si{};
     si.cb = sizeof(si);
+    BOOL inherit_handles = FALSE;
+    if (hLog != INVALID_HANDLE_VALUE) {
+        si.dwFlags |= STARTF_USESTDHANDLES;
+        si.hStdOutput = hLog;
+        si.hStdError = hLog;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        inherit_handles = TRUE;
+    }
+
     PROCESS_INFORMATION pi{};
     std::wstring gui_cmd = QuoteArgW(exe) + L" " + QuoteArgW(main_py) + L" gui";
     std::vector<wchar_t> mutable_cmd(gui_cmd.begin(), gui_cmd.end());
     mutable_cmd.push_back(L'\0');
     DWORD flags = hidden ? CREATE_NO_WINDOW : 0;
-    if (!CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, flags, nullptr, app_dir.c_str(), &si, &pi)) {
+    BOOL ok = CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, inherit_handles, flags, nullptr, app_dir.c_str(), &si, &pi);
+    if (hLog != INVALID_HANDLE_VALUE) {
+        CloseHandle(hLog);
+    }
+    if (!ok) {
         return false;
     }
-    DWORD wait_res = WaitForSingleObject(pi.hProcess, 1500);
+    DWORD wait_res = WaitForSingleObject(pi.hProcess, 4000);
     if (wait_res == WAIT_OBJECT_0) {
         DWORD code = 0;
         GetExitCodeProcess(pi.hProcess, &code);
@@ -379,9 +451,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     EnsureDirTreeW(data_dir);
 
     std::wstring launch_log = data_dir + L"\\launch.log";
+    std::wstring setup_log = data_dir + L"\\setup.log";
     SetEnvironmentVariableW(L"OPENZENLESS_LAUNCH_LOG", launch_log.c_str());
     SetEnvironmentVariableW(L"PYTHONUTF8", L"1");
     SetEnvironmentVariableW(L"PYTHONIOENCODING", L"utf-8");
+    LogLineW(launch_log, "[launcher] OpenZenless launcher starting...");
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -416,9 +490,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         AttachConsole(ATTACH_PARENT_PROCESS);
     }
 
-    if (flag_safe_gl) {
+    if (flag_safe_gl || IsVmOrSoftwareDisplayW()) {
         SetEnvironmentVariableW(L"OPENZENLESS_SAFE_GL", L"1");
         SetEnvironmentVariableW(L"QT_OPENGL", L"software");
+        LogLineW(launch_log, "[launcher] Enabling safe software OpenGL mode (VM/RDP/flag).");
     }
 
     std::wstring app_dir;
@@ -429,6 +504,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (CoreFilesPresentW(parent_dir)) {
             app_dir = parent_dir;
         } else {
+            LogLineW(launch_log, "[launcher] ERROR: Failed to extract embedded payload.");
             MessageBoxW(
                 nullptr,
                 L"Failed to extract embedded OpenZenless runtime payload.\n"
@@ -439,6 +515,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             return 1;
         }
     }
+    LogLineW(launch_log, "[launcher] Payload ready.");
 
     std::wstring venv_dir = data_dir + L"\\venv";
     std::wstring venv_py = venv_dir + L"\\Scripts\\python.exe";
@@ -487,6 +564,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
 
     if (!venv_ok) {
+        LogLineW(launch_log, "[launcher] Running first-time setup via run.bat...");
         DWORD setup_rc = 1;
         std::wstring inner = QuoteArgW(run_bat) +
                              (flag_repair ? L" --repair --setup-only --no-pause" : L" --setup-only --no-pause");
@@ -499,29 +577,37 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
     }
 
-    if (FileExistsW(venv_pyw) && venv_ok) {
+    if ((FileExistsW(venv_pyw) || FileExistsW(venv_py)) && venv_ok) {
         bool crashed_fast = false;
         DWORD gui_rc = 0;
         bool use_hidden = !flag_console;
-        std::wstring launch_exe = flag_console ? venv_py : venv_pyw;
-        if (LaunchGuiAndCheckStartupW(launch_exe, main_py, app_dir, use_hidden, crashed_fast, gui_rc)) {
+        std::wstring launch_exe = (!flag_console && FileExistsW(venv_pyw)) ? venv_pyw : venv_py;
+        LogLineW(launch_log, "[launcher] Launching GUI...");
+        if (LaunchGuiAndCheckStartupW(launch_exe, main_py, app_dir, launch_log, use_hidden, crashed_fast, gui_rc)) {
             return 0;
         }
         if (crashed_fast && !flag_safe_gl) {
+            LogLineW(launch_log, "[launcher] Fast exit detected; retrying with safe software OpenGL...");
             SetEnvironmentVariableW(L"OPENZENLESS_SAFE_GL", L"1");
             SetEnvironmentVariableW(L"QT_OPENGL", L"software");
-            if (LaunchGuiAndCheckStartupW(launch_exe, main_py, app_dir, use_hidden, crashed_fast, gui_rc)) {
+            if (LaunchGuiAndCheckStartupW(launch_exe, main_py, app_dir, launch_log, use_hidden, crashed_fast, gui_rc)) {
                 return 0;
             }
         }
         if (crashed_fast) {
+            LogLineW(launch_log, "[launcher] Startup failed with exit code " + std::to_string(gui_rc));
             std::wstring tail = ReadLogTailW(launch_log);
+            std::wstring setup_tail = ReadLogTailW(setup_log);
             std::wstring msg =
-                L"OpenZenless failed to start (exit code " + std::to_wstring(gui_rc) + L").\n\n"
+                L"OpenZenless failed to start (exit code " + std::to_wstring(gui_rc) + L")." +
+                FormatErrorHintW(gui_rc) + L"\n\n"
                 L"You can try running with --repair or --console to inspect setup/errors.\n"
-                L"Log file: " + launch_log;
+                L"Launch log: " + launch_log + L"\n"
+                L"Setup log: " + setup_log;
             if (!tail.empty()) {
-                msg += L"\n\nLast log output:\n" + tail;
+                msg += L"\n\nLast launch log:\n" + tail;
+            } else if (!setup_tail.empty()) {
+                msg += L"\n\nLast setup log:\n" + setup_tail;
             }
             MessageBoxW(nullptr, msg.c_str(), L"OpenZenless Startup Error", MB_OK | MB_ICONERROR);
             return static_cast<int>(gui_rc);
@@ -529,15 +615,21 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
 
     // Fallback to run.bat (e.g. if user has global system python or portable venv failed)
+    LogLineW(launch_log, "[launcher] Falling back to run.bat gui...");
     SetEnvironmentVariableW(L"OPENZENLESS_NO_CONSOLE", flag_console ? L"0" : L"1");
     std::wstring fallback_cmd = L"cmd.exe /d /s /c \"" + QuoteArgW(run_bat) + L" gui\"";
     DWORD code = 0;
     RunProcessWaitW(fallback_cmd, app_dir, 0, &code);
     if (code != 0) {
+        LogLineW(launch_log, "[launcher] Fallback run.bat exited with code " + std::to_string(code));
         std::wstring tail = ReadLogTailW(launch_log);
-        std::wstring msg = L"OpenZenless launcher could not start.\nSee log: " + launch_log;
+        std::wstring setup_tail = ReadLogTailW(setup_log);
+        std::wstring msg = L"OpenZenless launcher could not start." + FormatErrorHintW(code) +
+                           L"\nLaunch log: " + launch_log + L"\nSetup log: " + setup_log;
         if (!tail.empty()) {
-            msg += L"\n\nLast log output:\n" + tail;
+            msg += L"\n\nLast launch log:\n" + tail;
+        } else if (!setup_tail.empty()) {
+            msg += L"\n\nLast setup log:\n" + setup_tail;
         }
         MessageBoxW(nullptr, msg.c_str(), L"OpenZenless Launch Error", MB_OK | MB_ICONERROR);
     }

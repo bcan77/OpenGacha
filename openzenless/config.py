@@ -536,17 +536,53 @@ def has_saved_game_root() -> bool:
     return bool(cfg.get("game_root") and Path(cfg["game_root"]).exists())
 
 
+def _has_shallow_container(root: Path) -> bool:
+    """Bounded (<=1 subdir deep) check for `.blk` or `.pck` files without full-tree recursion."""
+    try:
+        with os.scandir(root) as it:
+            subdirs: list[Path] = []
+            for entry in it:
+                name_low = entry.name.lower()
+                if entry.is_file(follow_symlinks=False) and (name_low.endswith(".blk") or name_low.endswith(".pck")):
+                    return True
+                if entry.is_dir(follow_symlinks=False) and not entry.name.startswith("."):
+                    subdirs.append(Path(entry.path))
+            for sd in subdirs[:24]:
+                try:
+                    with os.scandir(sd) as sub_it:
+                        for sub_e in sub_it:
+                            sn = sub_e.name.lower()
+                            if sub_e.is_file(follow_symlinks=False) and (sn.endswith(".blk") or sn.endswith(".pck")):
+                                return True
+                except OSError:
+                    continue
+    except OSError:
+        return False
+    return False
+
+
 def is_valid_game_root(game_root: Path) -> bool:
     if not game_root.exists():
         return False
+    try:
+        rp = game_root.resolve()
+        home_rp = Path.home().resolve()
+        if rp == home_rp or rp == home_rp.parent or len(rp.parts) <= 1:
+            return False
+    except Exception:
+        pass
     if is_cdn_workspace_root(game_root):
         return True
     files_root = resolve_files_root(game_root)
     if not files_root.is_dir():
         return False
-    if (files_root / "Blocks").is_dir() or (files_root / "Audio").is_dir():
+    if (
+        (files_root / "Blocks").is_dir()
+        or (files_root / "Audio").is_dir()
+        or (files_root.parent / "Persistent" / "Blocks").is_dir()
+    ):
         return True
-    return next(files_root.rglob("*.blk"), None) is not None or next(files_root.rglob("*.pck"), None) is not None
+    return _has_shallow_container(files_root)
 
 
 def detect_default_final_root() -> Path:
@@ -833,6 +869,9 @@ def resolve_files_root(game_root: Path) -> Path:
         game_root / "ZenlessZoneZero_Data" / "StreamingAssets",
         game_root / "ZenlessZoneZero Game" / "ZenlessZoneZero_Data" / "StreamingAssets",
         game_root / "ZenlessZoneZero" / "ZenlessZoneZero_Data" / "StreamingAssets",
+        game_root / "games" / "ZenlessZoneZero Game" / "ZenlessZoneZero_Data" / "StreamingAssets",
+        game_root / "games" / "ZenlessZoneZero" / "ZenlessZoneZero_Data" / "StreamingAssets",
+        game_root / "ZenlessZoneZero" / "ZenlessZoneZero Game" / "ZenlessZoneZero_Data" / "StreamingAssets",
         game_root / "StreamingAssets",
     ):
         if cand.exists():
@@ -861,6 +900,8 @@ def find_blk_dirs(game_root: Path) -> list[Path]:
             seen.add(rp)
             dirs.append(p)
 
+    _add(files_root.parent / "Persistent" / "Blocks")
+    _add(game_root / "ZenlessZoneZero_Data" / "Persistent" / "Blocks")
     _add(files_root / "Blocks")
     _add(game_root / "ZenlessZoneZero_Data" / "StreamingAssets" / "Blocks")
     for base in (game_root, files_root.parent, files_root.parent.parent):
@@ -884,7 +925,7 @@ def load_res_version_order(files_root: Path) -> dict[str, int]:
     cands: list[Path] = []
     sig_parts: list[tuple[str, int, int]] = []
     for name in ("res_version_persist", "data_version_persist"):
-        for cand in (files_root / name, files_root.parent / name):
+        for cand in (files_root / name, files_root.parent / name, files_root.parent / "Persistent" / name):
             if cand.is_file():
                 try:
                     st = cand.stat()
@@ -1233,6 +1274,39 @@ def release_os_memory() -> None:
             pass
 
 
+def _is_windows_vm_display() -> bool:
+    if not is_windows():
+        return False
+    try:
+        class _DISPLAY_DEVICEW(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_uint32),
+                ("DeviceName", ctypes.c_wchar * 32),
+                ("DeviceString", ctypes.c_wchar * 128),
+                ("StateFlags", ctypes.c_uint32),
+                ("DeviceID", ctypes.c_wchar * 128),
+                ("DeviceKey", ctypes.c_wchar * 128),
+            ]
+
+        dd = _DISPLAY_DEVICEW()
+        dd.cb = ctypes.sizeof(_DISPLAY_DEVICEW)
+        vm_tokens = (
+            "microsoft basic", "vmware", "virtualbox", "vbox", "qxl",
+            "virtio", "parallels", "hyper-v", "bochs", "red hat",
+            "citrix", "remote", "llvmpipe",
+        )
+        i = 0
+        while ctypes.windll.user32.EnumDisplayDevicesW(None, i, ctypes.byref(dd), 0):
+            if dd.StateFlags & 0x1:  # DISPLAY_DEVICE_ACTIVE
+                ds = str(dd.DeviceString or "").lower()
+                if any(tok in ds for tok in vm_tokens):
+                    return True
+            i += 1
+    except Exception:
+        pass
+    return False
+
+
 def should_use_safe_opengl() -> bool:
     """Return True when MSAA / desktop OpenGL should fall back to software/0-sample mode (RDP, VMs, safe flag)."""
     safe_env = os.environ.get("OPENZENLESS_SAFE_GL", "").strip().lower()
@@ -1250,6 +1324,20 @@ def should_use_safe_opengl() -> bool:
             # SM_REMOTESESSION = 0x1000
             if ctypes.windll.user32.GetSystemMetrics(0x1000) != 0:
                 return True
+        except Exception:
+            pass
+        if _is_windows_vm_display():
+            return True
+    elif is_linux():
+        try:
+            vendors = {
+                vf.read_text(encoding="utf-8", errors="ignore").strip().lower()
+                for vf in Path("/sys/class/drm").glob("card[0-9]*/device/vendor")
+                if vf.is_file()
+            }
+            if vendors and not (vendors & {"0x10de", "0x1002", "0x8086"}):
+                if vendors & {"0x1234", "0x1b36", "0x15ad", "0x80ee"}:
+                    return True
         except Exception:
             pass
     return False
@@ -1296,6 +1384,44 @@ def configure_gpu_env(apply: bool = True) -> dict[str, str]:
     return env_vars
 
 
+def _probe_windows_hoyoplay_registry() -> list[Path]:
+    """Query Windows registry for HoYoPlay / Cognosphere ZZZ InstallPath entries."""
+    found: list[Path] = []
+    if not is_windows():
+        return found
+    try:
+        import winreg
+
+        for root_hive, subkey in (
+            (winreg.HKEY_CURRENT_USER, r"Software\Cognosphere\HYP"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        ):
+            try:
+                with winreg.OpenKey(root_hive, subkey) as k:
+                    n_sub = winreg.QueryInfoKey(k)[0]
+                    for idx in range(min(n_sub, 200)):
+                        try:
+                            sname = winreg.EnumKey(k, idx)
+                            with winreg.OpenKey(k, sname) as sk:
+                                for val_name in ("InstallPath", "InstallLocation", "GameInstallPath"):
+                                    try:
+                                        val, _ = winreg.QueryValueEx(sk, val_name)
+                                        if isinstance(val, str) and val.strip():
+                                            p = Path(val.strip())
+                                            if "zenless" in str(p).lower() or "nap" in sname.lower():
+                                                found.append(p)
+                                    except OSError:
+                                        continue
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return found
+
+
 def scan_existing_game_installs() -> list[Path]:
     """Probe common OS locations for existing ZZZ PC or Android builds."""
     home = Path.home()
@@ -1308,16 +1434,21 @@ def scan_existing_game_installs() -> list[Path]:
         home / "Downloads" / "ZenlessZoneZero Game",
     ]
     if is_windows():
-        for drv in ("C:", "D:", "E:", "F:", "G:"):
+        cands.extend(_probe_windows_hoyoplay_registry())
+        for drv in ("C:", "D:", "E:", "F:", "G:", "H:"):
             base = Path(f"{drv}/")
             if not base.exists():
                 continue
             cands.extend([
                 base / "HoYoPlay" / "games" / "ZenlessZoneZero Game",
                 base / "Program Files" / "HoYoPlay" / "games" / "ZenlessZoneZero Game",
+                base / "Program Files (x86)" / "HoYoPlay" / "games" / "ZenlessZoneZero Game",
+                base / "Program Files" / "Epic Games" / "ZenlessZoneZero" / "ZenlessZoneZero Game",
+                base / "Program Files" / "Epic Games" / "ZenlessZoneZero",
                 base / "Program Files" / "ZenlessZoneZero Game",
                 base / "Games" / "ZenlessZoneZero Game",
                 base / "ZenlessZoneZero Game",
+                base / "ZenlessZoneZero",
             ])
     elif is_macos():
         cands.extend([

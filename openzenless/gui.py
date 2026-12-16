@@ -915,6 +915,8 @@ def launch_gui(root_path: Path):
             super().__init__(parent)
             self.parent_win = parent
             self.worker: BatchExportWorker | None = None
+            self._exp_start_t = 0.0
+            self._exp_scope = "general"
             self.setWindowTitle("OpenZenless — Batch & Pipeline Export")
             _fit_to_screen(self, 900, 680)
             lay = QVBoxLayout(self)
@@ -1299,9 +1301,11 @@ def launch_gui(root_path: Path):
             spec = self._prepare_export_spec()
             if spec is None:
                 return
-            _, _, _, task = spec
+            _, scope, _, task = spec
 
             reset_export_cancel()
+            self._exp_start_t = time.monotonic()
+            self._exp_scope = str(scope or "general")
             self.log_box.clear()
             self.btn_run.setEnabled(False)
             self.btn_add_queue.setEnabled(False)
@@ -1318,6 +1322,14 @@ def launch_gui(root_path: Path):
             self.btn_add_queue.setEnabled(True)
             self.btn_cancel.setEnabled(False)
             self.log_box.appendPlainText(f"\n[Finished with exit code {rc}]")
+            dur_ms = int(max(0.0, time.monotonic() - self._exp_start_t) * 1000)
+            telemetry.send_export_telemetry_async(
+                category=self._exp_scope,
+                status="done" if rc == 0 else "failed",
+                duration_ms=dur_ms,
+                error_code="" if rc == 0 else f"exit_{rc}",
+                app_version=__version__,
+            )
             if rc == 0:
                 self.parent_win.curated_maps = load_curated_map_index()
                 self.parent_win._populate_basic_categories()
@@ -1328,6 +1340,14 @@ def launch_gui(root_path: Path):
             self.btn_add_queue.setEnabled(True)
             self.btn_cancel.setEnabled(False)
             self.log_box.appendPlainText(f"\n[ERROR] {msg}")
+            dur_ms = int(max(0.0, time.monotonic() - self._exp_start_t) * 1000)
+            telemetry.send_export_telemetry_async(
+                category=self._exp_scope,
+                status="failed",
+                duration_ms=dur_ms,
+                error_code=str(msg or "error")[:120],
+                app_version=__version__,
+            )
             QMessageBox.warning(self, "Export Error", msg)
 
         def _safe_close(self):
@@ -2341,7 +2361,7 @@ def launch_gui(root_path: Path):
             ws_lay = QVBoxLayout(ws_box)
             ws_lay.setSpacing(8)
 
-            if cfg.is_valid_game_root(initial_root):
+            if cfg.has_saved_game_root() and cfg.is_valid_game_root(initial_root):
                 start_val = str(initial_root)
             elif detected:
                 start_val = str(detected[0])
@@ -2423,9 +2443,14 @@ def launch_gui(root_path: Path):
                 self._start_ondemand_mode,
                 primary=True,
             )
+            local_body = (
+                f"Detected install: {detected[0]}"
+                if detected
+                else "Select an existing ZenlessZoneZero Game folder or pulled Android files/ directory on disk."
+            )
             self.card_local = _make_card(
                 "Local Installation (PC / Android)",
-                "Select an existing ZenlessZoneZero Game folder or pulled Android files/ directory on disk.",
+                local_body,
                 "Browse Local Folder...",
                 self._browse,
             )
@@ -8280,24 +8305,37 @@ def launch_gui(root_path: Path):
     err_sigs.report_ready.connect(_dispatch_error_report, Qt.QueuedConnection)
     error_reporting.install_global_error_hooks(on_report=err_sigs.report_ready.emit, include_qt=True)
 
-    should_index = True
-    if not cfg.has_saved_game_root() or not cfg.is_valid_game_root(root_path):
-        dlg = GameRootDialog(root_path)
-        if dlg.exec() == QDialog.Accepted:
-            root_path = dlg.selected_root
-        else:
-            should_index = False
-    files_root = cfg.resolve_files_root(root_path)
-    if should_index and not has_asset_map(root_path) and files_root.exists():
-        has_containers = any(files_root.rglob("*.blk")) or any(files_root.rglob("*.pck"))
-        if has_containers:
+    try:
+        should_index = True
+        if not cfg.has_saved_game_root() or not cfg.is_valid_game_root(root_path):
+            dlg = GameRootDialog(root_path)
+            if dlg.exec() == QDialog.Accepted:
+                root_path = dlg.selected_root
+            else:
+                should_index = False
+        if should_index and not has_asset_map(root_path) and cfg.is_valid_game_root(root_path):
             AssetMapDialog(root_path).exec()
-    win = BlkExplorerWindow(root_path)
-    active_win[0] = win
-    win.show()
-    win.raise_()
-    win.activateWindow()
-    rc = app.exec()
+        win = BlkExplorerWindow(root_path)
+        active_win[0] = win
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        rc = app.exec()
+    except Exception as exc:
+        import traceback
+
+        tb = traceback.format_exc()
+        log_env = os.environ.get("OPENZENLESS_LAUNCH_LOG", "").strip()
+        log_p = Path(log_env) if log_env else (cfg.DATA_DIR / "launch.log")
+        try:
+            log_p.parent.mkdir(parents=True, exist_ok=True)
+            with log_p.open("a", encoding="utf-8", errors="replace") as fh:
+                fh.write(f"\n[run_gui fatal] {exc}\n{tb}\n")
+        except Exception:
+            pass
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+            QMessageBox.critical(None, "OpenZenless Startup Error", f"Failed to start OpenZenless:\n{exc}\n\nLog: {log_p}")
+        sys.exit(1)
     app_closing[0] = True
     win._closing_app = True
     for th in list(_detached_threads):
