@@ -40,7 +40,7 @@
 ---
 
 > [!WARNING]
-> **Note on Windows:** As of 16.12.2026(DD/MM/YYYY), the Windows version of this project has been marked as UNSTABLE and will not work on your Windows PC (or it will idk feel free to try it out). The next version will hopefully patch all the Windows issues. Until then, we do NOT reccomend installing ANY windows build of the repository, sorry!
+> **Note on Windows:** As of 16.12.2026(DD/MM/YYYY), the Windows version of this project has been marked as UNSTABLE and some feaaures WILL NOT work on your Windows PC (or it will idk feel free to try it out). Following versions (v1.5.X) will slowly fix the underlying issues with the Windows build, thank you for your understanding.
 
 ---
 
