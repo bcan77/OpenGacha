@@ -122,6 +122,26 @@ cp -a "$ROOT_DIR/docs" "$PDIR/"
 if [ -f "$ROOT_DIR/target/x86_64-pc-windows-gnu/release/openzenless-rs.exe" ]; then
     mkdir -p "$PDIR/bin"
     cp "$ROOT_DIR/target/x86_64-pc-windows-gnu/release/openzenless-rs.exe" "$PDIR/bin/openzenless-rs.exe"
+    # MinGW-built sidecar depends on GNU runtime DLLs; ship them next to the exe so
+    # clean Windows machines (without MinGW installed) can launch it.
+    MINGW_RUNTIME_DIR="${MINGW_RUNTIME_DIR:-}"
+    if [ -z "$MINGW_RUNTIME_DIR" ]; then
+        _prog_dirs="$("$CXX" -print-search-dirs 2>/dev/null | sed -n 's/^programs: =//p')"
+        IFS=':' read -r -a _prog_arr <<< "$_prog_dirs"
+        for _d in "${_prog_arr[@]}" /usr/x86_64-w64-mingw32/bin /usr/local/x86_64-w64-mingw32/bin; do
+            if [ -f "$_d/libstdc++-6.dll" ]; then
+                MINGW_RUNTIME_DIR="$_d"
+                break
+            fi
+        done
+    fi
+    for _dll in libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll; do
+        if [ -n "$MINGW_RUNTIME_DIR" ] && [ -f "$MINGW_RUNTIME_DIR/$_dll" ]; then
+            cp "$MINGW_RUNTIME_DIR/$_dll" "$PDIR/bin/$_dll"
+        else
+            echo "[build_windows_exe] WARNING: MinGW runtime DLL not found: $_dll" >&2
+        fi
+    done
 fi
 mkdir -p "$PDIR/packaging"
 cp "$ROOT_DIR/packaging/bootstrap_env.sh" "$PDIR/packaging/"

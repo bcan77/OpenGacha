@@ -86,6 +86,44 @@ def _release_os_memory() -> None:
     cfg.release_os_memory()
 
 
+_MIN_GL_VERSION = (2, 1)
+_REQUIRED_GL_FUNCS = (
+    "glActiveTexture",
+    "glGenBuffers",
+    "glBindBuffer",
+    "glBufferData",
+    "glGenTextures",
+    "glBindTexture",
+    "glTexImage2D",
+)
+
+
+def check_gl_compatibility() -> tuple[bool, str]:
+    """Probe the current OpenGL context for the desktop GL 2.1 / GLSL 1.20 feature set."""
+    try:
+        ver_raw = gl.glGetString(gl.GL_VERSION)
+    except Exception as exc:
+        return False, f"unable to query OpenGL version ({exc})"
+    version = ver_raw.decode("utf-8", errors="ignore") if isinstance(ver_raw, (bytes, bytearray)) else str(ver_raw or "")
+    version = version.strip()
+    try:
+        rnd_raw = gl.glGetString(gl.GL_RENDERER)
+        renderer = rnd_raw.decode("utf-8", errors="ignore") if isinstance(rnd_raw, (bytes, bytearray)) else str(rnd_raw or "")
+    except Exception:
+        renderer = ""
+    renderer = renderer.strip() or "unknown renderer"
+    m = re.match(r"(\d+)\.(\d+)", version)
+    if not m:
+        return False, f"unrecognized OpenGL version '{version or 'unknown'}' ({renderer})"
+    major, minor = int(m.group(1)), int(m.group(2))
+    if (major, minor) < _MIN_GL_VERSION:
+        return False, f"OpenGL {major}.{minor} ({renderer}) is older than required OpenGL 2.1 / GLSL 1.20"
+    missing = [fn for fn in _REQUIRED_GL_FUNCS if not bool(getattr(gl, fn, None))]
+    if missing:
+        return False, f"missing OpenGL functions: {', '.join(missing)} ({renderer})"
+    return True, ""
+
+
 _COMP_DTYPES = {
     5120: np.int8,
     5121: np.uint8,
@@ -2359,6 +2397,8 @@ class _OverlayActor:
 
 
 class GLBViewport(QOpenGLWidget):
+    gl_capability_changed = Signal(bool, str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         try:
@@ -2367,6 +2407,8 @@ class GLBViewport(QOpenGLWidget):
             self.setFormat(fmt)
         except Exception:
             pass
+        self._gl_supported: bool | None = None
+        self._gl_unavailable_reason: str = ""
         self.scene: GLScene | None = None
         self.tex_ids: list[int] = []
         self._tex_max_mip: dict[int, int] = {}
@@ -2486,6 +2528,19 @@ class GLBViewport(QOpenGLWidget):
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMinimumSize(400, 320)
 
+    def gl_is_supported(self) -> bool:
+        return self._gl_supported is not False
+
+    def gl_unavailable_reason(self) -> str:
+        return self._gl_unavailable_reason
+
+    def _probe_gl_capability(self) -> bool:
+        ok, reason = check_gl_compatibility()
+        self._gl_supported = ok
+        self._gl_unavailable_reason = "" if ok else reason
+        self.gl_capability_changed.emit(ok, self._gl_unavailable_reason)
+        return ok
+
     def set_toon_preset(self, name: str):
         """Select a calibrated ZZZ toon lighting preset and repaint."""
         if name in self._toon_presets:
@@ -2526,7 +2581,13 @@ class GLBViewport(QOpenGLWidget):
         self._scene_render_settings = None
 
     def set_scene(self, scene: GLScene):
-        gl_ok = self.isValid()
+        if self.isValid() and self._gl_supported is None:
+            self.makeCurrent()
+            try:
+                self._probe_gl_capability()
+            finally:
+                self.doneCurrent()
+        gl_ok = self.isValid() and self._gl_supported is not False
         if gl_ok:
             self.makeCurrent()
             self._free_vbos()
@@ -2565,7 +2626,7 @@ class GLBViewport(QOpenGLWidget):
         )
         self._nav_timer.stop()
         self._keys_held.clear()
-        if self.isValid():
+        if self.isValid() and self._gl_supported is not False:
             self.makeCurrent()
             self._free_vbos()
             self._free_textures()
@@ -2827,6 +2888,8 @@ class GLBViewport(QOpenGLWidget):
 
     def capture_png_image(self) -> QImage:
         """Render the viewport to a QImage, guaranteeing 8-bit alpha for Transparent PNG."""
+        if self._gl_supported is False:
+            return QImage()
         if getattr(self, "backdrop_mode", "Default") != "Transparent PNG" or not self.isValid():
             self.repaint()
             return self.grabFramebuffer()
@@ -3364,6 +3427,10 @@ class GLBViewport(QOpenGLWidget):
         )
 
     def initializeGL(self):
+        if not self._probe_gl_capability():
+            self._gpu_renderer = f"Unsupported OpenGL ({self._gl_unavailable_reason})"
+            self._gpu_skin_supported = False
+            return
         try:
             raw_r = gl.glGetString(gl.GL_RENDERER)
             r_str = raw_r.decode("utf-8", errors="ignore") if isinstance(raw_r, bytes) else str(raw_r or "")
@@ -3551,6 +3618,8 @@ class GLBViewport(QOpenGLWidget):
         return proj
 
     def resizeGL(self, w: int, h: int):
+        if self._gl_supported is False:
+            return
         h = max(1, h)
         gl.glViewport(0, 0, w, h)
         self._set_projection(w, h)
@@ -3570,6 +3639,10 @@ class GLBViewport(QOpenGLWidget):
         return planes
 
     def paintGL(self):
+        if self._gl_supported is None:
+            self._probe_gl_capability()
+        if not self._gl_supported:
+            return
         pr_cfg = self._toon_presets.get(self.toon_preset) or next(iter(self._toon_presets.values()))
         bm = getattr(self, "backdrop_mode", "Default")
         is_default_bg = (bm == "Default")
@@ -3910,7 +3983,7 @@ class GLBViewport(QOpenGLWidget):
         self.update()
 
     def add_overlay_actor(self, actor: _OverlayActor) -> int:
-        if self.isValid() and not actor.tex_ids and actor.scene is not None:
+        if self.isValid() and self._gl_supported is not False and not actor.tex_ids and actor.scene is not None:
             self.makeCurrent()
             actor.tex_ids = self._upload_scene_tex_list(actor.scene, record_mips=False)
             self.doneCurrent()
@@ -3920,7 +3993,7 @@ class GLBViewport(QOpenGLWidget):
         return idx
 
     def clear_overlay_actors(self):
-        if self.isValid():
+        if self.isValid() and self._gl_supported is not False:
             self.makeCurrent()
             self._free_overlay_actors(delete_gl=True)
             self.doneCurrent()
@@ -5395,6 +5468,7 @@ class NativeViewerWidget(QWidget):
         self._vfx_preview_duration: float = 0.0
         self._char_effect_events: dict | None = None
         self._scene_effects_doc: dict | None = None
+        self._gl_unavailable_reason: str = ""
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
@@ -5600,9 +5674,22 @@ class NativeViewerWidget(QWidget):
         right_lay.setContentsMargins(0, 0, 0, 0)
         right_lay.setSpacing(4)
 
+        self.gl_warning_lbl = QLabel("")
+        self.gl_warning_lbl.setWordWrap(True)
+        self.gl_warning_lbl.setAlignment(Qt.AlignCenter)
+        self.gl_warning_lbl.setTextFormat(Qt.RichText)
+        self.gl_warning_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.gl_warning_lbl.setStyleSheet(
+            "QLabel { background: #3b1d0a; color: #fcd34d; border: 1px solid #b45309; "
+            "border-radius: 8px; padding: 18px 22px; font-size: 13px; }"
+        )
+        self.gl_warning_lbl.setVisible(False)
+        right_lay.addWidget(self.gl_warning_lbl, 1)
+
         self.viewport = GLBViewport()
         self.viewport._stats_cb = self._on_render_stats
         self.viewport._fly_mode_cb = self._on_fly_mode_hotkey
+        self.viewport.gl_capability_changed.connect(self._on_gl_capability_changed, Qt.QueuedConnection)
         right_lay.addWidget(self.viewport, 1)
 
         self.anim_bar_widget = QWidget()
@@ -5670,6 +5757,30 @@ class NativeViewerWidget(QWidget):
         splitter.addWidget(right_pane)
         splitter.setStretchFactor(1, 1)
         root.addWidget(splitter, 1)
+
+    def _on_gl_capability_changed(self, ok: bool, reason: str):
+        if ok:
+            self._gl_unavailable_reason = ""
+            self.gl_warning_lbl.setVisible(False)
+            self.viewport.setVisible(True)
+            return
+        self._gl_unavailable_reason = reason or "OpenGL 2.1+ context unavailable"
+        self.gl_warning_lbl.setText(
+            "<b>3D Viewer unavailable — OpenGL 2.1+ (GLSL 1.20) is required.</b><br><br>"
+            f"Detected: {self._gl_unavailable_reason}<br><br>"
+            "This usually happens in Windows VMs or Remote Desktop sessions using the "
+            "Microsoft Basic Display Adapter / GDI Generic renderer. Enable 3D acceleration "
+            "or install a GPU driver to use the 3D Viewer; Basic and Advanced export modes "
+            "remain fully functional."
+        )
+        self.gl_warning_lbl.setVisible(True)
+        self.viewport.setVisible(False)
+        self.status_lbl.setText("3D Viewer unavailable — OpenGL 2.1+ required")
+        self.status_lbl.setToolTip(f"OpenGL compatibility check failed: {self._gl_unavailable_reason}")
+
+    def _warn_gl_unavailable(self) -> None:
+        reason = self.viewport.gl_unavailable_reason() or "OpenGL 2.1+ context unavailable"
+        self._on_gl_capability_changed(False, reason)
 
     def _toggle_wire(self, checked: bool):
         self.viewport.wireframe = checked
@@ -5935,9 +6046,13 @@ class NativeViewerWidget(QWidget):
             node.setText(0, f"{node.text(0)} ({node.childCount()})")
             if node not in (chars_node, maps_node) and node.childCount() == 0:
                 node.setHidden(True)
-        self.status_lbl.setText(
-            f"Native 3D Viewer • {len(seen)} .glb, {len(seen_vfx)} VFX in {cfg.FINAL_ROOT}"
-        )
+        if not self.viewport.gl_is_supported():
+            self.status_lbl.setText("3D Viewer unavailable — OpenGL 2.1+ required")
+            self.status_lbl.setToolTip(f"OpenGL compatibility check failed: {self._gl_unavailable_reason}")
+        else:
+            self.status_lbl.setText(
+                f"Native 3D Viewer • {len(seen)} .glb, {len(seen_vfx)} VFX in {cfg.FINAL_ROOT}"
+            )
 
     def _filter_tree(self, txt: str):
         q = txt.strip().lower()
@@ -5957,6 +6072,9 @@ class NativeViewerWidget(QWidget):
             self.load_model(Path(p))
 
     def load_model(self, path: Path):
+        if not self.viewport.gl_is_supported():
+            self._warn_gl_unavailable()
+            return
         if self.viewport.scene is not None:
             self._stop_animation()
             self._anim_clip = None
@@ -6275,6 +6393,9 @@ class NativeViewerWidget(QWidget):
 
     def load_vfx_preview(self, bundle_path: Path):
         """Preview a standalone `vfx_bundle.json` on the 3D viewport grid."""
+        if not self.viewport.gl_is_supported():
+            self._warn_gl_unavailable()
+            return
         self.unload_scene("load_vfx")
         try:
             bdoc = json.loads(bundle_path.read_text(encoding="utf-8", errors="ignore"))
@@ -6538,6 +6659,11 @@ class NativeViewerWidget(QWidget):
         if gen is not None and gen != self._load_generation:
             del scene
             _release_os_memory()
+            return
+        if not self.viewport.gl_is_supported():
+            del scene
+            _release_os_memory()
+            self._warn_gl_unavailable()
             return
         self._last_model_path = scene.source_path
         self._stop_animation()
