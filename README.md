@@ -111,28 +111,44 @@ Future game branches auto-register via `game_module.json` — drop in a module p
 ## Screenshots
 
 <p align="center">
-  <a href="docs/screenshots/viewer_3d.png">
-    <img src="docs/screenshots/viewer_3d.png" alt="OpenGacha Native 3D Viewer — Zenless Zone Zero character in toon shader with attached weapons, skybox and animation strip" width="100%" />
+  <a href="docs/screenshots/launcher.png">
+    <img src="docs/screenshots/launcher.png" alt="OpenGacha Main Launcher — Endfield industrial-tactical hub with target game registry and component deployment" width="100%" />
   </a>
   <br/>
-  <sub><strong>Native GPU 3D Viewer</strong> — toon presets, skybox dome, attached weapons, skeleton overlay &amp; animation scrubbing.</sub>
+  <sub><strong>OpenGacha Launcher</strong> — Endfield industrial-tactical hub with target game registry, component deployment &amp; one-click studio launch.</sub>
 </p>
 
 <table>
   <tr>
     <td width="50%" valign="top">
       <a href="docs/screenshots/basic_mode.png">
-        <img src="docs/screenshots/basic_mode.png" alt="OpenGacha Basic Mode — character catalog with portraits, stats and export inspector" width="100%" />
+        <img src="docs/screenshots/basic_mode.png" alt="OpenGacha ZZZ Basic Mode — character catalog with portraits, stats and export inspector" width="100%" />
       </a>
       <br/>
-      <sub><strong>Basic Mode</strong> — curated catalog, portraits, stats, skin variants &amp; one-click export.</sub>
+      <sub><strong>ZZZ Basic Mode</strong> — curated catalog, portraits, stats, skin variants &amp; one-click export.</sub>
     </td>
     <td width="50%" valign="top">
       <a href="docs/screenshots/advanced_mode.png">
-        <img src="docs/screenshots/advanced_mode.png" alt="OpenGacha Advanced Mode — raw directories, Wwise WEM browser and properties panel" width="100%" />
+        <img src="docs/screenshots/advanced_mode.png" alt="OpenGacha ZZZ Archives — raw archive tree, Wwise WEM browser and properties panel" width="100%" />
       </a>
       <br/>
-      <sub><strong>Advanced Mode</strong> — raw directories, archive inspector, Wwise WEM browser &amp; properties.</sub>
+      <sub><strong>ZZZ Archives Mode</strong> — raw directories, archive inspector, Wwise WEM browser &amp; properties.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/viewer_3d.png">
+        <img src="docs/screenshots/viewer_3d.png" alt="OpenGacha Native 3D Viewer — Zenless Zone Zero character in toon shader with attached weapons, skybox and animation timeline" width="100%" />
+      </a>
+      <br/>
+      <sub><strong>Native GPU 3D Viewer</strong> — toon presets, skybox dome, attached weapons, skeleton overlay &amp; animation timeline.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/hsr_studio.png">
+        <img src="docs/screenshots/hsr_studio.png" alt="OpenGacha Honkai: Star Rail Studio — 3-pane Endfield layout with categories, asset index and inspector" width="100%" />
+      </a>
+      <br/>
+      <sub><strong>Honkai: Star Rail Studio</strong> — 3-pane Endfield layout, auto-sorted categories &amp; isolated HSR settings.</sub>
     </td>
   </tr>
   <tr>
