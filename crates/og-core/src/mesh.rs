@@ -10,8 +10,9 @@ use crate::anim::{build_workspace_tos, unity_crc32, UnityAnimationClip};
 use crate::texture::{decode_texture_rgba_in_cab, encode_png_rgba, UnityTexture2D};
 use crate::unity::{
     read_named_object_header, BinReader, PPtr, SerializedFile, StreamingInfo, UnityGameObject,
-    UnityMaterial, UnityMeshFilter, UnityMeshRenderer, UnityObjectInfo, UnitySkinnedMeshRenderer,
-    UnityTransform, UnityWorkspace,
+    UnityMaterial, UnityMeshFilter, UnityMeshRenderer, UnityMonoBehaviourHeader,
+    UnityNapLodMeshFilter, UnityObjectInfo, UnitySkinnedMeshRenderer, UnityTransform,
+    UnityWorkspace,
 };
 use crate::{OzError, Result};
 
@@ -1497,7 +1498,7 @@ impl GlbBuilder {
         m_idx
     }
 
-    fn append_mesh(&mut self, mesh: &UnityMesh, mat_indices: &[usize]) -> Result<Option<usize>> {
+    fn append_mesh(&mut self, mesh: &UnityMesh, mat_indices: &[Option<usize>]) -> Result<Option<usize>> {
         let n_v = mesh.vertices.len();
         if n_v == 0 || mesh.indices.is_empty() {
             return Ok(None);
@@ -1666,7 +1667,7 @@ impl GlbBuilder {
                 "indices": idx_acc,
                 "mode": 4,
             });
-            if let Some(&m_idx) = mat_indices.get(si).or_else(|| mat_indices.first()) {
+            if let Some(m_idx) = mat_indices.get(si).copied().flatten() {
                 prim["material"] = json!(m_idx);
             }
             if !morph_targets.is_empty() {
@@ -1699,7 +1700,7 @@ impl GlbBuilder {
             self.bin.push(0);
         }
         let mut doc = json!({
-            "asset": { "version": "2.0", "generator": "OpenZenless-rs Phase 2c" },
+            "asset": { "version": "2.0", "generator": "OpenGacha opengacha-rs v2.1.0" },
             "scene": 0,
             "scenes": [{ "nodes": root_nodes }],
             "nodes": self.nodes,
@@ -1754,7 +1755,8 @@ impl GlbBuilder {
 /// Pack a standalone `UnityMesh` into a binary glTF 2.0 (`.glb`) container.
 pub fn export_mesh_glb(mesh: &UnityMesh, materials: &[GlbMaterialInput]) -> Result<Vec<u8>> {
     let mut b = GlbBuilder::default();
-    let mat_indices: Vec<usize> = materials.iter().map(|m| b.add_material(m)).collect();
+    let mat_indices: Vec<Option<usize>> =
+        materials.iter().map(|m| Some(b.add_material(m))).collect();
     let Some(m_idx) = b.append_mesh(mesh, &mat_indices)? else {
         return Err(OzError::InvalidFormat(format!(
             "Mesh '{}' has no geometry to export",
@@ -1778,7 +1780,9 @@ fn is_proxy_object_name(name: &str) -> bool {
         "navmesh",
         "occluder",
         "shadowproxy",
+        "proxyshadow",
         "lod_proxy",
+        "_lod3",
         "proxy_",
         "airwall",
         "blockbox",
@@ -1845,10 +1849,51 @@ pub fn export_scene_glb_with_options(
     let mut mf_by_go: HashMap<(usize, i64), (usize, PPtr)> = HashMap::new();
     let mut mr_by_go: HashMap<(usize, i64), (usize, UnityMeshRenderer)> = HashMap::new();
     let mut smr_by_go: HashMap<(usize, i64), (usize, UnitySkinnedMeshRenderer)> = HashMap::new();
+    let mut nap_mesh_by_go: HashMap<(usize, i64), (usize, PPtr)> = HashMap::new();
+    let mut mesh_by_name_lc: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut lod_mesh_names_by_go: HashMap<(usize, i64), Vec<String>> = HashMap::new();
 
     for (ci, cab) in ws.files.iter().enumerate() {
-        for obj in &cab.sf.objects {
+        for (oi, obj) in cab.sf.objects.iter().enumerate() {
             match obj.class_id {
+                43 => {
+                    if let Some(nm) = cab.sf.read_object_name(&cab.raw, obj) {
+                        let nl = nm.trim().to_ascii_lowercase();
+                        if !nl.is_empty() {
+                            // Prefer non-LOD1/2/3 entries when duplicate names exist.
+                            let is_low_lod = nl.ends_with("_lod1")
+                                || nl.ends_with("_lod2")
+                                || nl.ends_with("_lod3");
+                            mesh_by_name_lc
+                                .entry(nl)
+                                .and_modify(|slot| {
+                                    if !is_low_lod {
+                                        *slot = (ci, oi);
+                                    }
+                                })
+                                .or_insert((ci, oi));
+                        }
+                    }
+                }
+                114 => {
+                    if obj.byte_size >= 32 && obj.byte_size <= 16_384 {
+                        if let Ok(mb) = UnityMonoBehaviourHeader::parse(&cab.sf, &cab.raw, obj) {
+                            let raw_tail = mb.raw_payload(&cab.sf, &cab.raw, obj);
+                            if !raw_tail.is_empty() {
+                                if let Some(mname) = extract_nap_lod_mesh_name(raw_tail) {
+                                    if let Some((t_ci, go_obj)) =
+                                        ws.resolve_pptr(ci, mb.game_object)
+                                    {
+                                        lod_mesh_names_by_go
+                                            .entry((t_ci, go_obj.path_id))
+                                            .or_default()
+                                            .push(mname);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 1 => {
                     if let Ok(go) = UnityGameObject::parse(&cab.sf, &cab.raw, obj) {
                         go_map.insert((ci, obj.path_id), go);
@@ -1880,7 +1925,15 @@ pub fn export_scene_glb_with_options(
                         }
                     }
                 }
-                _ => {}
+                _ => {
+                    if obj.byte_size >= 32 {
+                        if let Some(nap) = UnityNapLodMeshFilter::probe(&cab.sf, &cab.raw, obj) {
+                            nap_mesh_by_go
+                                .entry((ci, nap.game_object.path_id))
+                                .or_insert((ci, nap.mesh));
+                        }
+                    }
+                }
             }
         }
     }
@@ -2157,6 +2210,90 @@ pub fn export_scene_glb_with_options(
         }
     }
 
+    // Detached SkinnedMeshRenderer GameObjects (body / hair / face / outfit parts living in their own
+    // CABs, not parented under the prefab root): attach them whenever any of their bones resolves into
+    // the skeleton that was already built.
+    {
+        let mut go_to_tr: HashMap<(usize, i64), (usize, i64)> = HashMap::new();
+        for (&(tci, tpid), tr) in &tr_map {
+            if let Some((gci, gobj)) = ws.resolve_pptr(tci, tr.game_object) {
+                go_to_tr.insert((gci, gobj.path_id), (tci, tpid));
+            }
+        }
+        let mut detached: Vec<(usize, i64)> = Vec::new();
+        for (go_key, (smr_ci, smr)) in &smr_by_go {
+            let Some(&tr_key) = go_to_tr.get(go_key) else {
+                continue;
+            };
+            if tr_to_node.contains_key(&tr_key) {
+                continue;
+            }
+            let hits_skeleton = smr.bones.iter().any(|&bp| {
+                ws.resolve_pptr(*smr_ci, bp)
+                    .is_some_and(|(bci, bobj)| tr_to_node.contains_key(&(bci, bobj.path_id)))
+            });
+            if hits_skeleton {
+                detached.push(tr_key);
+            }
+        }
+        detached.sort_unstable();
+        for (mut d_ci, mut d_pid) in detached {
+            let mut guard = 0usize;
+            while guard < 128 {
+                guard += 1;
+                let Some(cur) = tr_map.get(&(d_ci, d_pid)) else {
+                    break;
+                };
+                if cur.father.is_null() {
+                    break;
+                }
+                let Some((p_ci, p_obj)) = ws.resolve_pptr(d_ci, cur.father) else {
+                    break;
+                };
+                if !tr_map.contains_key(&(p_ci, p_obj.path_id)) {
+                    break;
+                }
+                d_ci = p_ci;
+                d_pid = p_obj.path_id;
+            }
+            if !visited.contains(&(d_ci, d_pid)) {
+                if let Some(n) = build_nodes(
+                    d_ci,
+                    d_pid,
+                    None,
+                    "",
+                    true,
+                    ws,
+                    &tr_map,
+                    &go_map,
+                    &mut b,
+                    &mut tr_to_node,
+                    &mut path_index,
+                    &mut visited,
+                ) {
+                    root_nodes.push(n);
+                }
+            }
+        }
+    }
+
+    if std::env::var_os("OG_DEBUG_SCENE").is_some() {
+        let mut smr_bone_ok = 0usize;
+        for (smr_ci, smr) in smr_by_go.values() {
+            if smr.bones.iter().any(|&bp| {
+                ws.resolve_pptr(*smr_ci, bp)
+                    .is_some_and(|(bci, bobj)| tr_to_node.contains_key(&(bci, bobj.path_id)))
+            }) {
+                smr_bone_ok += 1;
+            }
+        }
+        eprintln!(
+            "[scene-debug] go={} tr={} mf={} mr={} smr={} smr_with_built_bones={} nodes_built={} roots={}",
+            go_map.len(), tr_map.len(), mf_by_go.len(), mr_by_go.len(), smr_by_go.len(),
+            smr_bone_ok, tr_to_node.len(), root_nodes.len()
+        );
+    }
+
     // Bone name lookup fallback for cross-CAB outfits / weapons whose bone PPtrs miss locally.
     let mut node_by_name_lc: HashMap<String, usize> = HashMap::new();
     for (ni, nd) in b.nodes.iter().enumerate() {
@@ -2219,7 +2356,7 @@ pub fn export_scene_glb_with_options(
 
     let mut mesh_exported = 0usize;
     let mut joint_total = 0usize;
-    let mut mesh_cache: HashMap<(usize, i64, Vec<usize>), Option<usize>> = HashMap::new();
+    let mut mesh_cache: HashMap<(usize, i64, Vec<Option<usize>>), Option<usize>> = HashMap::new();
     let mut node_morphs: HashMap<usize, MorphTargetLookup> = HashMap::new();
 
     for (&(tr_ci, tr_pid), &node_idx) in &tr_to_node {
@@ -2240,14 +2377,68 @@ pub fn export_scene_glb_with_options(
 
         // SkinnedMeshRenderer takes priority over MeshFilter
         if let Some((smr_ci, smr)) = smr_by_go.get(&go_key) {
-            let Some((m_ci, m_obj)) = ws.resolve_pptr(*smr_ci, smr.mesh) else {
+            let dbg = std::env::var_os("OG_DEBUG_SCENE").is_some();
+            let resolved_mesh: Option<(usize, &UnityObjectInfo)> = if !smr.mesh.is_null() {
+                ws.resolve_pptr(*smr_ci, smr.mesh)
+            } else {
+                let child_nm = go_map
+                    .get(&go_key)
+                    .map(|g| g.name.as_str())
+                    .unwrap_or("");
+                let root_nm = root_nodes
+                    .first()
+                    .and_then(|&rn| b.nodes[rn].get("name").and_then(|v| v.as_str()))
+                    .unwrap_or("");
+                let mut found: Option<(usize, &UnityObjectInfo)> = None;
+                if let Some(cands) = lod_mesh_names_by_go.get(&go_key) {
+                    for cand in cands {
+                        if let Some(&(mc, mo)) = mesh_by_name_lc.get(cand) {
+                            found = Some((mc, &ws.files[mc].sf.objects[mo]));
+                            break;
+                        }
+                    }
+                }
+                if found.is_none() && !child_nm.is_empty() {
+                    let cl = child_nm.to_ascii_lowercase();
+                    let rl = root_nm.to_ascii_lowercase();
+                    let keys = [
+                        format!("separatemesh_{rl}_{cl}"),
+                        format!("separatemesh_{rl}_model_{cl}"),
+                        cl,
+                    ];
+                    for k in &keys {
+                        if let Some(&(mc, mo)) = mesh_by_name_lc.get(k) {
+                            found = Some((mc, &ws.files[mc].sf.objects[mo]));
+                            break;
+                        }
+                    }
+                }
+                if found.is_none() {
+                    found = nap_mesh_by_go
+                        .get(&go_key)
+                        .and_then(|&(sc, mp)| ws.resolve_pptr(sc, mp));
+                }
+                if dbg {
+                    let nm = found.map(|(mc, mo)| ws.files[mc].sf.read_object_name(&ws.files[mc].raw, mo).unwrap_or_default());
+                    eprintln!(
+                        "[scene-debug] SMR node {node_idx} ('{child_nm}'): null m_Mesh -> nap_lod={:?} resolved={:?}",
+                        lod_mesh_names_by_go.get(&go_key),
+                        nm
+                    );
+                }
+                found
+            };
+            let Some((m_ci, m_obj)) = resolved_mesh else {
+                if dbg {
+                    eprintln!("[scene-debug] SMR node {node_idx}: mesh PPtr unresolved (file_id={}, path_id={})", smr.mesh.file_id, smr.mesh.path_id);
+                }
                 continue;
             };
-            let mat_idxs: Vec<usize> = smr
+            let mat_idxs: Vec<Option<usize>> = smr
                 .base
                 .materials
                 .iter()
-                .filter_map(|&mp| resolve_mat(&mut b, *smr_ci, mp))
+                .map(|&mp| resolve_mat(&mut b, *smr_ci, mp))
                 .collect();
             let cache_k = (m_ci, m_obj.path_id, mat_idxs.clone());
             let mut bind_poses_copy = Vec::new();
@@ -2265,17 +2456,26 @@ pub fn export_scene_glb_with_options(
                 }
                 cached
             } else {
-                let Ok(umesh) = UnityMesh::parse_in_cab(
+                let umesh = match UnityMesh::parse_in_cab(
                     &ws.files[m_ci].sf,
                     &ws.files[m_ci].raw,
                     m_obj,
                     Some(ws),
                     Some(m_ci),
-                ) else {
-                    continue;
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        if dbg {
+                            eprintln!("[scene-debug] SMR node {node_idx}: mesh parse failed: {e}");
+                        }
+                        continue;
+                    }
                 };
                 bind_poses_copy = umesh.bind_poses.clone();
                 let res = b.append_mesh(&umesh, &mat_idxs)?;
+                if dbg && res.is_none() {
+                    eprintln!("[scene-debug] SMR node {node_idx}: append_mesh returned None (verts={})", umesh.vertices.len());
+                }
                 mesh_cache.insert(cache_k, res);
                 if res.is_some() {
                     mesh_exported += 1;
@@ -2329,17 +2529,21 @@ pub fn export_scene_glb_with_options(
                     b.nodes[node_idx]["skin"] = json!(skin_idx);
                 }
             }
-        } else if let Some((mf_ci, mesh_pptr)) = mf_by_go.get(&go_key) {
+        } else if let Some((mf_ci, mesh_pptr)) = mf_by_go
+            .get(&go_key)
+            .filter(|(_, mp)| !mp.is_null())
+            .or_else(|| nap_mesh_by_go.get(&go_key))
+        {
             let Some((m_ci, m_obj)) = ws.resolve_pptr(*mf_ci, *mesh_pptr) else {
                 continue;
             };
-            let mat_idxs: Vec<usize> = mr_by_go
+            let mat_idxs: Vec<Option<usize>> = mr_by_go
                 .get(&go_key)
                 .map(|(mr_ci, mr)| {
                     mr.base
                         .materials
                         .iter()
-                        .filter_map(|&mp| resolve_mat(&mut b, *mr_ci, mp))
+                        .map(|&mp| resolve_mat(&mut b, *mr_ci, mp))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -2449,6 +2653,25 @@ pub fn export_scene_glb_with_options(
         joint_count: joint_total,
         animation_count,
     })
+}
+
+/// Extract the lowercase mesh stem from a ZZZ `NapLodController` MonoBehaviour raw payload
+/// containing a path like `Assets/.../<MeshName>.mesh`.
+fn extract_nap_lod_mesh_name(raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    let mesh_pos = text.to_ascii_lowercase().find(".mesh")?;
+    let before = &text[..mesh_pos];
+    let after_assets = before.rfind("Assets").map(|i| &before[i..]).unwrap_or(before);
+    let stem = after_assets
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.');
+    if stem.len() >= 2 {
+        Some(stem.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 fn resolve_anim_node(idx: &NodePathIndex, root_nodes: &[usize], path_hash: u32) -> Option<usize> {

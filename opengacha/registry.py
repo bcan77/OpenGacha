@@ -48,8 +48,8 @@ def _zzz_default_descriptor() -> GameDescriptor:
         ComponentSpec(
             id="zzz_module",
             name="ZZZ Explorer Module & OZ v5 Index",
-            description="Curated UI explorer, OZ v5 prebuilt index snapshot, toon shader presets & texture section map.",
-            required=True,
+            description="Optional curated ZZZ UI explorer, OZ v5 index snapshot & toon shader presets.",
+            required=False,
             category="module",
             size_hint="~18 MB",
             install_kind="game_module",
@@ -57,8 +57,8 @@ def _zzz_default_descriptor() -> GameDescriptor:
         ),
         ComponentSpec(
             id="opengacha_rs",
-            name="OpenGacha Native Rust Engine (opengacha-rs)",
-            description="Zero-dependency Unity/mhy1/UnityFS/ACL v2/WEM/GLB & parallel indexer binary.",
+            name="HoYoverse Common Assets (opengacha-rs)",
+            description="Shared native UnityFS / Asb / Block / mhy1 / ACL v2 / WEM / GLB engine required by all HoYoverse games.",
             required=True,
             category="engine",
             size_hint="~5 MB",
@@ -124,6 +124,45 @@ def _zzz_default_descriptor() -> GameDescriptor:
     )
 
 
+def _hsr_default_descriptor() -> GameDescriptor:
+    comps = (
+        ComponentSpec(
+            id="hsr_module",
+            name="Honkai: Star Rail Explorer Module",
+            description="Optional HSR container browser, asset classifier & native export UI (included locally).",
+            required=False,
+            category="module",
+            size_hint="~1 MB",
+            install_kind="game_module",
+            game_id="hsr",
+        ),
+        ComponentSpec(
+            id="opengacha_rs",
+            name="HoYoverse Common Assets (opengacha-rs)",
+            description="Shared native UnityFS / Asb / Block / mhy1 / ACL v2 / WEM / GLB engine required by all HoYoverse games.",
+            required=True,
+            category="engine",
+            size_hint="~5 MB",
+            install_kind="rust_engine",
+            game_id="hsr",
+        ),
+    )
+    return GameDescriptor(
+        id="hsr",
+        name="Honkai: Star Rail",
+        short_code="HSR // HKRPG",
+        subtitle="Characters, Light Cones, Monsters, NPCs, Stages, Wwise Audio & UnityFS Studio",
+        engine_tag="UNITY // ASB // WWISE",
+        branch="HonkaiStarRail",
+        status="available",
+        accent_color="#38bdf8",
+        module_package="openhkrpg",
+        repo_archive_url="",
+        components=comps,
+        hyp_biz="hkrpg_global",
+    )
+
+
 def game_install_dir(game_id: str) -> Path:
     """Return the per-game module directory under `DATA_DIR/games/<game_id>`."""
     clean = str(game_id or "").strip().lower()
@@ -170,6 +209,7 @@ class GameRegistry:
     def __init__(self, *, discover_external: bool = True):
         self._games: dict[str, GameDescriptor] = {}
         self.register_game(_zzz_default_descriptor())
+        self.register_game(_hsr_default_descriptor())
         if discover_external:
             self.discover_installed_modules()
 

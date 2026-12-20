@@ -31,6 +31,7 @@ jobs:
           files = sorted(
               list(pathlib.Path("opengacha").glob("*.py"))
               + list(pathlib.Path("openzenless").glob("*.py"))
+              + list(pathlib.Path("openhkrpg").glob("*.py"))
               + list(pathlib.Path("tests").glob("*.py"))
               + [pathlib.Path("opengacha.py"), pathlib.Path("openzenless.py")]
           )
@@ -46,7 +47,7 @@ jobs:
         run: |
           import ast, pathlib
           bad = {}
-          for p in sorted(list(pathlib.Path("opengacha").glob("*.py")) + list(pathlib.Path("openzenless").glob("*.py"))):
+          for p in sorted(list(pathlib.Path("opengacha").glob("*.py")) + list(pathlib.Path("openzenless").glob("*.py")) + list(pathlib.Path("openhkrpg").glob("*.py"))):
               if p.name == "blender_convert.py":
                   continue
               tree = ast.parse(p.read_text(encoding="utf-8"))

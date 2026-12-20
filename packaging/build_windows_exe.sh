@@ -33,6 +33,7 @@ cp "$ROOT_DIR/README.md" "$PDIR/"
 [ -f "$ROOT_DIR/LICENSE" ] && cp "$ROOT_DIR/LICENSE" "$PDIR/"
 cp -a "$ROOT_DIR/opengacha" "$PDIR/"
 cp -a "$ROOT_DIR/openzenless" "$PDIR/"
+cp -a "$ROOT_DIR/openhkrpg" "$PDIR/"
 cp -a "$ROOT_DIR/assets" "$PDIR/"
 cp -a "$ROOT_DIR/docs" "$PDIR/"
 

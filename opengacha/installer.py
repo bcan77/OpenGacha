@@ -339,11 +339,22 @@ def _install_game_module(
     if override_url or not local_pkg.is_file():
         url = override_url or game.repo_archive_url
         if not url:
-            raise RuntimeError(f"No archive URL configured for game module '{game.id}'.")
+            raise RuntimeError(
+                f"The '{game.name}' explorer module (branch '{game.branch}') is not published yet. "
+                f"Use opengacha-rs --game {game.id} from the CLI in the meantime."
+            )
         _prog(prog_cb, log_cb, 10, f"Fetching {game.name} module from {url}...")
         with tempfile.TemporaryDirectory(prefix="og_mod_") as td:
             zpath = Path(td) / f"{game.id}.zip"
-            _download_file(url, zpath, log_cb=log_cb, prog_cb=prog_cb, cancel_event=cancel_event, label=game.name)
+            try:
+                _download_file(url, zpath, log_cb=log_cb, prog_cb=prog_cb, cancel_event=cancel_event, label=game.name)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    raise RuntimeError(
+                        f"The '{game.name}' module branch ('{game.branch}') is not published on GitHub yet (HTTP 404). "
+                        f"The native Rust engine (opengacha-rs --game {game.id}) is ready for CLI use."
+                    ) from exc
+                raise
             _check_cancel(cancel_event)
             _prog(prog_cb, log_cb, 92, f"Extracting {game.name} module into {gdir}...")
             _extract_module_archive(zpath, gdir, game)

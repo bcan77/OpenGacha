@@ -81,8 +81,8 @@ impl GameProfile {
                 id: "hsr",
                 name: "Honkai: Star Rail",
                 branch: "HonkaiStarRail",
-                containers: &["asb", "unity3d", "blk", "pck", "bnk"],
-                status: "planned_engine_ready",
+                containers: &["asb", "block", "unity3d", "blk", "pck", "bnk"],
+                status: "active",
             },
             Self::HonkaiImpact3 => GameProfileMeta {
                 id: "hi3",
@@ -144,6 +144,7 @@ pub fn resolve_files_root_for(profile: GameProfile, game_root: &Path) -> PathBuf
         ],
         GameProfile::HonkaiStarRail => vec![
             game_root.join("com.HoYoverse.hkrpgoversea").join("files"),
+            game_root.join("com.miHoYo.hkrpg").join("files"),
             game_root.join("StarRail_Data").join("StreamingAssets"),
             game_root
                 .join("Star Rail Games")

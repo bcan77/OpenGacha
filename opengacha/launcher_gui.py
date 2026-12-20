@@ -892,24 +892,76 @@ def launch_opengacha_gui(
         state["launcher"].activateWindow()
 
     def _open_game(gid: str) -> None:
-        if gid != "zzz":
-            return
-        launcher = state.get("launcher")
-        if launcher is not None:
-            launcher.hide()
-        cfg.release_os_memory()
-        installer.ensure_game_module_on_syspath(gid)
-        from openzenless import gui as zzz_gui
+        from PySide6.QtWidgets import QMessageBox
 
-        studio = zzz_gui.open_zzz_explorer(
-            app,
-            target_root,
-            return_to_launcher_cb=_show_launcher,
-        )
+        launcher = state.get("launcher")
+        game_desc = launcher.registry.get(gid) if launcher is not None else None
+        g_name = game_desc.name if game_desc is not None else gid.upper()
+
+        if gid not in ("zzz", "hsr"):
+            branch = game_desc.branch if game_desc is not None else gid
+            QMessageBox.information(
+                launcher,
+                f"{g_name} — Module UI Not Yet Available",
+                f"The native Rust engine adapter for {g_name} (opengacha-rs --game {gid}) is active,\n"
+                f"but the dedicated desktop Explorer UI module (branch: {branch}) is still in development.\n\n"
+                f"You can use opengacha-rs --game {gid} from the CLI in the meantime.",
+            )
+            if launcher is not None:
+                launcher.prog_lbl.setText(f"{g_name.upper()} // ENGINE READY, UI MODULE IN DEVELOPMENT")
+                launcher.show()
+                launcher.raise_()
+                launcher.activateWindow()
+            else:
+                _show_launcher()
+            return
+
+        # Keep the launcher visible with an active loading indicator until Studio is shown,
+        # so the app never appears to crash or vanish during module initialization.
+        if launcher is not None:
+            launcher.prog_lbl.setText(f"INITIALIZING {g_name.upper()} STUDIO...")
+            launcher.pbar.setRange(0, 0)
+            launcher.pbar.setVisible(True)
+            launcher.btn_launch.setEnabled(False)
+            launcher.btn_refresh.setEnabled(False)
+            app.setOverrideCursor(Qt.WaitCursor)
+            app.processEvents()
+
+        try:
+            installer.ensure_game_module_on_syspath(gid)
+            if gid == "zzz":
+                from openzenless import gui as zzz_gui
+
+                studio = zzz_gui.open_zzz_explorer(
+                    app,
+                    target_root,
+                    return_to_launcher_cb=_show_launcher,
+                )
+            else:
+                from openhkrpg.gui import build_hsr_window_class
+
+                HsrExplorerWindow = build_hsr_window_class()
+                studio = HsrExplorerWindow(
+                    None,
+                    return_to_launcher_cb=_show_launcher,
+                )
+        finally:
+            if launcher is not None:
+                app.restoreOverrideCursor()
+                launcher.pbar.setVisible(False)
+                launcher.pbar.setRange(0, 100)
+                launcher.btn_refresh.setEnabled(True)
+                launcher.btn_launch.setEnabled(bool(launcher._active_status.get("ready")))
+
         if studio is None:
             _show_launcher()
             return
         state["studio"] = studio
+        studio.show()
+        studio.raise_()
+        studio.activateWindow()
+        if launcher is not None:
+            launcher.hide()
 
     auto_open = bool(skip_launcher) or (
         cfg.is_auto_launch_game_enabled()

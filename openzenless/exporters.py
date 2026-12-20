@@ -1218,7 +1218,7 @@ def _export_oz_entry_rust(
             cab_filter=",".join(dict.fromkeys(cab_toks)),
             container_hash_file=c_hfile,
             anim_hash_file=a_hfile,
-            skip_proxies=False,
+            skip_proxies=True,
             include_animations=True,
             sidecar_types=sidecars,
             log_cb=log_cb,

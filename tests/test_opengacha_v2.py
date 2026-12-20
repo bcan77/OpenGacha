@@ -28,7 +28,7 @@ class OpenGachaRegistryAndInstallerTests(unittest.TestCase):
         self.assertEqual(zzz.branch, "ZenlessZoneZero")
         self.assertEqual(zzz.status, "available")
         req_ids = {c.id for c in zzz.components if c.required}
-        self.assertEqual(req_ids, {"zzz_module", "opengacha_rs"})
+        self.assertEqual(req_ids, {"opengacha_rs"})
 
         custom = GameDescriptor(
             id="hsr",
@@ -65,17 +65,16 @@ class OpenGachaRegistryAndInstallerTests(unittest.TestCase):
                 mock.patch.object(installer, "_find_bundled_rust_source", return_value=fake_rs),
                 mock.patch.object(installer, "_verify_rust_binary", return_value=True),
             ):
-                # Fresh install state must block launching until user deploys required components
+                # Fresh install state must block launching until HoYoverse Common Assets is deployed
                 before = installer.inspect_game_install("zzz", registry=reg)
                 self.assertFalse(before["ready"])
-                self.assertEqual(set(before["missing_required"]), {"zzz_module", "opengacha_rs"})
+                self.assertEqual(set(before["missing_required"]), {"opengacha_rs"})
 
                 after = installer.install_required_components("zzz", registry=reg)
                 self.assertTrue(after["ready"])
                 self.assertEqual(after["missing_required"], [])
                 self.assertTrue((games_dir / "zzz" / "manifest.json").is_file())
                 manifest = load_game_manifest("zzz")
-                self.assertTrue(manifest["components"]["zzz_module"]["installed"])
                 self.assertTrue(manifest["components"]["opengacha_rs"]["installed"])
 
                 ok, _ = installer.uninstall_component("zzz", "opengacha_rs", registry=reg)
@@ -229,7 +228,7 @@ class RustPhase4BridgeTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         doc = json.loads(proc.stdout)
         self.assertEqual(doc["engine"], "opengacha-rs")
-        self.assertEqual(doc["version"], "2.1.0")
+        self.assertEqual(doc["version"], "2.2.0")
         self.assertIn("Native OZ Indexer (dump-index)", doc["capabilities"])
         self.assertIn("Native ShaderLab Extractor", doc["capabilities"])
         self.assertIn("Native Rigged Character/Map Scene GLB", doc["capabilities"])

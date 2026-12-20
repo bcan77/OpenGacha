@@ -22,7 +22,7 @@ cp "$ROOT/opengacha.py" "$ROOT/openzenless.py" "$ROOT/README.md" "$ROOT/requirem
 [ -f "$ROOT/branch_manifest.json" ] && cp "$ROOT/branch_manifest.json" "$APPDIR/usr/share/opengacha/"
 cp "$ROOT/packaging/bootstrap_env.sh" "$APPDIR/usr/share/opengacha/bootstrap_env.sh"
 chmod +x "$APPDIR/usr/share/opengacha/bootstrap_env.sh"
-cp -r "$ROOT/opengacha" "$ROOT/openzenless" "$ROOT/assets" "$ROOT/docs" "$APPDIR/usr/share/opengacha/"
+cp -r "$ROOT/opengacha" "$ROOT/openzenless" "$ROOT/openhkrpg" "$ROOT/assets" "$ROOT/docs" "$APPDIR/usr/share/opengacha/"
 if [ -x "$ROOT/target/release/opengacha-rs" ]; then
   mkdir -p "$APPDIR/usr/share/opengacha/bin"
   cp "$ROOT/target/release/opengacha-rs" "$APPDIR/usr/share/opengacha/bin/opengacha-rs"

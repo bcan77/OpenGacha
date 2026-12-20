@@ -1177,6 +1177,55 @@ impl UnityMeshFilter {
     }
 }
 
+/// ZZZ custom `NapLODMeshFilter` (unknown class id): MeshFilter layout + LOD mesh list.
+/// Layout: `m_GameObject`, `m_Mesh`, `m_LocalReferencePoint(vec3)`, `lodCount(i32)`, `[distance(f32), mesh PPtr]*`.
+#[derive(Debug, Clone)]
+pub struct UnityNapLodMeshFilter {
+    pub game_object: PPtr,
+    pub mesh: PPtr,
+}
+
+impl UnityNapLodMeshFilter {
+    /// Strictly validated probe: returns `None` unless the payload exactly fits the layout.
+    pub fn probe(sf: &SerializedFile, raw: &[u8], obj: &UnityObjectInfo) -> Option<Self> {
+        if matches!(obj.class_id, 1 | 4 | 21 | 23 | 28 | 33 | 43 | 74 | 83 | 114 | 137 | 142) {
+            return None;
+        }
+        let mut r = sf.object_reader(raw, obj)?;
+        read_object_header(&mut r, sf).ok()?;
+        let game_object = r.read_pptr(sf.version).ok()?;
+        if game_object.file_id != 0 || game_object.path_id == 0 {
+            return None;
+        }
+        let go_ok = sf
+            .objects
+            .iter()
+            .any(|o| o.path_id == game_object.path_id && o.class_id == 1);
+        if !go_ok {
+            return None;
+        }
+        let mesh = r.read_pptr(sf.version).ok()?;
+        let _ref_pt = r.read_vec3().ok()?;
+        let lod_count = r.read_i32().ok()?;
+        if !(1..=16).contains(&lod_count) {
+            return None;
+        }
+        let mut chosen = None;
+        for _ in 0..lod_count {
+            let dist = r.read_f32().ok()?;
+            if !dist.is_finite() {
+                return None;
+            }
+            let m = r.read_pptr(sf.version).ok()?;
+            if chosen.is_none() && !m.is_null() {
+                chosen = Some(m);
+            }
+        }
+        let mesh = if mesh.is_null() { chosen? } else { mesh };
+        Some(Self { game_object, mesh })
+    }
+}
+
 /// Common fields decoded from `Renderer` (`MeshRenderer` / `SkinnedMeshRenderer`).
 #[derive(Debug, Clone)]
 pub struct RendererBase {
