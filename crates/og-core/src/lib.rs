@@ -17,6 +17,7 @@ pub mod unity;
 
 // Re-export ZZZ adapters at crate root for ergonomic compatibility with existing callers.
 pub use games::zzz::{audio_map, res_dat, textmap};
+pub use unity::UnityShader;
 
 use std::fmt;
 use std::io;

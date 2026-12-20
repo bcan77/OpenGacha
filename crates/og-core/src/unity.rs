@@ -1510,9 +1510,19 @@ impl UnityMaterial {
         })
     }
 
-    /// Pick the most likely base-color / diffuse `Texture2D` PPtr on this ZZZ material.
+    /// Pick the most likely base-color / diffuse `Texture2D` PPtr on this material.
     pub fn primary_diffuse_texture(&self) -> Option<PPtr> {
-        for slot in ["_MainTex", "_BaseMap", "_AlbedoTex", "_DiffuseTex"] {
+        for slot in [
+            "_MainTex",
+            "_BaseMap",
+            "_AlbedoTex",
+            "_DiffuseTex",
+            "_ColorTex",
+            "_Diffuse",
+            "_Albedo",
+            "_FaceMap",
+            "_MainTexture",
+        ] {
             if let Some(te) = self
                 .tex_envs
                 .iter()
@@ -1521,10 +1531,49 @@ impl UnityMaterial {
                 return Some(te.texture);
             }
         }
+        const SKIP_TOKENS: &[&str] = &[
+            "lightmap", "shadow", "ramp", "mask", "normal", "bump", "emission", "matcap", "ilm",
+            "metal", "rough", "ao", "dissolve", "noise", "lut", "specular", "sdf", "outline",
+            "flow",
+        ];
+        if let Some(te) = self.tex_envs.iter().find(|t| {
+            if t.texture.is_null() {
+                return false;
+            }
+            let nl = t.name.to_ascii_lowercase();
+            !SKIP_TOKENS.iter().any(|tok| nl.contains(tok))
+        }) {
+            return Some(te.texture);
+        }
         self.tex_envs
             .iter()
             .find(|t| !t.texture.is_null())
             .map(|t| t.texture)
+    }
+
+    /// Infer glTF 2.0 `alphaMode` and `alphaCutoff` from saved Unity material float properties.
+    pub fn alpha_mode(&self) -> (&'static str, f32) {
+        let get_f = |names: &[&str]| -> Option<f32> {
+            names.iter().find_map(|nm| {
+                self.floats
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(nm))
+                    .map(|(_, v)| *v)
+            })
+        };
+        let clip_flag = get_f(&["_AlphaClip", "_AlphaTest", "_AlphaTestOn", "_UseAlphaClip"]);
+        let cutoff = get_f(&["_Cutoff", "_AlphaCutoff", "_AlphaClipThreshold"])
+            .unwrap_or(0.5)
+            .clamp(0.0, 1.0);
+        if clip_flag.is_some_and(|v| v >= 0.5) {
+            return ("MASK", cutoff);
+        }
+        let surface = get_f(&["_Surface", "_SurfaceType", "_RenderMode"]);
+        let blend = get_f(&["_Blend", "_TransparentOn", "_UseTransparent"]);
+        if surface.is_some_and(|v| v >= 0.5) || blend.is_some_and(|v| v >= 0.5) {
+            return ("BLEND", 0.5);
+        }
+        ("OPAQUE", 0.5)
     }
 
     /// Serialize to a Unity/AnimeStudio-compatible `Material` JSON object.
@@ -1604,6 +1653,258 @@ impl UnityMaterial {
                 "m_Colors": serde_json::Value::Object(col_map),
             }
         })
+    }
+}
+
+/// Parsed Unity `Shader` property entry (`m_PropInfo.m_Props`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnityShaderProperty {
+    pub name: String,
+    pub description: String,
+    pub prop_type: i32,
+    pub def_value: [f32; 4],
+    pub def_tex_name: String,
+}
+
+/// Minimal Unity `Shader` (class_id 48) extractor emitting ShaderLab `.shader` text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnityShader {
+    pub name: String,
+    pub parsed_name: String,
+    pub properties: Vec<UnityShaderProperty>,
+    pub pass_names: Vec<String>,
+    pub fallback_name: String,
+}
+
+impl UnityShader {
+    pub fn parse(sf: &SerializedFile, raw: &[u8], obj: &UnityObjectInfo) -> Result<Self> {
+        let mut r = sf
+            .object_reader(raw, obj)
+            .ok_or_else(|| OzError::InvalidFormat("Shader object slice out of bounds".into()))?;
+        let name = read_named_object_header(&mut r, sf)?;
+
+        let mut parsed_name = String::new();
+        let mut properties = Vec::new();
+        let mut fallback_name = String::new();
+
+        // Parse SerializedShader header: m_PropInfo.m_Props[]
+        if let Ok(prop_count) = r.read_i32() {
+            if (0..=512).contains(&prop_count) {
+                for _ in 0..prop_count {
+                    let Ok(pname) = r.read_aligned_string() else {
+                        break;
+                    };
+                    let Ok(pdesc) = r.read_aligned_string() else {
+                        break;
+                    };
+                    let Ok(attrs) = r.read_string_array() else {
+                        break;
+                    };
+                    let _ = attrs;
+                    let Ok(prop_type) = r.read_i32() else {
+                        break;
+                    };
+                    let Ok(_flags) = r.read_u32() else {
+                        break;
+                    };
+                    let Ok(def_value) = r.read_vec4() else {
+                        break;
+                    };
+                    let def_tex_name = r.read_aligned_string().unwrap_or_default();
+                    let _tex_dim = r.read_i32().unwrap_or(0);
+                    if !pname.is_empty() {
+                        properties.push(UnityShaderProperty {
+                            name: pname,
+                            description: pdesc,
+                            prop_type,
+                            def_value,
+                            def_tex_name,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Safely harvest readable ShaderLab identifiers (parsed shader name, pass names, fallback)
+        // from the serialized slice without failing on game-specific SerializedSubShader extensions.
+        // Cap the scan to 256 KiB so massive compiled GPU shader blobs (100+ MB) parse in <1 ms.
+        let raw_slice = sf.object_slice(raw, obj).unwrap_or(&[]);
+        let slice = if raw_slice.len() > 262_144 {
+            &raw_slice[..262_144]
+        } else {
+            raw_slice
+        };
+        let mut ascii_tokens: Vec<String> = Vec::new();
+        let mut cur = Vec::new();
+        for &b in slice {
+            if (0x20..=0x7E).contains(&b) {
+                cur.push(b);
+            } else {
+                if cur.len() >= 4 && cur.len() <= 96 {
+                    if let Ok(s) = std::str::from_utf8(&cur) {
+                        ascii_tokens.push(s.to_string());
+                    }
+                }
+                cur.clear();
+            }
+        }
+        if cur.len() >= 4 && cur.len() <= 96 {
+            if let Ok(s) = std::str::from_utf8(&cur) {
+                ascii_tokens.push(s.to_string());
+            }
+        }
+
+        let mut pass_names: Vec<String> = Vec::new();
+        const KNOWN_PASSES: &[&str] = &[
+            "ForwardBase",
+            "ForwardAdd",
+            "ForwardLit",
+            "UniversalForward",
+            "ShadowCaster",
+            "DepthOnly",
+            "DepthNormals",
+            "Outline",
+            "GBuffer",
+            "Meta",
+            "MotionVectors",
+            "Prepass",
+            "Uber",
+        ];
+        const PREFERRED_PREFIXES: &[&str] = &[
+            "miHoYo/",
+            "HoYoverse/",
+            "ZZZ/",
+            "Nap/",
+            "Universal Render Pipeline/",
+            "URP/",
+            "HDRP/",
+            "Particles/",
+            "UI/",
+            "Unlit/",
+            "Standard",
+            "Legacy Shaders/",
+            "Hidden/",
+        ];
+        for tok in &ascii_tokens {
+            if parsed_name.is_empty()
+                && PREFERRED_PREFIXES.iter().any(|pref| tok.starts_with(pref))
+                && tok.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_- .".contains(&b))
+                && !tok.contains("//")
+            {
+                parsed_name = tok.trim().to_string();
+            }
+        }
+        for tok in &ascii_tokens {
+            if parsed_name.is_empty()
+                && tok.contains('/')
+                && tok.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_- .".contains(&b))
+                && !tok.starts_with('/')
+                && !tok.contains("//")
+            {
+                parsed_name = tok.trim().to_string();
+            }
+            if KNOWN_PASSES.iter().any(|p| tok.eq_ignore_ascii_case(p))
+                && !pass_names.iter().any(|p| p.eq_ignore_ascii_case(tok))
+            {
+                pass_names.push(tok.clone());
+            }
+            if fallback_name.is_empty()
+                && (tok.starts_with("Hidden/") || tok == "Diffuse" || tok == "Standard")
+                && tok != &parsed_name
+            {
+                fallback_name = tok.clone();
+            }
+        }
+        if pass_names.is_empty() {
+            pass_names.push("ForwardBase".to_string());
+        }
+
+        Ok(Self {
+            name,
+            parsed_name,
+            properties,
+            pass_names,
+            fallback_name,
+        })
+    }
+
+    /// Emit clean Unity ShaderLab `.shader` source compatible with `shaders_index.json` regexes.
+    pub fn to_shaderlab(&self) -> String {
+        let title = if !self.parsed_name.is_empty() {
+            &self.parsed_name
+        } else if !self.name.is_empty() {
+            &self.name
+        } else {
+            "OpenGacha/Unnamed"
+        };
+        let mut out = String::new();
+        out.push_str("// Exported natively by OpenGacha (opengacha-rs)\n");
+        out.push_str(&format!("Shader \"{}\" {{\n", title.replace('"', "\\\"")));
+        out.push_str("    Properties {\n");
+        for prop in &self.properties {
+            let desc = if prop.description.is_empty() {
+                &prop.name
+            } else {
+                &prop.description
+            }
+            .replace('"', "\\\"");
+            match prop.prop_type {
+                0 => out.push_str(&format!(
+                    "        {} (\"{}\", Color) = ({}, {}, {}, {})\n",
+                    prop.name,
+                    desc,
+                    prop.def_value[0],
+                    prop.def_value[1],
+                    prop.def_value[2],
+                    prop.def_value[3]
+                )),
+                1 => out.push_str(&format!(
+                    "        {} (\"{}\", Vector) = ({}, {}, {}, {})\n",
+                    prop.name,
+                    desc,
+                    prop.def_value[0],
+                    prop.def_value[1],
+                    prop.def_value[2],
+                    prop.def_value[3]
+                )),
+                2 | 3 => out.push_str(&format!(
+                    "        {} (\"{}\", Float) = {}\n",
+                    prop.name, desc, prop.def_value[0]
+                )),
+                4 => {
+                    let tdef = if prop.def_tex_name.is_empty() {
+                        "white"
+                    } else {
+                        &prop.def_tex_name
+                    };
+                    out.push_str(&format!(
+                        "        {} (\"{}\", 2D) = \"{}\" {{}}\n",
+                        prop.name, desc, tdef
+                    ));
+                }
+                _ => out.push_str(&format!(
+                    "        {} (\"{}\", Float) = {}\n",
+                    prop.name, desc, prop.def_value[0]
+                )),
+            }
+        }
+        out.push_str("    }\n");
+        out.push_str("    SubShader {\n");
+        for pn in &self.pass_names {
+            out.push_str(&format!(
+                "        Pass {{ Name \"{}\" }}\n",
+                pn.replace('"', "\\\"")
+            ));
+        }
+        out.push_str("    }\n");
+        if !self.fallback_name.is_empty() {
+            out.push_str(&format!(
+                "    Fallback \"{}\"\n",
+                self.fallback_name.replace('"', "\\\"")
+            ));
+        }
+        out.push_str("}\n");
+        out
     }
 }
 
@@ -1899,5 +2200,90 @@ mod tests {
                 .as_deref(),
             Some("VoiceData")
         );
+    }
+
+    #[test]
+    fn material_primary_diffuse_skips_utility_slots_and_infers_alpha_mode() {
+        let mat = UnityMaterial {
+            name: "Body".into(),
+            shader: PPtr { file_id: 0, path_id: 0 },
+            tex_envs: vec![
+                UnityTexEnv {
+                    name: "_LightMap".into(),
+                    texture: PPtr { file_id: 0, path_id: 10 },
+                    scale: [1.0, 1.0],
+                    offset: [0.0, 0.0],
+                },
+                UnityTexEnv {
+                    name: "_NormalMap".into(),
+                    texture: PPtr { file_id: 0, path_id: 11 },
+                    scale: [1.0, 1.0],
+                    offset: [0.0, 0.0],
+                },
+                UnityTexEnv {
+                    name: "_CharacterAlbedo".into(),
+                    texture: PPtr { file_id: 0, path_id: 12 },
+                    scale: [1.0, 1.0],
+                    offset: [0.0, 0.0],
+                },
+            ],
+            floats: vec![("_AlphaClip".into(), 1.0), ("_Cutoff".into(), 0.35)],
+            colors: Vec::new(),
+        };
+        assert_eq!(mat.primary_diffuse_texture().unwrap().path_id, 12);
+        assert_eq!(mat.alpha_mode(), ("MASK", 0.35));
+    }
+
+    #[test]
+    fn parses_unity_shader_and_emits_shaderlab() {
+        let mut obj_data = Vec::new();
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+            while b.len() % 4 != 0 {
+                b.push(0);
+            }
+        };
+        push_str(&mut obj_data, "ZZZ/ToonCharacter");
+        obj_data.extend_from_slice(&1i32.to_le_bytes()); // prop_count = 1
+        push_str(&mut obj_data, "_MainTex");
+        push_str(&mut obj_data, "Base Map");
+        obj_data.extend_from_slice(&0i32.to_le_bytes()); // attrs count = 0
+        obj_data.extend_from_slice(&4i32.to_le_bytes()); // type = 2D
+        obj_data.extend_from_slice(&0u32.to_le_bytes()); // flags
+        for _ in 0..4 {
+            obj_data.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        push_str(&mut obj_data, "white");
+        obj_data.extend_from_slice(&2i32.to_le_bytes()); // tex dim
+        push_str(&mut obj_data, "ShadowCaster");
+
+        let sf = SerializedFile {
+            version: 22,
+            unity_version: "2022.3.20f1".into(),
+            version_tuple: [2022, 3, 20, 1],
+            target_platform: 13,
+            little_endian: true,
+            data_offset: 0,
+            types: Vec::new(),
+            class_ids: vec![48],
+            objects: vec![UnityObjectInfo {
+                path_id: 42,
+                byte_start: 0,
+                byte_size: obj_data.len() as u32,
+                type_id: 0,
+                class_id: 48,
+            }],
+            externals: Vec::new(),
+            object_lookup: HashMap::from([(42, 0)]),
+        };
+        let sh = UnityShader::parse(&sf, &obj_data, &sf.objects[0]).unwrap();
+        assert_eq!(sh.parsed_name, "ZZZ/ToonCharacter");
+        assert_eq!(sh.properties.len(), 1);
+        assert!(sh.pass_names.iter().any(|p| p == "ShadowCaster"));
+        let text = sh.to_shaderlab();
+        assert!(text.contains("Shader \"ZZZ/ToonCharacter\""));
+        assert!(text.contains("_MainTex (\"Base Map\", 2D) = \"white\" {}"));
+        assert!(text.contains("Pass { Name \"ShadowCaster\" }"));
     }
 }

@@ -412,7 +412,7 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
         QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
         QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
         QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
-        QProgressBar, QPushButton, QSizePolicy, QSlider, QSpinBox, QSplitter, QStackedWidget,
+        QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStackedWidget,
         QStatusBar, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser,
         QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
     )
@@ -429,11 +429,15 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
         scr = QGuiApplication.primaryScreen()
         if scr is not None:
             avail = scr.availableGeometry()
-            w = min(pref_w, max(480, int(avail.width() * 0.94)))
-            h = min(pref_h, max(400, int(avail.height() * 0.92)))
+            w = min(pref_w, max(480, int(avail.width() * 0.94)), avail.width())
+            h = min(pref_h, max(400, int(avail.height() * 0.92)), avail.height())
+            widget.resize(w, h)
+            widget.move(
+                max(avail.left(), avail.left() + (avail.width() - w) // 2),
+                max(avail.top(), avail.top() + (avail.height() - h) // 2),
+            )
         else:
-            w, h = pref_w, pref_h
-        widget.resize(w, h)
+            widget.resize(pref_w, pref_h)
 
     _detached_threads: list[QThread] = []
 
@@ -3365,6 +3369,8 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             lay.setSpacing(10)
             self.msg_lbl = QLabel("")
             self.msg_lbl.setWordWrap(False)
+            self.msg_lbl.setMinimumWidth(0)
+            self.msg_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             self.action_btn = QPushButton("")
             self.action_btn.setVisible(False)
             self.dismiss_btn = QPushButton("✕")
@@ -3398,6 +3404,7 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             )
             self.msg_lbl.setStyleSheet(f"color: {palette[2]}; font-weight: 600; font-size: 12px;")
             self.msg_lbl.setText(text)
+            self.msg_lbl.setToolTip(text)
             self._action_cb = action_cb
             if action_text and action_cb is not None:
                 self.action_btn.setText(action_text)
@@ -3533,8 +3540,8 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             header.setObjectName("headerBanner")
             header.setFixedHeight(50)
             h_lay = QHBoxLayout(header)
-            h_lay.setContentsMargins(14, 6, 14, 6)
-            h_lay.setSpacing(10)
+            h_lay.setContentsMargins(10, 6, 10, 6)
+            h_lay.setSpacing(7)
 
             if callable(self._return_to_launcher_cb):
                 self.btn_games_back = QPushButton("◀ HUB")
@@ -3762,6 +3769,8 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             filter_row.addWidget(self.search_box, 1)
 
             self.type_filter = QComboBox()
+            self.type_filter.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            self.type_filter.setMinimumContentsLength(10)
             self.type_filter.setMinimumWidth(140)
             self.type_filter.addItem("All Types")
             self.type_filter.currentTextChanged.connect(self._apply_filter)
@@ -3806,11 +3815,15 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             prev_lay = QVBoxLayout(prev_w)
             self.preview_info = QLabel("Select a Texture2D/Sprite inside a .blk to decode & preview.")
             self.preview_info.setWordWrap(True)
+            self.preview_info.setMinimumWidth(0)
+            self.preview_info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             self.btn_preview_tex = QPushButton("Decode & Preview Texture (CLI)")
             self.btn_preview_tex.clicked.connect(self.preview_selected_texture)
             self.btn_preview_tex.setVisible(False)
             self.btn_preview_tex.setEnabled(False)
             self.preview_img = QLabel()
+            self.preview_img.setMinimumSize(1, 1)
+            self.preview_img.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
             self.preview_img.setAlignment(Qt.AlignCenter)
             self.preview_img.setFrameShape(QFrame.StyledPanel)
             prev_lay.addWidget(self.preview_info)
@@ -3860,16 +3873,19 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self.status.addPermanentWidget(self.progress)
             self.status_out_pill = QPushButton("")
             self.status_out_pill.setObjectName("statusPill")
+            self.status_out_pill.setMaximumWidth(200)
             self.status_out_pill.setCursor(Qt.PointingHandCursor)
             self.status_out_pill.clicked.connect(self._choose_default_export_dir)
             self.status.addPermanentWidget(self.status_out_pill)
             self.status_source_pill = QPushButton("Loading source...")
             self.status_source_pill.setObjectName("statusPill")
+            self.status_source_pill.setMaximumWidth(230)
             self.status_source_pill.setCursor(Qt.PointingHandCursor)
             self.status_source_pill.clicked.connect(self.choose_root_folder)
             self.status.addPermanentWidget(self.status_source_pill)
             self.status_tools_pill = QPushButton("● Checking tools")
             self.status_tools_pill.setObjectName("statusPill")
+            self.status_tools_pill.setMaximumWidth(160)
             self.status_tools_pill.setCursor(Qt.PointingHandCursor)
             self.status_tools_pill.clicked.connect(self.show_version_dialog)
             self.status.addPermanentWidget(self.status_tools_pill)
@@ -4046,7 +4062,8 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             exp_dir = cfg.get_default_export_dir()
             short = exp_dir.name or str(exp_dir)
             if hasattr(self, "status_out_pill"):
-                self.status_out_pill.setText(f"Out: {short}")
+                short_disp = short if len(short) <= 22 else (short[:21] + "…")
+                self.status_out_pill.setText(f"Out: {short_disp}")
                 self.status_out_pill.setToolTip(f"Default Export Folder:\n{exp_dir}\n\nClick to change default export folder")
             if hasattr(self, "basic_out_lbl"):
                 self.basic_out_lbl.setText(f"Export To: {exp_dir}")
@@ -4088,13 +4105,15 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             lay.setSpacing(6)
             lay.addWidget(EndfieldHazardBar(2))
 
-            bar = QHBoxLayout()
-            bar.setSpacing(6)
+            top_bar = QHBoxLayout()
+            top_bar.setSpacing(6)
             q_hdr = EndfieldSectionHeader("Q", "TASK QUEUE")
             self.queue_summary_lbl = QLabel("Idle")
+            self.queue_summary_lbl.setMinimumWidth(0)
+            self.queue_summary_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             self.queue_summary_lbl.setStyleSheet("color: #8f8f99; font-size: 10px; font-family: 'JetBrains Mono', Consolas, monospace;")
             q_hdr.add_right_widget(self.queue_summary_lbl)
-            bar.addWidget(q_hdr, 1)
+            top_bar.addWidget(q_hdr, 1)
 
             self.btn_q_pause = QPushButton("Pause")
             self.btn_q_pause.clicked.connect(self._queue_pause_clicked)
@@ -4115,13 +4134,20 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self.btn_q_close = QPushButton("Hide")
             self.btn_q_close.clicked.connect(lambda _checked=False: self._toggle_queue_drawer(False))
 
+            self.btn_q_close.setObjectName("viewerBtn")
+            top_bar.addWidget(self.btn_q_close)
+            lay.addLayout(top_bar)
+
+            act_bar = QHBoxLayout()
+            act_bar.setSpacing(5)
             for b in (
                 self.btn_q_pause, self.btn_q_cancel, self.btn_q_up, self.btn_q_down,
-                self.btn_q_retry, self.btn_q_remove, self.btn_q_open, self.btn_q_clear, self.btn_q_close,
+                self.btn_q_retry, self.btn_q_remove, self.btn_q_open, self.btn_q_clear,
             ):
                 b.setObjectName("viewerBtn")
-                bar.addWidget(b)
-            lay.addLayout(bar)
+                act_bar.addWidget(b)
+            act_bar.addStretch()
+            lay.addLayout(act_bar)
 
             qsplit = QSplitter(Qt.Horizontal)
             self.queue_table = QTableWidget(0, 4)
@@ -4888,8 +4914,8 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             page.setContentsMargins(8, 8, 8, 8)
 
             cats_wrap = QWidget()
-            cats_wrap.setMinimumWidth(240)
-            cats_wrap.setMaximumWidth(300)
+            cats_wrap.setMinimumWidth(190)
+            cats_wrap.setMaximumWidth(285)
             cats_lay = QVBoxLayout(cats_wrap)
             cats_lay.setContentsMargins(0, 0, 0, 0)
             cats_lay.setSpacing(6)
@@ -4904,6 +4930,7 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             page.addWidget(cats_wrap)
 
             mid = QWidget()
+            mid.setMinimumWidth(260)
             mid_lay = QVBoxLayout(mid)
             mid_lay.setContentsMargins(4, 0, 4, 0)
             mid_lay.setSpacing(6)
@@ -4921,7 +4948,9 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             top_filter_row.addWidget(self.basic_search, 3)
 
             self.basic_kind_combo = QComboBox()
-            self.basic_kind_combo.setMinimumWidth(150)
+            self.basic_kind_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            self.basic_kind_combo.setMinimumContentsLength(10)
+            self.basic_kind_combo.setMinimumWidth(115)
             self.basic_kind_combo.setToolTip("Filter by detected type / category")
             self.basic_kind_combo.currentIndexChanged.connect(self._on_basic_kind_changed)
             top_filter_row.addWidget(self.basic_kind_combo, 2)
@@ -4964,12 +4993,26 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             page.addWidget(mid)
 
             detail = QWidget()
-            detail.setMinimumWidth(340)
+            detail.setMinimumWidth(300)
             detail.setMaximumWidth(455)
             d_lay = QVBoxLayout(detail)
             d_lay.setContentsMargins(6, 0, 0, 0)
             d_lay.setSpacing(8)
             d_lay.addWidget(EndfieldSectionHeader("03", "INSPECTOR", inverted_paper=True))
+
+            ins_scroll = QScrollArea()
+            ins_scroll.setWidgetResizable(True)
+            ins_scroll.setFrameShape(QFrame.NoFrame)
+            ins_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            ins_scroll.setMinimumHeight(120)
+            ins_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+            ins_body = QWidget()
+            ins_body.setStyleSheet("background: transparent;")
+            ins_lay = QVBoxLayout(ins_body)
+            ins_lay.setContentsMargins(0, 0, 2, 0)
+            ins_lay.setSpacing(8)
+            ins_scroll.setWidget(ins_body)
+            d_lay.addWidget(ins_scroll, 1)
 
             self.basic_hero = EndfieldChamferFrame(
                 chamfer=14,
@@ -4999,12 +5042,15 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self.basic_title = QLabel("Select an item to inspect")
             self.basic_title.setStyleSheet("font-size: 15px; font-weight: 700; color: #f2f2ee;")
             self.basic_title.setWordWrap(True)
+            self.basic_title.setMinimumWidth(0)
+            self.basic_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             hero_meta.addWidget(self.basic_title)
 
             self.basic_subtitle = QLabel("")
             self.basic_subtitle.setStyleSheet("font-size: 10px; color: #8f8f99; font-family: 'JetBrains Mono', Consolas, monospace;")
             self.basic_subtitle.setWordWrap(True)
             self.basic_subtitle.setMinimumWidth(0)
+            self.basic_subtitle.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             self.basic_subtitle.setTextInteractionFlags(Qt.TextSelectableByMouse)
             hero_meta.addWidget(self.basic_subtitle)
 
@@ -5021,7 +5067,7 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self.basic_badges_row.addStretch()
             hero_meta.addLayout(self.basic_badges_row)
             hero_lay.addLayout(hero_meta, 1)
-            d_lay.addWidget(self.basic_hero)
+            ins_lay.addWidget(self.basic_hero)
 
             stat_grid = QGridLayout()
             stat_grid.setContentsMargins(0, 0, 0, 0)
@@ -5035,18 +5081,22 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                 c_lay.setSpacing(2)
                 k_lbl = QLabel("—")
                 k_lbl.setStyleSheet("font-size: 9px; font-weight: 700; color: #7e7e8a;")
+                k_lbl.setMinimumWidth(0)
+                k_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
                 v_lbl = QLabel("—")
                 v_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #ecece8;")
                 v_lbl.setMinimumWidth(0)
+                v_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
                 c_lay.addWidget(k_lbl)
                 c_lay.addWidget(v_lbl)
                 stat_grid.addWidget(card, i // 2, i % 2)
                 self.stat_cards.append((card, k_lbl, v_lbl))
-            d_lay.addLayout(stat_grid)
+            ins_lay.addLayout(stat_grid)
 
             self.basic_info = QTextBrowser()
             self.basic_info.setOpenExternalLinks(True)
-            d_lay.addWidget(self.basic_info, 1)
+            self.basic_info.setMinimumHeight(64)
+            ins_lay.addWidget(self.basic_info, 1)
 
             self.btn_basic_inspect = QPushButton("Inspect")
             self.btn_basic_inspect.setToolTip("Open raw containers / archive in Advanced Mode")
@@ -5092,7 +5142,7 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self.chk_basic_bnk.setVisible(False)
 
             self.sprite_gallery = SpriteGalleryWidget(lambda: self.game_root)
-            d_lay.addWidget(self.sprite_gallery)
+            ins_lay.addWidget(self.sprite_gallery)
 
             self.audio_preview_frame = QFrame()
             self.audio_preview_frame.setObjectName("outputStrip")
@@ -5113,7 +5163,10 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                 ap_top.addWidget(_lbtn)
             self.audio_bnk_wem_combo = QComboBox()
             self.audio_bnk_wem_combo.setVisible(False)
-            self.audio_bnk_wem_combo.setMinimumWidth(145)
+            self.audio_bnk_wem_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            self.audio_bnk_wem_combo.setMinimumContentsLength(8)
+            self.audio_bnk_wem_combo.setMinimumWidth(100)
+            self.audio_bnk_wem_combo.setMaximumWidth(170)
             self.audio_bnk_wem_combo.currentIndexChanged.connect(self._on_bnk_wem_changed)
             ap_top.addWidget(self.audio_bnk_wem_combo)
             ap_top.addStretch()
@@ -5148,8 +5201,10 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self.audio_status_lbl = QLabel("")
             self.audio_status_lbl.setStyleSheet("color: #8f8f99; font-size: 11px;")
             self.audio_status_lbl.setWordWrap(True)
+            self.audio_status_lbl.setMinimumWidth(0)
+            self.audio_status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             ap_lay.addWidget(self.audio_status_lbl)
-            d_lay.addWidget(self.audio_preview_frame)
+            ins_lay.addWidget(self.audio_preview_frame)
 
             out_strip = QFrame()
             out_strip.setObjectName("outputStrip")
@@ -5159,6 +5214,7 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self.basic_out_lbl = QLabel("")
             self.basic_out_lbl.setStyleSheet("color: #8f8f99; font-size: 11px;")
             self.basic_out_lbl.setMinimumWidth(0)
+            self.basic_out_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             self.btn_out_change = QPushButton("Change...")
             self.btn_out_change.setObjectName("viewerBtn")
             self.btn_out_change.clicked.connect(self._choose_default_export_dir)
@@ -5190,32 +5246,34 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self.basic_more_panel.setVisible(False)
             more_lay = QVBoxLayout(self.basic_more_panel)
             more_lay.setContentsMargins(8, 6, 8, 6)
-            more_lay.setSpacing(6)
+            more_lay.setSpacing(5)
 
             more_row1 = QHBoxLayout()
-            more_row1.setSpacing(6)
+            more_row1.setSpacing(5)
             more_row1.addWidget(self.btn_basic_export_to)
             more_row1.addWidget(self.btn_basic_export2)
             more_row1.addWidget(self.btn_basic_export_group)
-            more_row1.addWidget(self.btn_basic_export_fx)
-            more_row1.addWidget(self.btn_basic_audio_map)
             more_row1.addStretch()
             more_lay.addLayout(more_row1)
 
             more_row2 = QHBoxLayout()
-            more_row2.setSpacing(6)
+            more_row2.setSpacing(5)
+            more_row2.addWidget(self.btn_basic_export_fx)
+            more_row2.addWidget(self.btn_basic_audio_map)
             more_row2.addWidget(self.btn_basic_fav)
             more_row2.addWidget(self.btn_basic_inspect)
             more_row2.addStretch()
             more_lay.addLayout(more_row2)
 
-            opt_row = QHBoxLayout()
-            opt_row.setSpacing(12)
-            opt_row.addWidget(self.chk_basic_shaders)
-            opt_row.addWidget(self.chk_basic_toon_blend)
-            opt_row.addWidget(self.chk_basic_bnk)
-            opt_row.addStretch()
-            more_lay.addLayout(opt_row)
+            opt_grid = QGridLayout()
+            opt_grid.setContentsMargins(0, 0, 0, 0)
+            opt_grid.setHorizontalSpacing(10)
+            opt_grid.setVerticalSpacing(3)
+            opt_grid.addWidget(self.chk_basic_shaders, 0, 0)
+            opt_grid.addWidget(self.chk_basic_toon_blend, 0, 1)
+            opt_grid.addWidget(self.chk_basic_bnk, 1, 0)
+            opt_grid.setColumnStretch(2, 1)
+            more_lay.addLayout(opt_grid)
             d_lay.addWidget(self.basic_more_panel)
 
             page.addWidget(detail)
@@ -7857,18 +7915,25 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                 f"Game Root: {v['game_root']}\n\n"
                 "Click to configure or switch Game Source"
             )
-            if v["cli_ready"]:
+            has_rust = rust_bridge.is_rust_accelerator_available()
+            if has_rust:
+                tools_txt = "● Rust + Legacy" if v["cli_ready"] else "● Rust Native"
+                tools_color = "#86efac"
+                tools_note = (
+                    "OpenGacha native Rust engine (opengacha-rs) is active — zero .NET/Wine required."
+                )
+            elif v["cli_ready"]:
                 tools_txt = "● CLI Ready" if cfg.is_windows() else "● CLI+Wine"
                 tools_color = "#86efac"
-                tools_note = "AnimeStudio.CLI is ready for extraction & asset indexing."
+                tools_note = "Legacy AnimeStudio.CLI is ready for extraction & asset indexing."
             elif not v["cli_exists"]:
-                tools_txt = "● CLI Missing"
+                tools_txt = "● Engine Missing"
                 tools_color = "#fca5a5"
-                tools_note = "AnimeStudio.CLI is missing. Click to download/configure tools."
+                tools_note = "Install opengacha-rs (recommended) from MainLauncher or Tools & Dependencies."
             else:
                 tools_txt = "● Wine Missing"
                 tools_color = "#fcd34d"
-                tools_note = "Wine is required to run AnimeStudio.CLI on Linux/macOS. Click to setup."
+                tools_note = "Install opengacha-rs (zero Wine) or Wine for legacy AnimeStudio.CLI."
             self.status_tools_pill.setText(tools_txt)
             self.status_tools_pill.setStyleSheet(f"color: {tools_color};")
             self.status_tools_pill.setToolTip(f"{tools_note}\n\nClick to manage Tools & Dependencies")
@@ -8109,6 +8174,9 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
 
         def _maybe_prompt_missing_tools(self):
             if self._closing_app or os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+                return
+            # Native Rust engine covers extraction, audio, shaders, and GLB without legacy CLI/Wine.
+            if rust_bridge.is_rust_accelerator_available():
                 return
             missing = []
             if not cfg.CLI_EXE.is_file():

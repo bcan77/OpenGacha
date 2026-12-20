@@ -1140,6 +1140,215 @@ def _models_contain_weapon(model_paths: list[Path]) -> bool:
     return False
 
 
+def _has_extraction_engine() -> bool:
+    """Return True if either the native Rust engine (`opengacha-rs`) or legacy CLI is available."""
+    return rust_bridge.is_rust_accelerator_available() or cfg.can_run_cli()
+
+
+def _export_oz_entry_rust(
+    matched_name: str,
+    entry: dict,
+    all_entries: dict[str, dict],
+    dest: Path,
+    root: Path,
+    *,
+    entity_category: str = "",
+    export_shaders: bool = False,
+    blender_toon_shader: bool = True,
+    log_cb=None,
+) -> int:
+    """Export an OZ-indexed character/entity via native `opengacha-rs` (zero .NET/Wine)."""
+    blk_refs: list[str] = [
+        str(entry.get("prefab_blk") or ""),
+        *(str(b) for b in (entry.get("mesh_blks") or ())),
+        *(str(b) for b in (entry.get("blocks") or ())),
+        *(str(b) for b in (entry.get("anim_blks") or ())),
+        *(str(b) for b in (entry.get("dep_blks") or ())),
+    ]
+    cab_toks: list[str] = []
+    if entry.get("prefab_cab"):
+        cab_toks.append(str(entry["prefab_cab"]))
+    cab_toks.extend(str(c) for c in (entry.get("extra_cabs") or ()))
+    p_keys: list[str] = [str(entry["prefab_key"])] if entry.get("prefab_key") else []
+    p_keys.extend(str(k) for k in (entry.get("bundle_hashes") or ()) if k)
+    a_keys: list[str] = [str(k) for k in (entry.get("anim_keys") or ()) if k]
+
+    if not entity_category:
+        sib_wpn = _find_sibling_weapon_entry(matched_name, all_entries)
+        if sib_wpn is not None:
+            _wpn_id, wpn_entry = sib_wpn
+            blk_refs.append(str(wpn_entry.get("prefab_blk") or ""))
+            blk_refs.extend(str(b) for b in (wpn_entry.get("mesh_blks") or ()))
+            blk_refs.extend(str(b) for b in (wpn_entry.get("dep_blks") or ()))
+            if wpn_entry.get("prefab_cab"):
+                cab_toks.append(str(wpn_entry["prefab_cab"]))
+            cab_toks.extend(str(c) for c in (wpn_entry.get("extra_cabs") or ()))
+            if wpn_entry.get("prefab_key"):
+                p_keys.append(str(wpn_entry["prefab_key"]))
+            p_keys.extend(str(k) for k in (wpn_entry.get("bundle_hashes") or ()) if k)
+
+    resolved_blks = _resolve_unique_blks(root, blk_refs)
+    if not resolved_blks:
+        _emit(log_cb, f"ERROR: No .blk files resolved for {matched_name} under {root}")
+        return 1
+
+    glb_path = dest / f"{matched_name}.glb"
+    sidecars = ["Texture2D", "Material", "AnimationClip"] + (["Shader"] if export_shaders else [])
+    c_hfile: Path | None = None
+    a_hfile: Path | None = None
+    try:
+        if p_keys:
+            with tempfile.NamedTemporaryFile("w", suffix=".hashes", delete=False, encoding="utf-8") as cf:
+                cf.write("\n".join(dict.fromkeys(p_keys)) + "\n")
+                c_hfile = Path(cf.name)
+        if a_keys:
+            with tempfile.NamedTemporaryFile("w", suffix=".hashes", delete=False, encoding="utf-8") as af:
+                af.write("\n".join(dict.fromkeys(a_keys)) + "\n")
+                a_hfile = Path(af.name)
+
+        _emit(
+            log_cb,
+            f"[Rust] Exporting {matched_name} ({len(resolved_blks)} .blk(s), "
+            f"{len(set(cab_toks))} CAB filter(s), {len(a_keys)} anim key(s)) -> {glb_path.name}",
+        )
+        out_glb = rust_bridge.export_scene_glb_fast(
+            resolved_blks,
+            glb_path,
+            filter_substr="",
+            cab_filter=",".join(dict.fromkeys(cab_toks)),
+            container_hash_file=c_hfile,
+            anim_hash_file=a_hfile,
+            skip_proxies=False,
+            include_animations=True,
+            sidecar_types=sidecars,
+            log_cb=log_cb,
+            timeout=360,
+        )
+    finally:
+        if c_hfile is not None:
+            c_hfile.unlink(missing_ok=True)
+        if a_hfile is not None:
+            a_hfile.unlink(missing_ok=True)
+
+    if out_glb is None or not out_glb.is_file() or out_glb.stat().st_size <= 16:
+        return 1
+
+    if blender_toon_shader:
+        blender = cfg.find_blender()
+        if blender:
+            try:
+                _blender_convert_chunk(
+                    blender, dest, matched_name, [], [], out_glb, {},
+                    log_cb=log_cb, blender_toon_shader=True, glb_in=out_glb,
+                )
+            except Exception as exc:
+                _emit(log_cb, f"[WARN] Optional Blender .blend pass skipped: {exc}")
+    if export_shaders:
+        _copy_or_extract_material_shaders(dest, root, log_cb=log_cb)
+    return 0
+
+
+def _export_oz_map_rust(
+    sname: str,
+    entry: dict,
+    root: Path,
+    dest: Path,
+    *,
+    export_shaders: bool = False,
+    log_cb=None,
+) -> int:
+    """Export an OZ-indexed map into `<dest>/<sname>.glb` + `scene_lights.json` via native Rust."""
+    parts_dir = dest / "_rust_parts"
+    parts_dir.mkdir(parents=True, exist_ok=True)
+    part_glbs: list[Path] = []
+    sidecars = ["Material", "Shader"] if export_shaders else None
+    try:
+        bs = entry.get("base_scene")
+        if isinstance(bs, dict) and bs.get("blk"):
+            bs_p = cfg.resolve_blk_path(root, bs["blk"])
+            if bs_p is not None:
+                p_out = parts_dir / "base_scene.glb"
+                _emit(log_cb, f"[Rust] Exporting {sname} BaseScene ({bs_p.name})...")
+                res = rust_bridge.export_scene_glb_fast(
+                    [bs_p], p_out, cab_filter=str(bs.get("cab") or ""),
+                    skip_proxies=True, include_animations=False,
+                    sidecar_types=sidecars, log_cb=log_cb, timeout=300,
+                )
+                if res is not None and res.is_file() and res.stat().st_size > 16:
+                    part_glbs.append(res)
+
+        for idx, es in enumerate(entry.get("extra_scenes") or ()):
+            if _EXPORT_CANCEL.is_set():
+                return 130
+            if not (isinstance(es, dict) and es.get("blk")):
+                continue
+            es_p = cfg.resolve_blk_path(root, es["blk"])
+            if es_p is None:
+                continue
+            p_out = parts_dir / f"extra_{idx}.glb"
+            _emit(log_cb, f"[Rust] Exporting {sname} ExtraScene_{idx} ({es_p.name})...")
+            res = rust_bridge.export_scene_glb_fast(
+                [es_p], p_out, cab_filter=str(es.get("cab") or ""),
+                skip_proxies=True, include_animations=False,
+                sidecar_types=sidecars, log_cb=log_cb, timeout=300,
+            )
+            if res is not None and res.is_file() and res.stat().st_size > 16:
+                part_glbs.append(res)
+
+        st = entry.get("streaming")
+        if isinstance(st, dict) and st.get("blks"):
+            st_blks = _resolve_unique_blks(root, [str(b) for b in st["blks"]])
+            st_hashes = [str(h) for h in (st.get("hashes") or ()) if h]
+            if st_blks:
+                hf_path: Path | None = None
+                try:
+                    if st_hashes:
+                        with tempfile.NamedTemporaryFile("w", suffix=".hashes", delete=False, encoding="utf-8") as hf:
+                            hf.write("\n".join(st_hashes) + "\n")
+                            hf_path = Path(hf.name)
+                    chunk_sz = 40
+                    for ci in range(0, len(st_blks), chunk_sz):
+                        if _EXPORT_CANCEL.is_set():
+                            return 130
+                        chunk = st_blks[ci : ci + chunk_sz]
+                        p_out = parts_dir / f"stream_{ci // chunk_sz}.glb"
+                        _emit(log_cb, f"[Rust] Exporting {sname} Streaming chunk {ci // chunk_sz + 1} ({len(chunk)} .blk(s))...")
+                        res = rust_bridge.export_scene_glb_fast(
+                            chunk, p_out, container_hash_file=hf_path,
+                            skip_proxies=True, include_animations=False,
+                            sidecar_types=sidecars, log_cb=log_cb, timeout=360,
+                        )
+                        if res is not None and res.is_file() and res.stat().st_size > 16:
+                            part_glbs.append(res)
+                finally:
+                    if hf_path is not None:
+                        hf_path.unlink(missing_ok=True)
+
+        if not part_glbs:
+            return 1
+        final_glb = dest / f"{sname}.glb"
+        if len(part_glbs) == 1:
+            shutil.move(str(part_glbs[0]), str(final_glb))
+        else:
+            rc_m = _merge_glbs(part_glbs, final_glb, log_cb=log_cb)
+            if rc_m != 0:
+                shutil.copy2(str(part_glbs[0]), str(final_glb))
+        if not final_glb.is_file() or final_glb.stat().st_size <= 16:
+            return 1
+    finally:
+        shutil.rmtree(parts_dir, ignore_errors=True)
+
+    try:
+        from . import lighting
+
+        lighting.extract_map_lights(sname, dest, game_root=root, log_cb=log_cb)
+    except Exception as exc:
+        _emit(log_cb, f"WARN map lighting extract skipped for {sname}: {exc}")
+    if export_shaders:
+        _copy_or_extract_material_shaders(dest, root, log_cb=log_cb)
+    return 0
+
+
 def _export_oz_entry(
     matched_name: str,
     entry: dict,
@@ -1185,6 +1394,27 @@ def _export_oz_entry(
     else:
         dest = base_out / matched_name
     dest.mkdir(parents=True, exist_ok=True)
+    # Phase 5: Try native zero-.NET/Wine Rust export first unless caller explicitly forces legacy CLI.
+    if (
+        rust_bridge.is_rust_accelerator_available()
+        and os.environ.get("OPENGACHA_FORCE_LEGACY_CLI", "").strip() != "1"
+    ):
+        rc_rs = _export_oz_entry_rust(
+            matched_name,
+            entry,
+            all_entries,
+            dest,
+            root,
+            entity_category=entity_category,
+            export_shaders=export_shaders,
+            blender_toon_shader=blender_toon_shader,
+            log_cb=log_cb,
+        )
+        if rc_rs == 0:
+            return 0
+        if not cfg.can_run_cli():
+            return rc_rs
+        _emit(log_cb, f"[WARN] Native Rust export returned rc={rc_rs} for {matched_name}; falling back to legacy AnimeStudio.CLI.")
     stage_dir = Path(tempfile.mkdtemp(prefix="_oz_char_stage_", dir=dest))
 
     def _model_outputs() -> list[Path]:
@@ -1417,7 +1647,7 @@ def export_character_full(
         matched_name = char_name if char_name in oz_chars else next(
             (k for k in oz_chars if k.lower() == char_name.lower()), None
         )
-    if matched_name and cfg.can_run_cli():
+    if matched_name and _has_extraction_engine():
         return _export_oz_entry(
             matched_name,
             oz_chars[matched_name],
@@ -1477,9 +1707,10 @@ def export_character_full(
                 if rc_glb != 0:
                     last_rc = rc_glb
             return last_rc
-    if not cfg.can_run_cli():
+    if not _has_extraction_engine():
         raise FileNotFoundError(
-            "AnimeStudio.CLI.exe or runtime is unavailable. Open Tools & Dependencies (or run `openzenless setup-tools`)."
+            "Neither opengacha-rs (native Rust engine) nor AnimeStudio.CLI is available. "
+            "Install required components from MainLauncher or Tools & Dependencies."
         )
     raise KeyError(f"Character '{char_name}' not found in OZ index.")
 
@@ -1715,7 +1946,7 @@ def export_scene_map(
     if _EXPORT_CANCEL.is_set():
         return 130
     oz_maps = load_oz_map_index()
-    if oz_maps and cfg.can_run_cli():
+    if oz_maps and _has_extraction_engine():
         oz_targets: list[tuple[str, dict]] = []
         if not stage_name or stage_name.lower() == "all":
             oz_targets = list(oz_maps.items())
@@ -1778,11 +2009,24 @@ def export_scene_map(
                         entry = ref_m
                 if _EXPORT_CANCEL.is_set():
                     return 130
+                dest = base_out / sname
+                dest.mkdir(parents=True, exist_ok=True)
+                if (
+                    rust_bridge.is_rust_accelerator_available()
+                    and os.environ.get("OPENGACHA_FORCE_LEGACY_CLI", "").strip() != "1"
+                ):
+                    rc_rs = _export_oz_map_rust(
+                        sname, entry, root, dest,
+                        export_shaders=export_shaders, log_cb=_safe_log,
+                    )
+                    if rc_rs == 0:
+                        return 0
+                    if not cfg.can_run_cli():
+                        return rc_rs
+                    _emit(_safe_log, f"[WARN] Native Rust map export returned rc={rc_rs} for {sname}; falling back to legacy AnimeStudio.CLI.")
                 if not _zzz_cab_map_exists():
                     _emit(_safe_log, f"WARNING: CABMap ZZZ.bin not available for {sname}; skipping.")
                     return 1
-                dest = base_out / sname
-                dest.mkdir(parents=True, exist_ok=True)
                 rc = 0
                 st = entry.get("streaming")
                 bs = entry.get("base_scene")
@@ -2037,9 +2281,10 @@ def export_scene_map(
                 if rc != 0:
                     last_rc = rc
             return 130 if _EXPORT_CANCEL.is_set() else last_rc
-    if not cfg.can_run_cli():
+    if not _has_extraction_engine():
         raise FileNotFoundError(
-            "AnimeStudio.CLI.exe or runtime is unavailable. Open Tools & Dependencies (or run `openzenless setup-tools`)."
+            "Neither opengacha-rs (native Rust engine) nor AnimeStudio.CLI is available. "
+            "Install required components from MainLauncher or Tools & Dependencies."
         )
     raise KeyError(f"Map or stage '{stage_name}' not found in OZ index.")
 
@@ -2748,7 +2993,7 @@ def export_full_game(
     if not audio_dir.exists() and files_root.exists() and any(files_root.rglob("*.pck")):
         audio_dir = files_root
     has_pcks = audio_dir.exists() and any(audio_dir.rglob("*.pck"))
-    has_cli = cfg.can_run_cli()
+    has_cli = _has_extraction_engine()
     can_source_blks = has_cli and (blocks_dir.exists() or cfg.is_auto_cdn_pull_enabled())
 
     chars_ready = include_chars and bool(chars) and can_source_blks
@@ -2762,7 +3007,7 @@ def export_full_game(
         return f"{detail} (READY)" if ready else f"{detail} (UNAVAILABLE: {missing_reason})"
 
     cli_or_blk_reason = (
-        "missing AnimeStudio.CLI.exe or runtime"
+        "missing opengacha-rs / legacy AnimeStudio.CLI runtime"
         if not has_cli
         else "no local Blocks/ directory and On-Demand CDN pull disabled"
     )
@@ -3029,9 +3274,10 @@ def export_game_shaders(
     log_cb=None,
 ) -> int:
     """Batch-export decompiled Unity `.shader` files across indexed shader blocks into `<out_dir>/Shaders`."""
-    if not cfg.can_run_cli():
+    if not _has_extraction_engine():
         raise FileNotFoundError(
-            "AnimeStudio.CLI.exe or runtime is unavailable. Open Tools & Dependencies (or run `openzenless setup-tools`)."
+            "Neither opengacha-rs (native Rust engine) nor AnimeStudio.CLI is available. "
+            "Install required components from MainLauncher or Tools & Dependencies."
         )
     root = Path(game_root) if game_root else cfg.GAME_ROOT
     blk_refs: list[str] = list(load_shader_blocks())

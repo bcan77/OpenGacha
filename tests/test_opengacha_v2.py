@@ -229,9 +229,78 @@ class RustPhase4BridgeTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         doc = json.loads(proc.stdout)
         self.assertEqual(doc["engine"], "opengacha-rs")
-        self.assertEqual(doc["version"], "2.0.0")
+        self.assertEqual(doc["version"], "2.1.0")
         self.assertIn("Native OZ Indexer (dump-index)", doc["capabilities"])
+        self.assertIn("Native ShaderLab Extractor", doc["capabilities"])
+        self.assertIn("Native Rigged Character/Map Scene GLB", doc["capabilities"])
+        self.assertIn("Wwise IMA ADPCM + Extensible PCM", doc["capabilities"])
         self.assertIn("UnityFS", doc["capabilities"])
+
+
+class RustPhase5ZeroCliTests(unittest.TestCase):
+    def test_shader_type_is_rust_native(self):
+        self.assertIn("Shader", rust_bridge.RUST_NATIVE_CONVERT_TYPES)
+
+    def test_character_map_and_shader_exports_work_without_legacy_cli(self):
+        from openzenless import exporters
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            blk = base / "1001.blk"
+            blk.write_bytes(b"blk")
+            out_dir = base / "out"
+            out_dir.mkdir()
+
+            def fake_scene_glb(_blks, scene_out, **_kw):
+                scene_out = Path(scene_out)
+                scene_out.parent.mkdir(parents=True, exist_ok=True)
+                scene_out.write_bytes(b"glTF" + b"\x00" * 32)
+                return scene_out
+
+            fake_char = {
+                "TestAgent": {
+                    "prefab_blk": str(blk),
+                    "prefab_cab": "cab-1",
+                    "prefab_key": "deadbeef",
+                    "mesh_blks": [str(blk)],
+                    "anim_blks": [],
+                    "anim_keys": [],
+                }
+            }
+            fake_map = {
+                "TestMap": {
+                    "base_scene": {"blk": str(blk), "cab": "cab-map"},
+                    "extra_scenes": [],
+                    "streaming": {},
+                }
+            }
+            with (
+                mock.patch.object(cfg, "can_run_cli", return_value=False),
+                mock.patch.object(cfg, "find_blender", return_value=None),
+                mock.patch.object(rust_bridge, "is_rust_accelerator_available", return_value=True),
+                mock.patch.object(rust_bridge, "export_scene_glb_fast", side_effect=fake_scene_glb),
+                mock.patch.object(exporters, "load_oz_character_index", return_value=fake_char),
+                mock.patch.object(exporters, "load_oz_map_index", return_value=fake_map),
+                mock.patch.object(exporters, "load_shader_blocks", return_value=[str(blk)]),
+                mock.patch.object(exporters, "ensure_required_blks", return_value=[blk]),
+                mock.patch.object(exporters, "export_blks_batch", return_value=0) as mock_batch,
+            ):
+                rc_char = exporters.export_character_full("TestAgent", out_dir=out_dir, game_root=base)
+                self.assertEqual(rc_char, 0)
+                self.assertTrue((out_dir / "TestAgent" / "TestAgent.glb").is_file())
+
+                rc_map = exporters.export_scene_map("TestMap", out_dir=out_dir, game_root=base)
+                self.assertEqual(rc_map, 0)
+                self.assertTrue((out_dir / "TestMap" / "TestMap.glb").is_file())
+
+                # Shader export invokes native Rust batch and creates shaders_index.json without CLI
+                sh_dir = out_dir / "Shaders"
+                sh_dir.mkdir(parents=True, exist_ok=True)
+                (sh_dir / "Toon.shader").write_text('Shader "ZZZ/Toon" { SubShader { Pass { Name "ForwardBase" } } }\n', encoding="utf-8")
+                rc_sh = exporters.export_game_shaders(out_dir, game_root=base)
+                self.assertEqual(rc_sh, 0)
+                self.assertTrue(mock_batch.called)
+                self.assertTrue((sh_dir / "shaders_index.json").is_file())
 
 
 class OffscreenQtLauncherAndMemoryTests(unittest.TestCase):
@@ -298,6 +367,10 @@ with tempfile.TemporaryDirectory() as td:
     swin = BlkExplorerCls(base)
     swin.show()
     app.processEvents()
+    from openzenless import rust_bridge as _rb
+    with mock.patch.object(_rb, "is_rust_accelerator_available", return_value=True):
+        swin._refresh_version_badge()
+        assert "Rust" in swin.status_tools_pill.text(), f"Expected Rust pill, got {swin.status_tools_pill.text()}"
     assert swin.viewer_widget is None, "3D Viewer must be lazy-loaded, not created at startup"
     assert isinstance(swin._pix_cache, theme.BoundedPixmapCache)
     studio_rss = theme.get_process_rss_mb()
@@ -310,6 +383,143 @@ with tempfile.TemporaryDirectory() as td:
         self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
         self.assertIn("RSS_LAUNCHER_MB=", proc.stdout)
         print(f"\n[Offscreen Qt Check] {proc.stdout.strip()}")
+
+    @unittest.skipUnless(importlib.util.find_spec("PySide6") is not None, "PySide6 not installed")
+    def test_windows_never_grow_on_click_or_long_text(self):
+        script = r"""
+import os, sys, tempfile
+from pathlib import Path
+from unittest import mock
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import QApplication
+from openzenless import config as cfg
+from openzenless import gui as zzz_gui
+from opengacha import installer, theme
+from opengacha.launcher_gui import build_launcher_window_class
+from opengacha.registry import GameRegistry
+
+with tempfile.TemporaryDirectory() as td:
+    base = Path(td)
+    cfg.GAMES_DIR = base / "games"
+    cfg.TOOLS_DIR = base / "tools"
+    cfg.CACHE_DIR = base / "cache"
+    cfg.CONFIG_DIR = base / "config"
+    cfg.CONFIG_FILE = cfg.CONFIG_DIR / "config.json"
+
+    app = QApplication(sys.argv)
+    theme.configure_low_ram_qt(app)
+    app.setStyleSheet(theme.ENDFIELD_QSS)
+
+    def pump():
+        app.processEvents()
+        app.processEvents()
+
+    # 1. OpenGachaLauncherWindow
+    reg = GameRegistry(discover_external=False)
+    LauncherCls = build_launcher_window_class()
+    with mock.patch.object(installer, "_find_bundled_rust_source", return_value=None):
+        lwin = LauncherCls(registry=reg)
+        lwin.show()
+        pump()
+        assert lwin.width() <= 1180, f"Launcher initial width too large: {lwin.width()}"
+        assert lwin.minimumSizeHint().width() <= 960, (
+            f"Launcher initial minSizeHint width too large: {lwin.minimumSizeHint().width()}"
+        )
+        lwin.hero_meta.setText("DIR // " + "/very/long/install/path" * 10)
+        lwin.prog_lbl.setText("DOWNLOADING: https://example.com/" + "a" * 180)
+        lwin.select_game("zzz")
+        lwin.btn_console.setChecked(True)
+        pump()
+        assert lwin.width() <= 1180, f"Launcher grew after updates: {lwin.width()}"
+        assert lwin.minimumSizeHint().width() <= 960, (
+            f"Launcher minSizeHint grew after updates: {lwin.minimumSizeHint().width()}"
+        )
+        print(f"LAUNCHER_OK size=({lwin.width()},{lwin.height()}) minHint=({lwin.minimumSizeHint().width()},{lwin.minimumSizeHint().height()})")
+        lwin.close()
+
+    # 2. BlkExplorerWindow
+    os.environ["_OG_BUILD_ONLY"] = "1"
+    try:
+        _bf, BlkExplorerCls = zzz_gui.launch_gui(base)
+    finally:
+        os.environ.pop("_OG_BUILD_ONLY", None)
+    swin = BlkExplorerCls(base)
+    swin.resize(1200, 700)
+    swin.show()
+    pump()
+    assert swin.minimumSizeHint().width() <= 960, (
+        f"Studio initial minSizeHint width too large: {swin.minimumSizeHint().width()}"
+    )
+    assert swin.minimumSizeHint().height() <= 600, (
+        f"Studio initial minSizeHint height too large: {swin.minimumSizeHint().height()}"
+    )
+
+    swin.basic_title.setText("Avatar_Female_Size02_" + "VeryLongToken_" * 12)
+    swin.basic_subtitle.setText("CHARACTERS • " + "VeryLongId_" * 15)
+    swin.basic_out_lbl.setText("Export To: " + "/long/export/folder" * 10)
+    swin._set_stat_cards([
+        ("Variant Group", "Avatar_" + "X" * 120),
+        ("Local Sources", "148/148 .blk (2.45 GB) — " + "Y" * 100),
+        ("Meshes", "124 mesh • 98 .blk"),
+        ("Signature", "Deep Sea Visitor — " + "Z" * 100),
+    ])
+    swin.btn_basic_more.setEnabled(True)
+    swin.btn_basic_more.setChecked(True)
+    swin.sprite_gallery.setVisible(True)
+    pump()
+    assert swin.width() == 1200, f"Studio width grew on detail/more/sprite: {swin.width()}"
+    assert swin.height() <= 700, f"Studio height grew on detail/more/sprite: {swin.height()}"
+    assert swin.minimumSizeHint().height() <= 680, (
+        f"Studio minSizeHint height too large with More+SpriteGallery: {swin.minimumSizeHint().height()}"
+    )
+
+    swin.toast_banner.show_toast("Queued " + "A" * 215, kind="success", action_text="Open Folder", action_cb=lambda: None)
+    pump()
+    assert swin.width() == 1200, f"Studio width grew on long toast: {swin.width()}"
+    assert swin.minimumSizeHint().width() <= 960, (
+        f"Studio minSizeHint width grew on long toast: {swin.minimumSizeHint().width()}"
+    )
+    swin.toast_banner.hide()
+
+    swin._toggle_queue_drawer(True)
+    swin.queue_summary_lbl.setText("Running 1/12 — " + "VeryLongTaskTitle_" * 10)
+    pump()
+    assert swin.width() == 1200, f"Studio width grew on queue drawer: {swin.width()}"
+    assert swin.minimumSizeHint().width() <= 960, (
+        f"Studio minSizeHint width grew on queue drawer: {swin.minimumSizeHint().width()}"
+    )
+    swin._toggle_queue_drawer(False)
+
+    swin._switch_mode(1)
+    swin.tabs.setCurrentIndex(1)
+    swin.preview_img.setPixmap(QPixmap(2048, 2048))
+    pump()
+    assert swin.width() == 1200, f"Studio width grew on 2048px preview: {swin.width()}"
+    assert swin.height() <= 700, f"Studio height grew on 2048px preview: {swin.height()}"
+
+    swin._switch_mode(2)
+    vw = swin.viewer_widget
+    vw.btn_weapons.setVisible(True)
+    vw.btn_extract_fx.setVisible(True)
+    vw.btn_lights.setVisible(True)
+    vw.anim_bar_widget.setVisible(True)
+    vw.anim_combo.addItem("A" * 90)
+    vw.face_anim_combo.addItem("F" * 90)
+    pump()
+    assert swin.width() == 1200, f"Studio width grew in 3D Studio mode: {swin.width()}"
+    assert swin.minimumSizeHint().width() <= 980, (
+        f"Studio minSizeHint width grew in 3D Studio mode: {swin.minimumSizeHint().width()}"
+    )
+    print(f"STUDIO_OK size=({swin.width()},{swin.height()}) minHint=({swin.minimumSizeHint().width()},{swin.minimumSizeHint().height()})")
+    swin.close()
+"""
+        proc = subprocess.run([sys.executable, "-c", script], cwd=str(ROOT), capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        self.assertIn("LAUNCHER_OK", proc.stdout)
+        self.assertIn("STUDIO_OK", proc.stdout)
+        print(f"\n[Offscreen Qt Resize Guard] {proc.stdout.strip()}")
 
 
 if __name__ == "__main__":

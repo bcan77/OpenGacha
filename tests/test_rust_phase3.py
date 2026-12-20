@@ -134,7 +134,7 @@ class RustBridgePhase3UnitTests(unittest.TestCase):
                     rust_bridge.export_blks_fast([b1], out_dir, types=["GameObject"], export_mode="Convert")
                 )
                 self.assertIsNone(
-                    rust_bridge.export_blks_fast([b1], out_dir, types=["Shader"], export_mode="Convert")
+                    rust_bridge.export_blks_fast([b1], out_dir, types=["AudioClip"], export_mode="Convert")
                 )
                 m_run.assert_not_called()
 
@@ -142,7 +142,7 @@ class RustBridgePhase3UnitTests(unittest.TestCase):
                 rc1 = rust_bridge.export_blks_fast(
                     [b1],
                     out_dir,
-                    types=["Texture2D", "Sprite", "TextAsset", "Material", "AnimationClip", "Font", "Mesh"],
+                    types=["Texture2D", "Sprite", "TextAsset", "Material", "AnimationClip", "Font", "Mesh", "Shader"],
                     export_mode="Convert",
                     name_filter="Anbi_.*",
                     cab_filter="CAB-1234",

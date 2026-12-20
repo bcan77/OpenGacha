@@ -68,12 +68,50 @@ pub struct UnityMesh {
     pub blend_shapes: Vec<BlendShapeDelta>,
 }
 
-/// Optional material + diffuse PNG attached to a exported `.glb` submesh primitive.
-#[derive(Debug, Clone, Default)]
+/// Optional material + diffuse PNG attached to an exported `.glb` submesh primitive.
+#[derive(Debug, Clone)]
 pub struct GlbMaterialInput {
     pub name: String,
     pub png_rgba: Option<Vec<u8>>,
     pub base_color: [f32; 4],
+    pub alpha_mode: &'static str,
+    pub alpha_cutoff: f32,
+}
+
+impl Default for GlbMaterialInput {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            png_rgba: None,
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            alpha_mode: "OPAQUE",
+            alpha_cutoff: 0.5,
+        }
+    }
+}
+
+/// Filtering and rigging controls for `export_scene_glb_with_options`.
+#[derive(Debug, Clone)]
+pub struct SceneExportOptions {
+    pub root_filter: String,
+    pub cab_filters: Vec<String>,
+    pub container_hashes: Option<HashSet<String>>,
+    pub skip_proxies: bool,
+    pub include_animations: bool,
+    pub anim_hash_filter: Option<HashSet<String>>,
+}
+
+impl Default for SceneExportOptions {
+    fn default() -> Self {
+        Self {
+            root_filter: String::new(),
+            cab_filters: Vec::new(),
+            container_hashes: None,
+            skip_proxies: false,
+            include_animations: true,
+            anim_hash_filter: None,
+        }
+    }
 }
 
 /// Summary & binary `.glb` payload produced by `export_scene_glb`.
@@ -1440,11 +1478,22 @@ impl GlbBuilder {
             }
         }
         let m_idx = self.materials.len();
-        self.materials.push(json!({
+        let mut mat_obj = json!({
             "name": if mat.name.is_empty() { format!("Material_{m_idx}") } else { mat.name.clone() },
             "pbrMetallicRoughness": pbr,
             "doubleSided": true,
-        }));
+        });
+        match mat.alpha_mode {
+            "MASK" => {
+                mat_obj["alphaMode"] = json!("MASK");
+                mat_obj["alphaCutoff"] = json!(mat.alpha_cutoff.clamp(0.0, 1.0));
+            }
+            "BLEND" => {
+                mat_obj["alphaMode"] = json!("BLEND");
+            }
+            _ => {}
+        }
+        self.materials.push(mat_obj);
         m_idx
     }
 
@@ -1719,9 +1768,76 @@ pub fn export_mesh_glb(mesh: &UnityMesh, materials: &[GlbMaterialInput]) -> Resu
     b.finish(vec![0])
 }
 
+fn is_proxy_object_name(name: &str) -> bool {
+    let nl = name.to_ascii_lowercase();
+    const PROXY_TOKENS: &[&str] = &[
+        "collider",
+        "_col_",
+        "collision",
+        "trigger",
+        "navmesh",
+        "occluder",
+        "shadowproxy",
+        "lod_proxy",
+        "proxy_",
+        "airwall",
+        "blockbox",
+        "volume_",
+    ];
+    PROXY_TOKENS.iter().any(|tok| nl.contains(tok))
+}
+
 /// Assemble a complete `GameObject` / `Transform` / `Renderer` / `Material` / `Texture2D` workspace `.glb`.
 pub fn export_scene_glb(ws: &UnityWorkspace, root_filter: &str) -> Result<GlbSceneResult> {
-    let filter_lc = root_filter.trim().to_ascii_lowercase();
+    export_scene_glb_with_options(
+        ws,
+        &SceneExportOptions {
+            root_filter: root_filter.to_string(),
+            ..Default::default()
+        },
+    )
+}
+
+/// Assemble a filtered, cross-CAB rigged `.glb` scene with optional animations and proxy culling.
+pub fn export_scene_glb_with_options(
+    ws: &UnityWorkspace,
+    opts: &SceneExportOptions,
+) -> Result<GlbSceneResult> {
+    let filter_lc = opts.root_filter.trim().to_ascii_lowercase();
+    let cab_filters_lc: Vec<String> = opts
+        .cab_filters
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    // Index AssetBundle container hashes/paths per CAB for scoped root & animation selection.
+    let mut cab_bundle_hashes: Vec<HashSet<String>> = vec![HashSet::new(); ws.files.len()];
+    let mut cab_obj_paths: HashMap<(usize, i64), Vec<String>> = HashMap::new();
+    for (ci, cab) in ws.files.iter().enumerate() {
+        for obj in &cab.sf.objects {
+            if obj.class_id == 142 {
+                if let Ok(ab) = crate::unity::UnityAssetBundle::parse(&cab.sf, &cab.raw, obj) {
+                    let bh = ab
+                        .name
+                        .trim_end_matches(".bundle")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if !bh.is_empty() {
+                        cab_bundle_hashes[ci].insert(bh);
+                    }
+                    for (k, pptr) in ab.container {
+                        if pptr.file_id == 0 && !pptr.is_null() {
+                            cab_obj_paths
+                                .entry((ci, pptr.path_id))
+                                .or_default()
+                                .push(k.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Index GameObjects, Transforms, MeshFilters, Renderers across all loaded CABs
     let mut go_map: HashMap<(usize, i64), UnityGameObject> = HashMap::new();
@@ -1790,6 +1906,34 @@ pub fn export_scene_glb(ws: &UnityWorkspace, root_filter: &str) -> Result<GlbSce
             .unwrap_or("");
         (nm.to_string(), ci, pid)
     });
+    if !cab_filters_lc.is_empty() || opts.container_hashes.is_some() {
+        let filtered_roots: Vec<(usize, i64)> = roots
+            .iter()
+            .copied()
+            .filter(|&(ci, pid)| {
+                let cab_ok = cab_filters_lc.is_empty()
+                    || cab_filters_lc
+                        .iter()
+                        .any(|tok| ws.files[ci].name_lower.contains(tok));
+                let hash_ok = match &opts.container_hashes {
+                    None => true,
+                    Some(hs) => {
+                        let bh_hit = cab_bundle_hashes[ci].iter().any(|bh| hs.contains(bh));
+                        let go_hit = tr_map
+                            .get(&(ci, pid))
+                            .and_then(|tr| ws.resolve_pptr(ci, tr.game_object))
+                            .and_then(|(gci, gobj)| cab_obj_paths.get(&(gci, gobj.path_id)))
+                            .is_some_and(|ks| ks.iter().any(|k| hs.contains(k)));
+                        bh_hit || go_hit
+                    }
+                };
+                cab_ok && hash_ok
+            })
+            .collect();
+        if !filtered_roots.is_empty() {
+            roots = filtered_roots;
+        }
+    }
     if !filter_lc.is_empty() {
         let filtered: Vec<(usize, i64)> = roots
             .iter()
@@ -1950,6 +2094,80 @@ pub fn export_scene_glb(ws: &UnityWorkspace, root_filter: &str) -> Result<GlbSce
         }
     }
 
+    // SeparateMesh & cross-CAB skeleton healing: ensure any bone Transform referenced by a
+    // SkinnedMeshRenderer has its ancestor root tree built into `b.nodes` / `tr_to_node`.
+    let pending_smr_bones: Vec<(usize, PPtr)> = tr_to_node
+        .keys()
+        .filter_map(|&(tr_ci, tr_pid)| {
+            let tr = tr_map.get(&(tr_ci, tr_pid))?;
+            let (go_ci, go_obj) = ws.resolve_pptr(tr_ci, tr.game_object)?;
+            let (smr_ci, smr) = smr_by_go.get(&(go_ci, go_obj.path_id))?;
+            Some(
+                smr.bones
+                    .iter()
+                    .copied()
+                    .map(|bp| (*smr_ci, bp))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .flatten()
+        .collect();
+    for (smr_ci, bone_pptr) in pending_smr_bones {
+        if let Some((mut b_ci, b_obj)) = ws.resolve_pptr(smr_ci, bone_pptr) {
+            let mut b_pid = b_obj.path_id;
+            if tr_to_node.contains_key(&(b_ci, b_pid)) {
+                continue;
+            }
+            let mut guard = 0usize;
+            while guard < 128 {
+                guard += 1;
+                let Some(cur_tr) = tr_map.get(&(b_ci, b_pid)) else {
+                    break;
+                };
+                if cur_tr.father.is_null() {
+                    break;
+                }
+                let Some((p_ci, p_obj)) = ws.resolve_pptr(b_ci, cur_tr.father) else {
+                    break;
+                };
+                if !tr_map.contains_key(&(p_ci, p_obj.path_id)) {
+                    break;
+                }
+                b_ci = p_ci;
+                b_pid = p_obj.path_id;
+            }
+            if !visited.contains(&(b_ci, b_pid)) {
+                if let Some(n) = build_nodes(
+                    b_ci,
+                    b_pid,
+                    None,
+                    "",
+                    true,
+                    ws,
+                    &tr_map,
+                    &go_map,
+                    &mut b,
+                    &mut tr_to_node,
+                    &mut path_index,
+                    &mut visited,
+                ) {
+                    root_nodes.push(n);
+                }
+            }
+        }
+    }
+
+    // Bone name lookup fallback for cross-CAB outfits / weapons whose bone PPtrs miss locally.
+    let mut node_by_name_lc: HashMap<String, usize> = HashMap::new();
+    for (ni, nd) in b.nodes.iter().enumerate() {
+        if let Some(nm) = nd.get("name").and_then(|v| v.as_str()) {
+            let nl = nm.to_ascii_lowercase();
+            if !nl.is_empty() {
+                node_by_name_lc.entry(nl).or_insert(ni);
+            }
+        }
+    }
+
     // Helper cache: Material -> glTF material index, Texture -> encoded PNG
     let mut tex_cache: HashMap<(usize, i64), Option<Vec<u8>>> = HashMap::new();
     let mut mat_cache: HashMap<(usize, i64), usize> = HashMap::new();
@@ -1987,10 +2205,13 @@ pub fn export_scene_glb(ws: &UnityWorkspace, root_filter: &str) -> Result<GlbSce
         } else {
             None
         };
+        let (alpha_mode, alpha_cutoff) = umat.alpha_mode();
         let idx = b.add_material(&GlbMaterialInput {
             name: umat.name,
             png_rgba,
             base_color,
+            alpha_mode,
+            alpha_cutoff,
         });
         mat_cache.insert((m_ci, m_obj.path_id), idx);
         Some(idx)
@@ -2009,6 +2230,13 @@ pub fn export_scene_glb(ws: &UnityWorkspace, root_filter: &str) -> Result<GlbSce
             continue;
         };
         let go_key = (go_ci, go_obj.path_id);
+        if opts.skip_proxies {
+            if let Some(go) = go_map.get(&go_key) {
+                if is_proxy_object_name(&go.name) {
+                    continue;
+                }
+            }
+        }
 
         // SkinnedMeshRenderer takes priority over MeshFilter
         if let Some((smr_ci, smr)) = smr_by_go.get(&go_key) {
@@ -2061,11 +2289,25 @@ pub fn export_scene_glb(ws: &UnityWorkspace, root_filter: &str) -> Result<GlbSce
                     node_morphs.insert(node_idx, mm.clone());
                 }
                 let mut skin_joints = Vec::new();
-                for &bone_pptr in &smr.bones {
-                    if let Some((b_ci, b_obj)) = ws.resolve_pptr(*smr_ci, bone_pptr) {
-                        if let Some(&b_node) = tr_to_node.get(&(b_ci, b_obj.path_id)) {
-                            skin_joints.push(b_node);
+                for (bi, &bone_pptr) in smr.bones.iter().enumerate() {
+                    let mut resolved_node = ws
+                        .resolve_pptr(*smr_ci, bone_pptr)
+                        .and_then(|(b_ci, b_obj)| tr_to_node.get(&(b_ci, b_obj.path_id)).copied());
+                    if resolved_node.is_none() {
+                        if let Some((b_ci, b_obj)) = ws.resolve_pptr(*smr_ci, bone_pptr) {
+                            if let Some(b_tr) = tr_map.get(&(b_ci, b_obj.path_id)) {
+                                if let Some((bgo_ci, bgo_obj)) = ws.resolve_pptr(b_ci, b_tr.game_object) {
+                                    if let Some(bgo) = go_map.get(&(bgo_ci, bgo_obj.path_id)) {
+                                        resolved_node =
+                                            node_by_name_lc.get(&bgo.name.to_ascii_lowercase()).copied();
+                                    }
+                                }
+                            }
                         }
+                    }
+                    let _ = bi;
+                    if let Some(b_node) = resolved_node {
+                        skin_joints.push(b_node);
                     }
                 }
                 if !skin_joints.is_empty() && skin_joints.len() == smr.bones.len() {
@@ -2137,16 +2379,32 @@ pub fn export_scene_glb(ws: &UnityWorkspace, root_filter: &str) -> Result<GlbSce
     }
 
     // Attach AnimationClip objects (class_id == 74) onto glTF 2.0 `animations[]`
-    let has_anim_objs = ws
-        .files
-        .iter()
-        .any(|cab| cab.sf.objects.iter().any(|o| o.class_id == 74));
+    let has_anim_objs = opts.include_animations
+        && ws
+            .files
+            .iter()
+            .any(|cab| cab.sf.objects.iter().any(|o| o.class_id == 74));
     if has_anim_objs {
         let tos = build_workspace_tos(ws, false);
         let mut parsed_clips = Vec::new();
+        let mut seen_clip_names: HashSet<String> = HashSet::new();
         for (ci, cab) in ws.files.iter().enumerate() {
+            let cab_anim_ok = match &opts.anim_hash_filter {
+                None => true,
+                Some(hs) => cab_bundle_hashes[ci].iter().any(|bh| hs.contains(bh)),
+            };
             for obj in &cab.sf.objects {
                 if obj.class_id == 74 {
+                    if let Some(ref hs) = opts.anim_hash_filter {
+                        if !cab_anim_ok {
+                            let obj_hit = cab_obj_paths
+                                .get(&(ci, obj.path_id))
+                                .is_some_and(|ks| ks.iter().any(|k| hs.contains(k)));
+                            if !obj_hit {
+                                continue;
+                            }
+                        }
+                    }
                     if let Ok(clip) = UnityAnimationClip::parse_in_cab(
                         &cab.sf,
                         &cab.raw,
@@ -2156,13 +2414,16 @@ pub fn export_scene_glb(ws: &UnityWorkspace, root_filter: &str) -> Result<GlbSce
                         &tos,
                     ) {
                         if clip.has_curves() {
-                            parsed_clips.push(clip);
+                            let key = clip.name.to_ascii_lowercase();
+                            if key.is_empty() || seen_clip_names.insert(key) {
+                                parsed_clips.push(clip);
+                            }
                         }
                     }
                 }
             }
         }
-        if !filter_lc.is_empty() {
+        if !filter_lc.is_empty() && opts.anim_hash_filter.is_none() {
             let matching: Vec<_> = parsed_clips
                 .iter()
                 .filter(|c| c.name.to_ascii_lowercase().contains(&filter_lc))
@@ -2642,6 +2903,8 @@ mod tests {
                 name: "Mat0".into(),
                 png_rgba: None,
                 base_color: [1.0, 1.0, 1.0, 1.0],
+                alpha_mode: "MASK",
+                alpha_cutoff: 0.4,
             }],
         )
         .unwrap();
@@ -2655,10 +2918,22 @@ mod tests {
         assert_eq!(&glb[16..20], &0x4E4F534Au32.to_le_bytes());
         let doc: Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
         assert_eq!(doc["asset"]["version"], "2.0");
+        assert_eq!(doc["materials"][0]["alphaMode"], "MASK");
         assert_eq!(
             doc["meshes"][0]["primitives"][0]["targets"][0]["POSITION"],
             3
         );
+    }
+
+    #[test]
+    fn scene_export_options_and_proxy_detection() {
+        assert!(is_proxy_object_name("BoxCollider_01"));
+        assert!(is_proxy_object_name("Stage_AirWall"));
+        assert!(is_proxy_object_name("ShadowProxyMesh"));
+        assert!(!is_proxy_object_name("Avatar_Female_Size02_Alice"));
+        let opts = SceneExportOptions::default();
+        assert!(opts.include_animations);
+        assert!(!opts.skip_proxies);
     }
 
     #[test]

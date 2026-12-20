@@ -24,7 +24,9 @@ use og_core::bundle::parse_any_bundle;
 use og_core::game::GameProfile;
 use og_core::indexer::{dump_oz_index_jsonl, scan_blocks_dir_for};
 use og_core::lighting::extract_scene_lights;
-use og_core::mesh::{export_mesh_glb, export_mesh_obj, export_scene_glb, UnityMesh};
+use og_core::mesh::{
+    export_mesh_glb, export_mesh_obj, export_scene_glb_with_options, SceneExportOptions, UnityMesh,
+};
 use og_core::res_dat::NapResDat;
 use og_core::sophon::decode_sophon_manifest;
 use og_core::textmap::parse_zzz_flatbuffer_textmap;
@@ -34,7 +36,7 @@ use og_core::texture::{
 };
 use og_core::unity::{
     cab_basename_lower, class_id_from_name, class_id_name, SerializedFile, UnityAssetBundle,
-    UnityFont, UnityGameObject, UnityMaterial, UnityTransform, UnityWorkspace,
+    UnityFont, UnityGameObject, UnityMaterial, UnityShader, UnityTransform, UnityWorkspace,
 };
 use og_core::{resolve_files_root, OzError, Result};
 use rayon::prelude::*;
@@ -65,8 +67,9 @@ COMMANDS:
     export <blk_or_dir>... --out <dir> [OPTIONS]
         Drop-in pure-Rust AnimeStudio.CLI replacement (no Wine / .NET).
         Options: --blk-list <file> --types <csv> --mode convert|raw|json --filter <substr>
-                 --filter-regex <rx> --container-hash-file <file> --cab-filter <substr>
-                 --group-assets bytype|bysource --format glb|obj --scene [--scene-out <glb>]
+                 --filter-regex <rx> --container-hash-file <file> --anim-hash-file <file>
+                 --cab-filter <substr> --group-assets bytype|bysource --format glb|obj
+                 --scene [--scene-out <glb>] [--skip-proxies] [--no-animations] [--no-individual]
     extract-lights --map-name <name> --out <scene_lights.json> [--max-lights 512] [--target <blk[::cab]>]... [--targets-file <tsv>]
         Extract Unity Light + RenderSettings scene lighting JSON cleanly without AnimeStudio.CLI.
     scan-blks <blocks_dir> [--out <map.json>] [--types <csv>] [--filter <substr>] [--limit <N>]
@@ -1431,15 +1434,20 @@ fn cmd_export(args: &[String]) -> Result<()> {
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut out_dir: Option<PathBuf> = None;
     let mut types_csv = "Texture2D,Mesh,Sprite,Material,TextAsset,AnimationClip".to_string();
+    let mut types_explicit = false;
     let mut filter = String::new();
     let mut filter_regex_str = String::new();
     let mut container_hash_file: Option<PathBuf> = None;
+    let mut anim_hash_file: Option<PathBuf> = None;
     let mut cab_filter = String::new();
     let mut format = "glb".to_string();
     let mut mode = ExportMode::Convert;
     let mut group_assets = GroupAssets::ByType;
     let mut wants_scene = false;
     let mut scene_out: Option<PathBuf> = None;
+    let mut skip_proxies = false;
+    let mut include_animations = true;
+    let mut no_individual = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -1455,7 +1463,10 @@ fn cmd_export(args: &[String]) -> Result<()> {
                     }
                 }
             }
-            "--types" => types_csv = require_arg(args, &mut i, "--types")?.to_string(),
+            "--types" => {
+                types_csv = require_arg(args, &mut i, "--types")?.to_string();
+                types_explicit = true;
+            }
             "--mode" => {
                 let m = require_arg(args, &mut i, "--mode")?.to_ascii_lowercase();
                 mode = match m.as_str() {
@@ -1480,6 +1491,16 @@ fn cmd_export(args: &[String]) -> Result<()> {
                     "--container-hash-file",
                 )?))
             }
+            "--anim-hash-file" => {
+                anim_hash_file = Some(PathBuf::from(require_arg(
+                    args,
+                    &mut i,
+                    "--anim-hash-file",
+                )?))
+            }
+            "--skip-proxies" => skip_proxies = true,
+            "--no-animations" => include_animations = false,
+            "--no-individual" => no_individual = true,
             "--cab-filter" => cab_filter = require_arg(args, &mut i, "--cab-filter")?.to_string(),
             "--group-assets" => {
                 let g = require_arg(args, &mut i, "--group-assets")?.to_ascii_lowercase();
@@ -1551,6 +1572,21 @@ fn cmd_export(args: &[String]) -> Result<()> {
         None => None,
     };
 
+    let anim_hash_filter: Option<HashSet<String>> = match &anim_hash_file {
+        Some(hp) => {
+            let txt = fs::read_to_string(hp)?;
+            let mut set = HashSet::new();
+            for ln in txt.lines() {
+                let s = ln.trim().to_ascii_lowercase();
+                if !s.is_empty() {
+                    set.insert(s);
+                }
+            }
+            (!set.is_empty()).then_some(set)
+        }
+        None => None,
+    };
+
     let t0 = Instant::now();
     let blks = collect_input_blks(&inputs)?;
     if blks.is_empty() {
@@ -1560,7 +1596,8 @@ fn cmd_export(args: &[String]) -> Result<()> {
     }
     let ws = UnityWorkspace::load_blk_paths(&blks)?;
     fs::create_dir_all(&out)?;
-    let anim_tos = (mode == ExportMode::Convert && type_set.contains(&74))
+    let run_individual = !no_individual && (!wants_scene || types_explicit);
+    let anim_tos = (run_individual && mode == ExportMode::Convert && type_set.contains(&74))
         .then(|| build_workspace_tos(&ws, true));
 
     let mut used_names: HashSet<String> = HashSet::new();
@@ -1568,6 +1605,8 @@ fn cmd_export(args: &[String]) -> Result<()> {
     let mut jobs: Vec<ExportJob> = Vec::new();
     let mut exported_counts: BTreeMap<&'static str, AtomicUsize> = BTreeMap::new();
 
+    let warnings = AtomicUsize::new(0);
+    if run_individual {
     for (ci, cab) in ws.files.iter().enumerate() {
         if !cab_tokens.is_empty() && !cab_tokens.iter().any(|tok| cab.name_lower.contains(tok)) {
             continue;
@@ -1660,6 +1699,7 @@ fn cmd_export(args: &[String]) -> Result<()> {
                     28 | 213 => "png".to_string(),
                     43 => if format == "obj" { "obj" } else { "glb" }.to_string(),
                     21 => "json".to_string(),
+                    48 => "shader".to_string(),
                     49 => String::new(),
                     74 => "anim".to_string(),
                     128 => {
@@ -1687,7 +1727,6 @@ fn cmd_export(args: &[String]) -> Result<()> {
         }
     }
 
-    let warnings = AtomicUsize::new(0);
     jobs.par_iter().for_each(|job| {
         let cab = &ws.files[job.cab_idx];
         let obj = &cab.sf.objects[job.obj_idx];
@@ -1763,6 +1802,10 @@ fn cmd_export(args: &[String]) -> Result<()> {
                     })
                     .and_then(|b| fs::write(&job.dest, b).ok())
                     .is_some(),
+                48 => UnityShader::parse(&cab.sf, &cab.raw, obj)
+                    .ok()
+                    .and_then(|sh| fs::write(&job.dest, sh.to_shaderlab()).ok())
+                    .is_some(),
                 49 => cab
                     .sf
                     .extract_text_assets(&cab.raw)
@@ -1811,9 +1854,18 @@ fn cmd_export(args: &[String]) -> Result<()> {
             }
         }
     });
+    } // end if run_individual
 
     if wants_scene {
-        let scene_res = export_scene_glb(&ws, &filter)?;
+        let scene_opts = SceneExportOptions {
+            root_filter: filter.clone(),
+            cab_filters: cab_tokens.clone(),
+            container_hashes: hash_filter.clone(),
+            skip_proxies,
+            include_animations,
+            anim_hash_filter,
+        };
+        let scene_res = export_scene_glb_with_options(&ws, &scene_opts)?;
         let scene_p = scene_out.unwrap_or_else(|| out.join("scene.glb"));
         if let Some(par) = scene_p.parent() {
             fs::create_dir_all(par)?;
@@ -1956,6 +2008,9 @@ fn cmd_games(args: &[String]) -> Result<()> {
         "GLB/OBJ/Scene Export",
         "Lighting JSON",
         "Sophon Protobuf",
+        "Native ShaderLab Extractor",
+        "Native Rigged Character/Map Scene GLB",
+        "Wwise IMA ADPCM + Extensible PCM",
     ];
     let profiles: Vec<_> = GameProfile::all_concrete()
         .iter()

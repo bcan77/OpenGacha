@@ -17,7 +17,7 @@ def build_ui_panel_classes():
     from PySide6.QtWidgets import (
         QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFrame,
         QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-        QMessageBox, QPushButton, QScrollArea, QSlider, QTableWidget, QTableWidgetItem,
+        QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSlider, QTableWidget, QTableWidgetItem,
         QTabWidget, QTextBrowser, QVBoxLayout, QWidget,
     )
 
@@ -428,6 +428,7 @@ def build_ui_panel_classes():
             self.get_game_root_cb = get_game_root_cb
             self.setObjectName("outputStrip")
             self.setVisible(False)
+            self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
             self._cur_row: dict | None = None
             self._cur_paths: list[Path] = []
             self._active_img: QImage | None = None
@@ -436,30 +437,37 @@ def build_ui_panel_classes():
             self._sigs.done.connect(self._on_loaded, Qt.QueuedConnection)
 
             lay = QVBoxLayout(self)
-            lay.setContentsMargins(10, 8, 10, 8)
-            lay.setSpacing(6)
+            lay.setContentsMargins(8, 6, 8, 6)
+            lay.setSpacing(4)
 
             top = QHBoxLayout()
+            top.setSpacing(4)
             lbl = QLabel("2D Preview")
             lbl.setStyleSheet("font-weight: 700; color: #f5d800; font-size: 11px;")
             top.addWidget(lbl)
             self.channel_combo = QComboBox()
             self.channel_combo.addItems(["RGBA", "RGB", "Alpha"])
+            self.channel_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            self.channel_combo.setMaximumWidth(74)
             self.channel_combo.currentTextChanged.connect(self._render_active_image)
             top.addWidget(self.channel_combo)
             self.zoom_combo = QComboBox()
             for lbl_z, pct in (("Fit", 0), ("50%", 50), ("100%", 100), ("150%", 150), ("200%", 200), ("300%", 300), ("400%", 400)):
                 self.zoom_combo.addItem(lbl_z, pct)
+            self.zoom_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            self.zoom_combo.setMaximumWidth(74)
             self.zoom_combo.currentIndexChanged.connect(self._render_active_image)
             top.addWidget(self.zoom_combo)
             top.addStretch()
-            self.btn_zoom_full = QPushButton("Full View")
+            self.btn_zoom_full = QPushButton("Full")
             self.btn_zoom_full.setObjectName("viewerBtn")
+            self.btn_zoom_full.setToolTip("Open full-resolution lightbox")
             self.btn_zoom_full.setEnabled(False)
             self.btn_zoom_full.clicked.connect(self._open_lightbox)
             top.addWidget(self.btn_zoom_full)
-            self.btn_load = QPushButton("Load Previews")
+            self.btn_load = QPushButton("Load")
             self.btn_load.setObjectName("viewerBtn")
+            self.btn_load.setToolTip("Decode and load 2D Texture2D / Sprite PNG previews")
             self.btn_load.clicked.connect(self.load_current)
             top.addWidget(self.btn_load)
             lay.addLayout(top)
@@ -469,19 +477,22 @@ def build_ui_panel_classes():
             self.thumb_list.setFlow(QListWidget.LeftToRight)
             self.thumb_list.setWrapping(False)
             self.thumb_list.setResizeMode(QListWidget.Adjust)
-            self.thumb_list.setIconSize(QSize(56, 56))
-            self.thumb_list.setFixedHeight(84)
+            self.thumb_list.setIconSize(QSize(48, 48))
+            self.thumb_list.setFixedHeight(64)
             self.thumb_list.currentRowChanged.connect(self._on_thumb_selected)
             lay.addWidget(self.thumb_list)
 
             self.preview_scroll = QScrollArea()
-            self.preview_scroll.setMinimumHeight(150)
-            self.preview_scroll.setMaximumHeight(220)
+            self.preview_scroll.setMinimumHeight(92)
+            self.preview_scroll.setMaximumHeight(155)
             self.preview_scroll.setAlignment(Qt.AlignCenter)
             self.preview_scroll.setWidgetResizable(True)
             self.preview_scroll.setStyleSheet("QScrollArea { background-color: #09090b; border-radius: 0px; border: 1px solid #292930; }")
 
-            self.preview_lbl = QLabel("Click 'Load Previews' to decode PNG thumbnails.")
+            self.preview_lbl = QLabel("Click 'Load' to decode PNG thumbnails.")
+            self.preview_lbl.setMinimumSize(1, 1)
+            self.preview_lbl.setWordWrap(True)
+            self.preview_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
             self.preview_lbl.setAlignment(Qt.AlignCenter)
             self.preview_lbl.setStyleSheet("background-color: transparent; color: #8f8f99; font-size: 11px;")
             self.preview_scroll.setWidget(self.preview_lbl)
@@ -592,7 +603,7 @@ def build_ui_panel_classes():
                 self.preview_scroll.setWidgetResizable(False)
             else:
                 fit_img = self._active_img.scaled(
-                    QSize(340, 185), Qt.KeepAspectRatio, Qt.SmoothTransformation
+                    QSize(300, 140), Qt.KeepAspectRatio, Qt.SmoothTransformation
                 )
                 self.preview_scroll.setWidgetResizable(True)
             chan_img = _apply_image_channel(fit_img, self.channel_combo.currentText())

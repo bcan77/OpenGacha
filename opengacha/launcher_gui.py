@@ -27,9 +27,13 @@ def _fit_to_screen(widget, pref_w: int, pref_h: int) -> None:
         widget.resize(pref_w, pref_h)
         return
     avail = scr.availableGeometry()
-    w = min(pref_w, max(860, int(avail.width() * 0.92)))
-    h = min(pref_h, max(580, int(avail.height() * 0.90)))
+    w = min(pref_w, max(640, int(avail.width() * 0.92)), avail.width())
+    h = min(pref_h, max(520, int(avail.height() * 0.90)), avail.height())
     widget.resize(w, h)
+    widget.move(
+        max(avail.left(), avail.left() + (avail.width() - w) // 2),
+        max(avail.top(), avail.top() + (avail.height() - h) // 2),
+    )
 
 
 def build_launcher_window_class():
@@ -48,6 +52,7 @@ def build_launcher_window_class():
         QPlainTextEdit,
         QProgressBar,
         QPushButton,
+        QSizePolicy,
         QTableWidget,
         QTableWidgetItem,
         QVBoxLayout,
@@ -126,10 +131,16 @@ def build_launcher_window_class():
             text_col = QVBoxLayout()
             text_col.setSpacing(4)
             title = QLabel(game.name.upper())
+            title.setMinimumWidth(0)
+            title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            title.setToolTip(game.name)
             title.setStyleSheet(
                 "font-size:13px; font-weight:800; color:#f2f2ee; letter-spacing:0.6px;"
             )
             sub = QLabel(f"{game.short_code}  //  {game.engine_tag}")
+            sub.setMinimumWidth(0)
+            sub.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            sub.setToolTip(f"{game.short_code} // {game.engine_tag}")
             sub.setStyleSheet(
                 "font-size:9px; color:#8f8f99; font-family:'JetBrains Mono','Consolas',monospace;"
             )
@@ -138,7 +149,8 @@ def build_launcher_window_class():
 
             badge_row = QHBoxLayout()
             badge_row.setSpacing(6)
-            self.branch_badge = EndfieldCornerBadge(f"BRANCH // {game.branch}", tone="neutral")
+            self.branch_badge = EndfieldCornerBadge(game.branch, tone="neutral")
+            self.branch_badge.setToolTip(f"Branch: {game.branch}")
             self.status_badge = EndfieldCornerBadge("CHECKING", tone="warn")
             badge_row.addWidget(self.branch_badge)
             badge_row.addWidget(self.status_badge)
@@ -297,7 +309,8 @@ def build_launcher_window_class():
 
             left_wrap = QWidget()
             left_wrap.setAttribute(Qt.WA_TranslucentBackground, True)
-            left_wrap.setFixedWidth(372)
+            left_wrap.setMinimumWidth(280)
+            left_wrap.setMaximumWidth(340)
             lw_lay = QVBoxLayout(left_wrap)
             lw_lay.setContentsMargins(0, 0, 0, 0)
             lw_lay.setSpacing(10)
@@ -379,10 +392,16 @@ def build_launcher_window_class():
             self.hero_title.setStyleSheet(
                 "font-size:19px; font-weight:800; color:#f2f2ee; letter-spacing:0.8px;"
             )
+            self.hero_title.setMinimumWidth(0)
+            self.hero_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             self.hero_sub = QLabel("")
             self.hero_sub.setWordWrap(True)
+            self.hero_sub.setMinimumWidth(0)
+            self.hero_sub.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             self.hero_sub.setStyleSheet("font-size:11px; color:#8f8f99;")
             self.hero_meta = QLabel("")
+            self.hero_meta.setMinimumWidth(0)
+            self.hero_meta.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             self.hero_meta.setStyleSheet(
                 "font-size:9px; color:#f5d800; font-family:'JetBrains Mono','Consolas',monospace;"
             )
@@ -421,6 +440,8 @@ def build_launcher_window_class():
 
             p_top = QHBoxLayout()
             self.prog_lbl = QLabel("IDLE // SELECT A COMPONENT OR DEPLOY REQUIRED PACKAGES")
+            self.prog_lbl.setMinimumWidth(0)
+            self.prog_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             self.prog_lbl.setStyleSheet(
                 "color:#8f8f99; font-size:10px; font-family:'JetBrains Mono','Consolas',monospace;"
             )
@@ -454,26 +475,31 @@ def build_launcher_window_class():
 
             # Bottom action bar with signature chamfered CTAs
             foot = QHBoxLayout()
-            foot.setSpacing(10)
-            self.chk_skip_launcher = QCheckBox("Skip launcher next time && open ready game")
+            foot.setSpacing(7)
+            self.chk_skip_launcher = QCheckBox("Skip launcher when ready")
+            self.chk_skip_launcher.setToolTip(
+                "Automatically open the selected game studio next time if all required components are installed"
+            )
             self.chk_skip_launcher.setChecked(cfg.is_auto_launch_game_enabled())
             self.chk_skip_launcher.toggled.connect(cfg.set_auto_launch_game_enabled)
             foot.addWidget(self.chk_skip_launcher)
             foot.addStretch()
 
-            self.btn_refresh = QPushButton("VERIFY / REFRESH")
+            self.btn_refresh = QPushButton("REFRESH")
+            self.btn_refresh.setToolTip("Verify and refresh installed game components")
             self.btn_refresh.clicked.connect(self.refresh_all)
             foot.addWidget(self.btn_refresh)
 
             self.btn_install_req = EndfieldActionButton(
-                "INSTALL REQUIRED COMPONENTS", variant="primary", chamfer=10
+                "INSTALL REQUIRED", variant="primary", chamfer=10
             )
+            self.btn_install_req.setToolTip("Download and install all required components for this game")
             self.btn_install_req.setMinimumHeight(36)
             self.btn_install_req.clicked.connect(self._install_required)
             foot.addWidget(self.btn_install_req)
 
             self.btn_launch = EndfieldActionButton(
-                "LAUNCH MODULE [LOCKED]", variant="secondary", chamfer=10
+                "LAUNCH [LOCKED]", variant="secondary", chamfer=10
             )
             self.btn_launch.setMinimumHeight(36)
             self.btn_launch.setEnabled(False)
@@ -493,16 +519,20 @@ def build_launcher_window_class():
             ft_lay = QHBoxLayout(footer)
             ft_lay.setContentsMargins(16, 0, 16, 0)
             ft_left = QLabel(f"OPENGACHA PROTOCOL TERMINAL  //  LOW-RAM ARCHITECTURE  //  v{__version__}")
+            ft_left.setMinimumWidth(0)
+            ft_left.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             ft_left.setStyleSheet(
                 "color:#5e5e68; font-size:9px; font-family:'JetBrains Mono','Consolas',monospace; border:none;"
             )
             ft_right = QLabel("BRANCH SPLIT // MAINLAUNCHER + MODULES")
+            ft_right.setMinimumWidth(0)
+            ft_right.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            ft_right.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             ft_right.setStyleSheet(
                 "color:#5e5e68; font-size:9px; font-family:'JetBrains Mono','Consolas',monospace; border:none;"
             )
-            ft_lay.addWidget(ft_left)
-            ft_lay.addStretch()
-            ft_lay.addWidget(ft_right)
+            ft_lay.addWidget(ft_left, 1)
+            ft_lay.addWidget(ft_right, 1)
             root_lay.addWidget(footer)
 
         def _on_game_art_ready(self, game_id: str) -> None:
@@ -601,10 +631,14 @@ def build_launcher_window_class():
 
             self._refresh_hero_artwork(game)
             self.hero_title.setText(game.name.upper())
+            self.hero_title.setToolTip(game.name)
             self.hero_sub.setText(game.subtitle)
-            self.hero_meta.setText(
+            self.hero_sub.setToolTip(game.subtitle)
+            meta_txt = (
                 f"BRANCH // {game.branch}   |   ENGINE // {game.engine_tag}   |   DIR // {game_install_dir(game.id)}"
             )
+            self.hero_meta.setText(meta_txt)
+            self.hero_meta.setToolTip(meta_txt)
             if state["ready"]:
                 self.hero_state_badge.setText("DEPLOYED // READY")
                 self.hero_state_badge.set_tone("ok")
@@ -667,7 +701,7 @@ def build_launcher_window_class():
                 self.btn_install_req.setVisible(True)
                 self.btn_install_req.setEnabled(not busy)
                 self.btn_launch.set_variant("secondary")
-                self.btn_launch.setText(f"LAUNCH {game.name.upper()} [LOCKED]")
+                self.btn_launch.setText("LAUNCH [LOCKED]")
                 self.btn_launch.setToolTip(
                     f"Install required component(s) first: {', '.join(state['missing_required'])}"
                 )
@@ -686,6 +720,7 @@ def build_launcher_window_class():
                 return
             self._last_progress_milestone = -1
             self.prog_lbl.setText(title.upper())
+            self.prog_lbl.setToolTip(title)
             self.pbar.setRange(0, 100)
             self.pbar.setValue(0)
             self.log_box.appendPlainText(f"> {title}")
@@ -699,6 +734,7 @@ def build_launcher_window_class():
 
         def _on_progress(self, pct: int, msg: str) -> None:
             self.prog_lbl.setText(msg.upper())
+            self.prog_lbl.setToolTip(msg)
             if pct < 0:
                 self.pbar.setRange(0, 0)
             else:
@@ -719,6 +755,7 @@ def build_launcher_window_class():
             self._worker = None
             self._set_busy(False)
             self.prog_lbl.setText(f"INSTALL FAILED // {err}")
+            self.prog_lbl.setToolTip(err)
             self.log_box.appendPlainText(f"[ERROR] {err}")
             self.btn_console.setChecked(True)
             error_reporting.report_handled_error(

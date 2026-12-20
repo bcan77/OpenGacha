@@ -19,6 +19,7 @@ RUST_NATIVE_CONVERT_TYPES = frozenset({
     "AnimationClip",
     "Font",
     "Mesh",
+    "Shader",
 })
 
 
@@ -580,9 +581,16 @@ def export_scene_glb_fast(
     scene_out: Path,
     *,
     filter_substr: str = "",
+    cab_filter: str = "",
+    container_hash_file: Path | None = None,
+    anim_hash_file: Path | None = None,
+    skip_proxies: bool = False,
+    include_animations: bool = True,
+    sidecar_types: list[str] | None = None,
     log_cb=None,
+    timeout: int = 360,
 ) -> Path | None:
-    """Export a full multi-`.blk` hierarchy into a single `.glb` via `openzenless-rs export --scene`."""
+    """Export a filtered multi-`.blk` hierarchy into a rigged `.glb` via `opengacha-rs export --scene`."""
     if not blk_paths or find_rust_bin() is None:
         return None
     out_file = Path(scene_out)
@@ -599,10 +607,25 @@ def export_scene_glb_fast(
                 blk_list_path = Path(bf.name)
             args.extend(["--blk-list", str(blk_list_path)])
         args.extend(["--out", str(out_file.parent), "--scene", "--scene-out", str(out_file)])
+        if sidecar_types:
+            clean_st = [str(t).strip() for t in sidecar_types if str(t).strip() in RUST_NATIVE_CONVERT_TYPES]
+            if clean_st:
+                args.extend(["--types", ",".join(clean_st), "--group-assets", "bytype"])
         filt = (filter_substr or "").strip()
         if filt:
             args.extend(["--filter", filt])
-        proc = _run_rust(args, timeout=300)
+        cab_f = (cab_filter or "").strip()
+        if cab_f:
+            args.extend(["--cab-filter", cab_f])
+        if container_hash_file is not None and Path(container_hash_file).is_file():
+            args.extend(["--container-hash-file", str(Path(container_hash_file))])
+        if anim_hash_file is not None and Path(anim_hash_file).is_file():
+            args.extend(["--anim-hash-file", str(Path(anim_hash_file))])
+        if skip_proxies:
+            args.append("--skip-proxies")
+        if not include_animations:
+            args.append("--no-animations")
+        proc = _run_rust(args, timeout=max(60, int(timeout)))
         if proc is None:
             return None
         _emit_lines(proc.stdout, log_cb)

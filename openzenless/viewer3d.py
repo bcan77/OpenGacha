@@ -5681,14 +5681,14 @@ class NativeViewerWidget(QWidget):
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(6)
 
-        bar = QHBoxLayout()
-        bar.setSpacing(5)
+        bar1 = QHBoxLayout()
+        bar1.setSpacing(6)
         self.status_lbl = QLabel("3D Viewer — Select a model")
         self.status_lbl.setStyleSheet("color: #8f8f99; font-weight: 600;")
         # Long status text must never force the window wider than the screen.
         self.status_lbl.setMinimumWidth(0)
         self.status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        bar.addWidget(self.status_lbl, 1)
+        bar1.addWidget(self.status_lbl, 1)
 
         self.btn_toon = QPushButton("Toon")
         self.btn_toon.setObjectName("viewerBtn")
@@ -5772,6 +5772,8 @@ class NativeViewerWidget(QWidget):
         self.backdrop_combo = QComboBox()
         self.backdrop_combo.setToolTip("Viewport backdrop / chroma-key mode for content capture")
         self.backdrop_combo.addItems(["Default", "Green Screen", "Blue Screen", "Black", "White", "Transparent PNG"])
+        self.backdrop_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.backdrop_combo.setMinimumContentsLength(8)
         self.backdrop_combo.setMaximumWidth(124)
         self.backdrop_combo.currentTextChanged.connect(self._on_backdrop_changed)
 
@@ -5842,6 +5844,17 @@ class NativeViewerWidget(QWidget):
 
         self.btn_scene_menu.setMenu(scene_menu)
         for w in (
+            self.backdrop_combo,
+            self.btn_reset,
+            self.btn_screenshot,
+            self.btn_scene_menu,
+        ):
+            bar1.addWidget(w)
+        root.addLayout(bar1)
+
+        bar2 = QHBoxLayout()
+        bar2.setSpacing(5)
+        for w in (
             self.btn_toon,
             self.toon_preset_combo,
             self.btn_skybox,
@@ -5853,13 +5866,10 @@ class NativeViewerWidget(QWidget):
             self.btn_weapons,
             self.btn_vfx,
             self.btn_extract_fx,
-            self.backdrop_combo,
-            self.btn_reset,
-            self.btn_screenshot,
-            self.btn_scene_menu,
         ):
-            bar.addWidget(w)
-        root.addLayout(bar)
+            bar2.addWidget(w)
+        bar2.addStretch()
+        root.addLayout(bar2)
 
         splitter = QSplitter(Qt.Horizontal)
         left = QWidget()
@@ -5874,6 +5884,7 @@ class NativeViewerWidget(QWidget):
         self.tree.setHeaderLabel("Exported 3D Models")
         self.tree.itemClicked.connect(self._on_item_clicked)
         left_lay.addWidget(self.tree, 1)
+        left.setMinimumWidth(180)
         left.setMaximumWidth(320)
 
         right_pane = QWidget()
@@ -5883,6 +5894,8 @@ class NativeViewerWidget(QWidget):
 
         self.gl_warning_lbl = QLabel("")
         self.gl_warning_lbl.setWordWrap(True)
+        self.gl_warning_lbl.setMinimumWidth(0)
+        self.gl_warning_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.gl_warning_lbl.setAlignment(Qt.AlignCenter)
         self.gl_warning_lbl.setTextFormat(Qt.RichText)
         self.gl_warning_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -5910,8 +5923,9 @@ class NativeViewerWidget(QWidget):
 
         self.anim_combo = QComboBox()
         self.anim_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.anim_combo.setMinimumContentsLength(16)
-        self.anim_combo.setMinimumWidth(160)
+        self.anim_combo.setMinimumContentsLength(10)
+        self.anim_combo.setMinimumWidth(110)
+        self.anim_combo.setMaximumWidth(220)
         self.anim_combo.currentIndexChanged.connect(self._on_anim_combo_changed)
         anim_bar.addWidget(self.anim_combo)
 
@@ -5922,8 +5936,9 @@ class NativeViewerWidget(QWidget):
         self.face_anim_combo = QComboBox()
         self.face_anim_combo.setToolTip("Layer an independent facial expression / blendshape clip over the current animation")
         self.face_anim_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.face_anim_combo.setMinimumContentsLength(12)
-        self.face_anim_combo.setMinimumWidth(140)
+        self.face_anim_combo.setMinimumContentsLength(8)
+        self.face_anim_combo.setMinimumWidth(100)
+        self.face_anim_combo.setMaximumWidth(175)
         self.face_anim_combo.currentIndexChanged.connect(self._on_face_anim_combo_changed)
         anim_bar.addWidget(self.face_anim_combo)
 
