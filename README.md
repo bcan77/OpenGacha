@@ -49,8 +49,14 @@ OpenGacha is a **single launcher, many games** studio. Each title plugs in throu
   <tr>
     <td width="50%" valign="top">
       <p align="center">
-        <img src="assets/games/zzz_icon.png" width="64" alt="Zenless Zone Zero" /><br/><br/>
-        <img src="assets/games/zzz_logo.png" width="180" alt="Zenless Zone Zero logo" /><br/>
+        <img src="assets/games/zzz_icon.png" width="64" alt="Zenless Zone Zero" align="middle" />
+        &nbsp;&nbsp;
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/games/zzz_logo.png" />
+          <source media="(prefers-color-scheme: light)" srcset="assets/games/zzz_logo_B.png" />
+          <img src="assets/games/zzz_logo.png" width="180" alt="Zenless Zone Zero logo" align="middle" />
+        </picture>
+        <br/>
         <sub><code>zzz</code> · 🟢 <strong>AVAILABLE</strong></sub>
       </p>
       <p><strong>Full Studio</strong> — 3D models, maps, VFX, UI sprites, Spine 2D, audio, TextMap &amp; native 3D Viewer.</p>
@@ -58,12 +64,14 @@ OpenGacha is a **single launcher, many games** studio. Each title plugs in throu
     </td>
     <td width="50%" valign="top">
       <p align="center">
-        <img src="assets/games/hsr_icon.png" width="64" alt="Honkai: Star Rail" /><br/><br/>
+        <img src="assets/games/hsr_icon.png" width="64" alt="Honkai: Star Rail" align="middle" />
+        &nbsp;&nbsp;
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="assets/games/hsr_logo.png" />
           <source media="(prefers-color-scheme: light)" srcset="assets/games/hsr_logo_B.png" />
-          <img src="assets/games/hsr_logo.png" width="180" alt="Honkai: Star Rail logo" />
-        </picture><br/>
+          <img src="assets/games/hsr_logo.png" width="180" alt="Honkai: Star Rail logo" align="middle" />
+        </picture>
+        <br/>
         <sub><code>hsr</code> · 🟢 <strong>AVAILABLE</strong> · v2.2.0</sub>
       </p>
       <p><strong>3-Pane Explorer Studio</strong> — auto-sorted categories, isolated settings, local/CDN sources, GLB &amp; WAV export.</p>
@@ -73,12 +81,14 @@ OpenGacha is a **single launcher, many games** studio. Each title plugs in throu
   <tr>
     <td width="50%" valign="top">
       <p align="center">
-        <img src="assets/games/genshin_icon.png" width="64" alt="Genshin Impact" /><br/><br/>
+        <img src="assets/games/genshin_icon.png" width="64" alt="Genshin Impact" align="middle" />
+        &nbsp;&nbsp;
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="assets/games/genshin_logo.png" />
           <source media="(prefers-color-scheme: light)" srcset="assets/games/genshin_logo_B.png" />
-          <img src="assets/games/genshin_logo.png" width="180" alt="Genshin Impact logo" />
-        </picture><br/>
+          <img src="assets/games/genshin_logo.png" width="180" alt="Genshin Impact logo" align="middle" />
+        </picture>
+        <br/>
         <sub><code>genshin</code> · 🔵 <strong>ENGINE-READY</strong></sub>
       </p>
       <p><strong>Rust profile + PC/Android layout resolver live</strong> — dedicated Studio module on the roadmap.</p>
@@ -86,12 +96,14 @@ OpenGacha is a **single launcher, many games** studio. Each title plugs in throu
     </td>
     <td width="50%" valign="top">
       <p align="center">
-        <img src="assets/games/hi3_icon.png" width="64" alt="Honkai Impact 3rd" /><br/><br/>
+        <img src="assets/games/hi3_icon.png" width="64" alt="Honkai Impact 3rd" align="middle" />
+        &nbsp;&nbsp;
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="assets/games/hi3_logo.png" />
           <source media="(prefers-color-scheme: light)" srcset="assets/games/hi3_logo_B.png" />
-          <img src="assets/games/hi3_logo.png" width="180" alt="Honkai Impact 3rd logo" />
-        </picture><br/>
+          <img src="assets/games/hi3_logo.png" width="180" alt="Honkai Impact 3rd logo" align="middle" />
+        </picture>
+        <br/>
         <sub><code>hi3</code> · 🔵 <strong>ENGINE-READY</strong></sub>
       </p>
       <p><strong>Rust profile + PC/Android layout resolver live</strong> — dedicated Studio module on the roadmap.</p>
