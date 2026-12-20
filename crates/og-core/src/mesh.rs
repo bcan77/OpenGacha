@@ -1352,10 +1352,13 @@ pub fn export_mesh_obj(mesh: &UnityMesh) -> String {
 
 #[inline]
 fn unity_mat4_to_gltf(m: [f32; 16]) -> [f32; 16] {
-    // S * M * S where S = diag(-1, 1, 1, 1) on column-major Matrix4x4
+    // Unity serializes Matrix4x4 row-major (e00, e01, e02, e03, e10, ...).
+    // Apply S * M * S where S = diag(-1, 1, 1, 1), then emit glTF column-major.
     [
-        m[0], -m[1], -m[2], -m[3], -m[4], m[5], m[6], m[7], -m[8], m[9], m[10], m[11], -m[12],
-        m[13], m[14], m[15],
+        m[0], -m[4], -m[8], -m[12],
+        -m[1], m[5], m[9], m[13],
+        -m[2], m[6], m[10], m[14],
+        -m[3], m[7], m[11], m[15],
     ]
 }
 

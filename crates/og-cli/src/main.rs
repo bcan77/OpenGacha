@@ -1606,9 +1606,14 @@ fn cmd_export(args: &[String]) -> Result<()> {
     let mut exported_counts: BTreeMap<&'static str, AtomicUsize> = BTreeMap::new();
 
     let warnings = AtomicUsize::new(0);
+    let allow_anim_override = type_set.contains(&74) && anim_hash_filter.is_some();
     if run_individual {
     for (ci, cab) in ws.files.iter().enumerate() {
-        if !cab_tokens.is_empty() && !cab_tokens.iter().any(|tok| cab.name_lower.contains(tok)) {
+        let cab_matched =
+            cab_tokens.is_empty() || cab_tokens.iter().any(|tok| cab.name_lower.contains(tok));
+        let cab_has_anim =
+            allow_anim_override && cab.sf.objects.iter().any(|o| o.class_id == 74);
+        if !cab_matched && !cab_has_anim {
             continue;
         }
         let mut ab_bundle_hashes: HashSet<String> = HashSet::new();
@@ -1635,6 +1640,9 @@ fn cmd_export(args: &[String]) -> Result<()> {
         let cab_bundle_matched = hash_filter
             .as_ref()
             .is_some_and(|hs| ab_bundle_hashes.iter().any(|bh| hs.contains(bh)));
+        let cab_anim_matched = anim_hash_filter
+            .as_ref()
+            .is_some_and(|hs| ab_bundle_hashes.iter().any(|bh| hs.contains(bh)));
 
         let cab_base_dir = match group_assets {
             GroupAssets::ByType => out.clone(),
@@ -1649,12 +1657,26 @@ fn cmd_export(args: &[String]) -> Result<()> {
                 continue;
             }
             let ckeys = ab_paths.get(&obj.path_id);
-            if let Some(ref hs) = hash_filter {
-                if !cab_bundle_matched {
+            if obj.class_id == 74 && allow_anim_override {
+                if !cab_anim_matched {
+                    let hs = anim_hash_filter.as_ref().unwrap();
                     let hit_obj = ckeys
                         .is_some_and(|ks| ks.iter().any(|k| hs.contains(&k.to_ascii_lowercase())));
                     if !hit_obj {
                         continue;
+                    }
+                }
+            } else {
+                if !cab_matched {
+                    continue;
+                }
+                if let Some(ref hs) = hash_filter {
+                    if !cab_bundle_matched {
+                        let hit_obj = ckeys
+                            .is_some_and(|ks| ks.iter().any(|k| hs.contains(&k.to_ascii_lowercase())));
+                        if !hit_obj {
+                            continue;
+                        }
                     }
                 }
             }

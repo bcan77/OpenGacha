@@ -1,7 +1,7 @@
 """OpenGacha — Multi-Game Asset Launcher & Studio (MainLauncher core)."""
 from __future__ import annotations
 
-__version__ = "2.2.0"
+__version__ = "2.2.1"
 APP_NAME = "OpenGacha"
 
 from . import installer, theme
