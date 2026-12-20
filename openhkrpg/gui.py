@@ -142,7 +142,6 @@ def build_hsr_window_class():
         QListWidget,
         QListWidgetItem,
         QMainWindow,
-        QMessageBox,
         QPlainTextEdit,
         QProgressBar,
         QPushButton,
