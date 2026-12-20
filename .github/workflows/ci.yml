@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "MainLauncher", "ZenlessZoneZero"]
   pull_request:
-    branches: ["main"]
+    branches: ["main", "MainLauncher", "ZenlessZoneZero"]
 
 jobs:
   verify:
@@ -28,7 +28,12 @@ jobs:
         shell: python
         run: |
           import pathlib, py_compile
-          files = sorted(list(pathlib.Path("openzenless").glob("*.py")) + list(pathlib.Path("tests").glob("*.py")) + [pathlib.Path("openzenless.py")])
+          files = sorted(
+              list(pathlib.Path("opengacha").glob("*.py"))
+              + list(pathlib.Path("openzenless").glob("*.py"))
+              + list(pathlib.Path("tests").glob("*.py"))
+              + [pathlib.Path("opengacha.py"), pathlib.Path("openzenless.py")]
+          )
           for f in files:
               py_compile.compile(str(f), doraise=True)
           print(f"Compiled {len(files)} Python file(s) successfully.")
@@ -41,7 +46,7 @@ jobs:
         run: |
           import ast, pathlib
           bad = {}
-          for p in sorted(pathlib.Path("openzenless").glob("*.py")):
+          for p in sorted(list(pathlib.Path("opengacha").glob("*.py")) + list(pathlib.Path("openzenless").glob("*.py"))):
               if p.name == "blender_convert.py":
                   continue
               tree = ast.parse(p.read_text(encoding="utf-8"))

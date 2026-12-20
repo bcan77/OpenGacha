@@ -4798,6 +4798,11 @@ def _build_animestudio_cli(as_dir: Path, dotnet: str, log_cb=None, progress_cb=N
     env = cfg.build_cli_env({"DOTNET_ROOT": str(Path(dotnet).parent)})
     bin_base = as_dir / "AnimeStudio.CLI" / "bin" / "Release" / "net9.0-windows"
     pub_dir = bin_base / "publish"
+    # Remove stale restore/build state so a previous failed run cannot leave a
+    # deps.json without the .NET runtime entries (breaks the CLI at startup).
+    for stale in (as_dir / "AnimeStudio.CLI" / "obj", as_dir / "AnimeStudio.CLI" / "bin"):
+        if stale.exists():
+            shutil.rmtree(stale, ignore_errors=True)
 
     if progress_cb:
         progress_cb(45, "Publishing AnimeStudio.CLI (self-contained win-x64)...")
@@ -4806,7 +4811,8 @@ def _build_animestudio_cli(as_dir: Path, dotnet: str, log_cb=None, progress_cb=N
         [
             dotnet, "publish", str(csproj),
             "-c", "Release", "-f", "net9.0-windows", "-r", "win-x64",
-            "--self-contained", "true", "-p:EnableWindowsTargeting=true",
+            "-p:SelfContained=true", "-p:EnableWindowsTargeting=true",
+            "-nodeReuse:false",
             "-o", str(pub_dir),
         ],
         log_cb=log_cb,
@@ -4815,7 +4821,10 @@ def _build_animestudio_cli(as_dir: Path, dotnet: str, log_cb=None, progress_cb=N
     if rc != 0 or not (pub_dir / "AnimeStudio.CLI.exe").is_file():
         _emit(log_cb, "Self-contained publish incomplete; falling back to `dotnet build`...")
         rc = _stream_cmd(
-            [dotnet, "build", str(csproj), "-c", "Release", "-f", "net9.0-windows", "-p:EnableWindowsTargeting=true"],
+            [
+                dotnet, "build", str(csproj), "-c", "Release", "-f", "net9.0-windows",
+                "-p:EnableWindowsTargeting=true", "-nodeReuse:false",
+            ],
             log_cb=log_cb,
             env=env,
         )
@@ -5030,7 +5039,19 @@ def get_environment_status() -> dict:
         "brew": "brew install --cask wine-stable",
     }.get(pm, "Auto-installs Wine WoW64 on Linux x64")
 
+    from . import rust_bridge
+    rust_bin = rust_bridge.find_rust_bin()
     tools_list = [
+        {
+            "key": "opengacha_rs",
+            "name": "OpenGacha Native Rust Engine",
+            "required_for": "Fast zero-Wine Unity/mhy1/UnityFS/ACL v2/WEM/GLB/Indexer engine",
+            "ok": rust_bin is not None,
+            "status": "OK (Native)" if rust_bin is not None else "Missing",
+            "path": str(rust_bin) if rust_bin is not None else "",
+            "auto_installable": True,
+            "hint": "Install via OpenGacha Launcher or bundle opengacha-rs in bin/",
+        },
         {
             "key": "cli",
             "name": "AnimeStudio.CLI.exe",

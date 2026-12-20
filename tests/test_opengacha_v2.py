@@ -1,0 +1,314 @@
+"""Tests for OpenGacha v2.0.0: MainLauncher registry/installer, Endfield theme, audit fixes, Phase 4 Rust, and offscreen Qt RSS."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+from openzenless import config as cfg, diagnostics, diff, relaunch, rust_bridge
+from opengacha import installer, theme
+from opengacha.registry import GameDescriptor, GameRegistry, load_game_manifest
+from tests.test_diff import _build_res_dat
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class OpenGachaRegistryAndInstallerTests(unittest.TestCase):
+    def test_registry_registers_zzz_and_supports_extension(self):
+        reg = GameRegistry(discover_external=False)
+        zzz = reg.get("zzz")
+        self.assertIsNotNone(zzz)
+        self.assertEqual(zzz.branch, "ZenlessZoneZero")
+        self.assertEqual(zzz.status, "available")
+        req_ids = {c.id for c in zzz.components if c.required}
+        self.assertEqual(req_ids, {"zzz_module", "opengacha_rs"})
+
+        custom = GameDescriptor(
+            id="hsr",
+            name="Honkai: Star Rail",
+            short_code="HSR // RPG",
+            subtitle="Test slot",
+            engine_tag="UNITY // ASB",
+            branch="HonkaiStarRail",
+            status="available",
+            accent_color="#38bdf8",
+            module_package="openhkrpg",
+            repo_archive_url="",
+            components=(),
+        )
+        reg.register_game(custom)
+        self.assertIsNotNone(reg.get("hsr"))
+
+    def test_installer_gates_launch_installs_required_and_relocks_on_uninstall(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            games_dir = base / "games"
+            tools_dir = base / "tools"
+            cache_dir = base / "cache"
+            fake_rs = base / ("opengacha-rs.exe" if cfg.is_windows() else "opengacha-rs")
+            fake_rs.write_bytes(b"#!/bin/sh\necho opengacha-rs 2.0.0\n")
+            if not cfg.is_windows():
+                fake_rs.chmod(0o755)
+
+            reg = GameRegistry(discover_external=False)
+            with (
+                mock.patch.object(cfg, "GAMES_DIR", games_dir),
+                mock.patch.object(cfg, "TOOLS_DIR", tools_dir),
+                mock.patch.object(cfg, "CACHE_DIR", cache_dir),
+                mock.patch.object(installer, "_find_bundled_rust_source", return_value=fake_rs),
+                mock.patch.object(installer, "_verify_rust_binary", return_value=True),
+            ):
+                # Fresh install state must block launching until user deploys required components
+                before = installer.inspect_game_install("zzz", registry=reg)
+                self.assertFalse(before["ready"])
+                self.assertEqual(set(before["missing_required"]), {"zzz_module", "opengacha_rs"})
+
+                after = installer.install_required_components("zzz", registry=reg)
+                self.assertTrue(after["ready"])
+                self.assertEqual(after["missing_required"], [])
+                self.assertTrue((games_dir / "zzz" / "manifest.json").is_file())
+                manifest = load_game_manifest("zzz")
+                self.assertTrue(manifest["components"]["zzz_module"]["installed"])
+                self.assertTrue(manifest["components"]["opengacha_rs"]["installed"])
+
+                ok, _ = installer.uninstall_component("zzz", "opengacha_rs", registry=reg)
+                self.assertTrue(ok)
+                relocked = installer.inspect_game_install("zzz", registry=reg)
+                self.assertFalse(relocked["ready"])
+                self.assertEqual(relocked["missing_required"], ["opengacha_rs"])
+
+    def test_remote_module_archive_extraction_strips_github_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            zpath = base / "zzz.zip"
+            dest = base / "installed"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("OpenGacha-ZenlessZoneZero/openzenless/__init__.py", "__version__ = '2.0.0'\n")
+                zf.writestr("OpenGacha-ZenlessZoneZero/game_module.json", '{"id":"zzz"}\n')
+                zf.writestr("OpenGacha-ZenlessZoneZero/README.md", "ignored\n")
+                zf.writestr("OpenGacha-ZenlessZoneZero/../../escape.txt", "blocked\n")
+            reg = GameRegistry(discover_external=False)
+            installer._extract_module_archive(zpath, dest, reg.get("zzz"))
+            self.assertTrue((dest / "openzenless" / "__init__.py").is_file())
+            self.assertTrue((dest / "game_module.json").is_file())
+            self.assertFalse((dest / "README.md").exists())
+            self.assertFalse((base / "escape.txt").exists())
+
+    def test_tools_py_includes_dotnet_selfcontained_and_nodereuse_fix(self):
+        src = (ROOT / "openzenless" / "tools.py").read_text(encoding="utf-8")
+        self.assertIn("-p:SelfContained=true", src)
+        self.assertIn("-nodeReuse:false", src)
+        self.assertIn('shutil.rmtree(stale, ignore_errors=True)', src)
+
+
+class EndfieldThemeAndAuditFixTests(unittest.TestCase):
+    def test_endfield_qss_tokens_and_bounded_pixmap_cache_lru(self):
+        self.assertIn("#f5d800", theme.ENDFIELD_QSS)
+        self.assertIn("#0d0d0f", theme.ENDFIELD_QSS)
+        self.assertIn("QFrame#gameCardSelected", theme.ENDFIELD_QSS)
+        self.assertIn("QListWidget#categoryNav", theme.ENDFIELD_QSS)
+        self.assertNotIn("border-radius: 6px", theme.ENDFIELD_QSS)
+        self.assertNotIn("border-radius: 10px", theme.ENDFIELD_QSS)
+
+        # Ensure zero legacy blue-slate tokens remain in studio GUI modules
+        import re
+
+        bad_pat = re.compile(r"#(?:131824|101521|0b0f19|1e293b|253047|1f2739|94a3b8|cbd5e1|93c5fd)\b", re.IGNORECASE)
+        for rel in ("openzenless/gui.py", "openzenless/ui_panels.py"):
+            txt = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertEqual(bad_pat.findall(txt), [], msg=f"Legacy blue-slate colors remain in {rel}")
+
+        # Verify official ZZZ game icon & wordmark logo assets exist
+        self.assertTrue((ROOT / "assets" / "games" / "zzz_icon.png").is_file())
+        self.assertTrue((ROOT / "assets" / "games" / "zzz_logo.png").is_file())
+
+        from opengacha import game_art
+
+        zzz = GameRegistry(discover_external=False).get("zzz")
+        self.assertEqual(game_art.resolve_game_icon_path(zzz).name, "zzz_icon.png")
+        self.assertEqual(game_art.resolve_game_logo_path(zzz).name, "zzz_logo.png")
+
+        cache = theme.BoundedPixmapCache(max_items=16)
+        for i in range(20):
+            cache[f"k{i}"] = i
+        self.assertEqual(len(cache), 16)
+        self.assertNotIn("k0", cache)
+        self.assertIn("k19", cache)
+        # Access k4 to refresh it, then insert one more -> k5 evicted instead of k4
+        _ = cache["k4"]
+        cache["k20"] = 20
+        self.assertIn("k4", cache)
+        self.assertNotIn("k5", cache)
+
+    def test_safe_opengl_opt_out_and_relaunch_env_pop(self):
+        with mock.patch.dict(os.environ, {"OPENGACHA_SAFE_GL": "0", "QT_OPENGL": "software"}, clear=False):
+            self.assertFalse(cfg.should_use_safe_opengl())
+        with mock.patch.dict(os.environ, {"OPENGACHA_SAFE_GL": "", "OPENZENLESS_SAFE_GL": "0"}, clear=False):
+            self.assertFalse(cfg.should_use_safe_opengl())
+        with mock.patch.dict(os.environ, {"OPENGACHA_SAFE_GL": "1"}, clear=False):
+            self.assertTrue(cfg.should_use_safe_opengl())
+
+        # Helper source must pop None env keys so Restart Normally drops QT_OPENGL=software
+        self.assertIn("if v is None:", relaunch._HELPER_SOURCE)
+        self.assertIn("env.pop(str(k), None)", relaunch._HELPER_SOURCE)
+        plan = diagnostics.restart_plan(safe_gl=False)
+        self.assertEqual(plan["env"]["OPENGACHA_SAFE_GL"], "0")
+        self.assertEqual(plan["env"]["OPENZENLESS_SAFE_GL"], "0")
+        self.assertIsNone(plan["env"]["QT_OPENGL"])
+
+    def test_patch_diff_preserves_previous_baseline_path(self):
+        old_raw = _build_res_dat(44, assets=[(0, 1111)], bundles=[(0, 1001, 0xAA, 0, 0, 0)], blocks=[9001, 9003], children=[0] * 270_000)
+        new_raw = _build_res_dat(44, assets=[(0, 2222)], bundles=[(0, 1002, 0xBB, 0, 0, 0)], blocks=[9001, 8002], children=[0] * 270_000)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "build"
+            root.mkdir()
+            cur = Path(td) / "local_res.dat"
+            state = Path(td) / "state"
+            cur.write_bytes(old_raw)
+            r1 = diff.check_for_patch_diff(root, state_dir=state, current_path=cur, refresh=False, include_mapped=False)
+            self.assertEqual(r1["status"], "first_run")
+            cur.write_bytes(new_raw)
+            r2 = diff.check_for_patch_diff(root, state_dir=state, current_path=cur, refresh=False, include_mapped=False)
+            self.assertEqual(r2["status"], "update")
+            prev_p = Path(r2["previous_baseline_path"])
+            self.assertTrue(prev_p.is_file())
+            self.assertEqual(prev_p.read_bytes(), old_raw)
+
+    def test_viewer3d_paintgl_drains_gl_errors(self):
+        src = (ROOT / "openzenless" / "viewer3d.py").read_text(encoding="utf-8")
+        paint_idx = src.index("def paintGL(self):")
+        clear_idx = src.index("gl.glClearColor", paint_idx)
+        self.assertIn("self._drain_gl_errors()", src[paint_idx:clear_idx])
+
+
+class RustPhase4BridgeTests(unittest.TestCase):
+    def test_get_rust_engine_info_and_dump_oz_index_fast_unit(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            blk = base / "123.blk"
+            blk.write_bytes(b"blk")
+            out_j = base / "idx.jsonl"
+            seen_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **_kw):
+                seen_cmds.append(list(cmd))
+                if "games" in cmd:
+                    return mock.MagicMock(
+                        returncode=0,
+                        stdout=json.dumps({"engine": "opengacha-rs", "version": "2.0.0", "games": []}),
+                        stderr="",
+                    )
+                out_p = Path(cmd[cmd.index("--out") + 1])
+                out_p.write_text('{"k":"cab","blk":"123.blk","cab":"CAB-1","off":0,"meshes":0,"deps":[]}\n', encoding="utf-8")
+                return mock.MagicMock(returncode=0, stdout="Dumped OZ index\n", stderr="")
+
+            rust_bridge._RUST_INFO_CACHE.clear()
+            with (
+                mock.patch.object(rust_bridge, "find_rust_bin", return_value=Path("/fake/opengacha-rs")),
+                mock.patch.object(rust_bridge.subprocess, "run", side_effect=fake_run),
+            ):
+                info = rust_bridge.get_rust_engine_info(use_cache=False)
+                self.assertEqual(info["engine"], "opengacha-rs")
+                ok = rust_bridge.dump_oz_index_fast([blk], out_j, base_dir=base)
+                self.assertTrue(ok)
+                self.assertIn("dump-index", seen_cmds[-1])
+                self.assertIn("--game", seen_cmds[-1])
+
+    def test_live_opengacha_rs_games_json(self):
+        bin_p = ROOT / "target" / "release" / ("opengacha-rs.exe" if cfg.is_windows() else "opengacha-rs")
+        if not bin_p.is_file():
+            self.skipTest("target/release/opengacha-rs not built")
+        proc = subprocess.run([str(bin_p), "games", "--json"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0)
+        doc = json.loads(proc.stdout)
+        self.assertEqual(doc["engine"], "opengacha-rs")
+        self.assertEqual(doc["version"], "2.0.0")
+        self.assertIn("Native OZ Indexer (dump-index)", doc["capabilities"])
+        self.assertIn("UnityFS", doc["capabilities"])
+
+
+class OffscreenQtLauncherAndMemoryTests(unittest.TestCase):
+    def test_launcher_gating_lazy_viewer_and_rss_budget(self):
+        script = r"""
+import os, sys, tempfile
+from pathlib import Path
+from unittest import mock
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+from PySide6.QtWidgets import QApplication
+from openzenless import config as cfg
+from openzenless import gui as zzz_gui
+from opengacha import installer, theme
+from opengacha.launcher_gui import build_launcher_window_class
+from opengacha.registry import GameRegistry
+
+with tempfile.TemporaryDirectory() as td:
+    base = Path(td)
+    cfg.GAMES_DIR = base / "games"
+    cfg.TOOLS_DIR = base / "tools"
+    cfg.CACHE_DIR = base / "cache"
+    cfg.CONFIG_DIR = base / "config"
+    cfg.CONFIG_FILE = cfg.CONFIG_DIR / "config.json"
+
+    app = QApplication(sys.argv)
+    theme.configure_low_ram_qt(app)
+    app.setStyleSheet(theme.ENDFIELD_QSS)
+
+    reg = GameRegistry(discover_external=False)
+    LauncherCls = build_launcher_window_class()
+    with mock.patch.object(installer, "_find_bundled_rust_source", return_value=None):
+        lwin = LauncherCls(registry=reg)
+        lwin.show()
+        app.processEvents()
+        assert not lwin.btn_launch.isEnabled(), "Launch must stay locked before required install"
+        assert "LOCKED" in lwin.btn_launch.text()
+        zzz_card = lwin._game_cards["zzz"]
+        assert not zzz_card.icon_lbl.pixmap().isNull(), "Game card must render real ZZZ icon pixmap"
+        assert not lwin.hero_logo_lbl.pixmap().isNull(), "Launcher hero must render ZZZ wordmark logo pixmap"
+
+        # Simulate installed required state -> launch must unlock
+        fake_rs = base / "opengacha-rs"
+        fake_rs.write_bytes(b"rs")
+        with (
+            mock.patch.object(installer, "_find_bundled_rust_source", return_value=fake_rs),
+            mock.patch.object(installer, "_verify_rust_binary", return_value=True),
+        ):
+            installer.install_required_components("zzz", registry=reg)
+        lwin.refresh_all()
+        app.processEvents()
+        assert lwin.btn_launch.isEnabled(), "Launch must unlock once required components are installed"
+        assert "LOCKED" not in lwin.btn_launch.text()
+        launcher_rss = theme.get_process_rss_mb()
+        lwin.close()
+
+    # Check ZZZ studio lazy 3D viewer & cropped logo
+    os.environ["_OG_BUILD_ONLY"] = "1"
+    try:
+        _bf, BlkExplorerCls = zzz_gui.launch_gui(base)
+    finally:
+        os.environ.pop("_OG_BUILD_ONLY", None)
+    swin = BlkExplorerCls(base)
+    swin.show()
+    app.processEvents()
+    assert swin.viewer_widget is None, "3D Viewer must be lazy-loaded, not created at startup"
+    assert isinstance(swin._pix_cache, theme.BoundedPixmapCache)
+    studio_rss = theme.get_process_rss_mb()
+    swin.close()
+    print(f"RSS_LAUNCHER_MB={launcher_rss:.1f} RSS_STUDIO_MB={studio_rss:.1f}")
+    assert launcher_rss < 400.0, f"Launcher RSS too high: {launcher_rss:.1f} MB"
+    assert studio_rss < 400.0, f"Studio RSS too high: {studio_rss:.1f} MB"
+"""
+        proc = subprocess.run([sys.executable, "-c", script], cwd=str(ROOT), capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        self.assertIn("RSS_LAUNCHER_MB=", proc.stdout)
+        print(f"\n[Offscreen Qt Check] {proc.stdout.strip()}")
+
+
+if __name__ == "__main__":
+    unittest.main()

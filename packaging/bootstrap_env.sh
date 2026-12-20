@@ -17,7 +17,13 @@ if [ "$#" -eq 0 ]; then
   set -- gui
 fi
 
-DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/openzenless"
+OG_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/opengacha"
+OZ_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/openzenless"
+if [ -d "$OG_DATA_DIR" ] || [ ! -d "$OZ_DATA_DIR" ]; then
+  DATA_DIR="$OG_DATA_DIR"
+else
+  DATA_DIR="$OZ_DATA_DIR"
+fi
 VENV_DIR="$DATA_DIR/venv"
 TOOLS_DIR="$DATA_DIR/tools"
 UV_BIN="$TOOLS_DIR/uv/uv"
@@ -38,7 +44,7 @@ done
 
 # Cross-device Wayland (XWayland) & discrete GPU PRIME offload configuration
 if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ] && [ -z "${QT_QPA_PLATFORM:-}" ]; then
-  case "${OPENZENLESS_WAYLAND:-}" in
+  case "${OPENGACHA_WAYLAND:-${OPENZENLESS_WAYLAND:-}}" in
     1|true|TRUE|yes|YES) ;;
     *) export QT_QPA_PLATFORM="xcb" ;;
   esac
@@ -48,7 +54,7 @@ if [ "${QT_QPA_PLATFORM:-}" = "xcb" ] && [ -z "${PYOPENGL_PLATFORM:-}" ]; then
   export PYOPENGL_PLATFORM="glx"
 fi
 
-case "${OPENZENLESS_GPU:-}" in
+case "${OPENGACHA_GPU:-${OPENZENLESS_GPU:-}}" in
   igpu|cpu|0|off) ;;
   *)
     if [ -e /proc/driver/nvidia/version ]; then
@@ -128,8 +134,8 @@ if [ "${OPENZENLESS_FORCE_VENV:-0}" != "1" ]; then
   fi
 fi
 
-if [ "${OPENZENLESS_NO_AUTO_INSTALL:-0}" = "1" ]; then
-  echo "[OpenZenless] Missing Python dependencies and OPENZENLESS_NO_AUTO_INSTALL=1." >&2
+if [ "${OPENGACHA_NO_AUTO_INSTALL:-${OPENZENLESS_NO_AUTO_INSTALL:-0}}" = "1" ]; then
+  echo "[OpenGacha] Missing Python dependencies and OPENGACHA_NO_AUTO_INSTALL=1." >&2
   echo "Install with: pip install -r \"$REQ_FILE\"" >&2
   exit 1
 fi
@@ -137,12 +143,50 @@ fi
 mkdir -p "$DATA_DIR" "$TOOLS_DIR"
 : > "$LOG_FILE"
 _log() {
-  printf '[OpenZenless Bootstrap] %s\n' "$*" >&2
+  printf '[OpenGacha Bootstrap] %s\n' "$*" >&2
   printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >> "$LOG_FILE"
 }
 
 PROG_PID=""
+PROG_FIFO=""
+PROG_FD_OPEN=0
+KDE_DBUS_REF=""
+_progress() {
+  local pct="$1"
+  local msg="$2"
+  _log "$msg"
+  if [ "$PROG_FD_OPEN" -eq 1 ]; then
+    printf '%s\n# %s\n' "$pct" "$msg" >&3 2>/dev/null || true
+  elif [ -n "$KDE_DBUS_REF" ]; then
+    local qd=""
+    command -v qdbus6 >/dev/null 2>&1 && qd="qdbus6" || { command -v qdbus >/dev/null 2>&1 && qd="qdbus"; }
+    if [ -n "$qd" ]; then
+      # shellcheck disable=SC2086
+      $qd $KDE_DBUS_REF Set "" value "$pct" >/dev/null 2>&1 || true
+      # shellcheck disable=SC2086
+      $qd $KDE_DBUS_REF setLabelText "$msg" >/dev/null 2>&1 || true
+    fi
+  fi
+}
 _cleanup() {
+  if [ "$PROG_FD_OPEN" -eq 1 ]; then
+    printf '100\n# Done\n' >&3 2>/dev/null || true
+    exec 3>&- 2>/dev/null || true
+    PROG_FD_OPEN=0
+  fi
+  if [ -n "$PROG_FIFO" ]; then
+    rm -f "$PROG_FIFO" >/dev/null 2>&1 || true
+    PROG_FIFO=""
+  fi
+  if [ -n "$KDE_DBUS_REF" ]; then
+    local qd=""
+    command -v qdbus6 >/dev/null 2>&1 && qd="qdbus6" || { command -v qdbus >/dev/null 2>&1 && qd="qdbus"; }
+    if [ -n "$qd" ]; then
+      # shellcheck disable=SC2086
+      $qd $KDE_DBUS_REF close >/dev/null 2>&1 || true
+    fi
+    KDE_DBUS_REF=""
+  fi
   if [ -n "$PROG_PID" ]; then
     kill "$PROG_PID" >/dev/null 2>&1 || true
     PROG_PID=""
@@ -152,18 +196,20 @@ trap _cleanup EXIT
 
 if [ ! -t 2 ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
   if command -v zenity >/dev/null 2>&1; then
-    (while kill -0 $$ 2>/dev/null; do sleep 1; done) | \
-      zenity --progress --pulsate --no-cancel --auto-close \
-        --title="OpenZenless — First Run Setup" \
-        --text="Installing Python runtime & GUI dependencies into $VENV_DIR..." >/dev/null 2>&1 &
+    PROG_FIFO="$(mktemp -u /tmp/opengacha_prog_XXXXXX.fifo)"
+    mkfifo "$PROG_FIFO"
+    exec 3<> "$PROG_FIFO"
+    PROG_FD_OPEN=1
+    zenity --progress --percentage=5 --no-cancel --auto-close \
+      --title="OpenGacha — First-Run Setup" \
+      --text="Preparing Python runtime & GUI dependencies..." < "$PROG_FIFO" >/dev/null 2>&1 &
     PROG_PID=$!
   elif command -v kdialog >/dev/null 2>&1; then
-    kdialog --passivepopup "OpenZenless is installing Python dependencies into $VENV_DIR (first run)..." 20 >/dev/null 2>&1 &
-    PROG_PID=$!
+    KDE_DBUS_REF="$(kdialog --title "OpenGacha — First-Run Setup" --progressbar "Preparing Python runtime & GUI dependencies..." 100 2>/dev/null || true)"
   fi
 fi
 
-_log "Setting up Python dependencies into $VENV_DIR (log: $LOG_FILE)..."
+_progress 10 "Setting up Python dependencies into $VENV_DIR..."
 
 _install_with_uv() {
   local uv_exe="$1"
@@ -229,21 +275,21 @@ if [ -z "$UV_EXISTING" ] && [ -x "$UV_BIN" ]; then
   UV_EXISTING="$UV_BIN"
 fi
 if [ -n "$UV_EXISTING" ]; then
-  _log "Installing packages with uv ($UV_EXISTING)..."
+  _progress 35 "Installing packages with uv..."
   if _install_with_uv "$UV_EXISTING"; then
     INSTALLED=1
   else
-    _log "uv install failed; trying fallback..."
+    _progress 40 "uv install failed; trying fallback..."
   fi
 fi
 
 # Strategy 2: system python3 >= 3.10 + venv + pip
 if [ "$INSTALLED" -eq 0 ]; then
   if SYS_PY="$(_sys_py310)"; then
-    _log "Creating virtualenv using system Python ($SYS_PY)..."
+    _progress 50 "Creating virtualenv using system Python..."
     rm -rf "$VENV_DIR"
     if "$SYS_PY" -m venv "$VENV_DIR" >> "$LOG_FILE" 2>&1 && "$VENV_DIR/bin/python" -m pip --version >> "$LOG_FILE" 2>&1; then
-      _log "Installing packages via pip (first run may take 30-90s)..."
+      _progress 65 "Installing packages via pip (first run may take 30-90s)..."
       if "$VENV_DIR/bin/python" -m pip install --upgrade pip >> "$LOG_FILE" 2>&1 && \
          "$VENV_DIR/bin/python" -m pip install -r "$REQ_FILE" >> "$LOG_FILE" 2>&1; then
         INSTALLED=1
@@ -254,7 +300,9 @@ fi
 
 # Strategy 3: download portable uv and bootstrap isolated Python 3.12 + deps
 if [ "$INSTALLED" -eq 0 ]; then
+  _progress 75 "Downloading portable uv for isolated Python 3.12 setup..."
   if _download_uv && [ -x "$UV_BIN" ]; then
+    _progress 85 "Installing packages into managed Python 3.12 venv..."
     if _install_with_uv "$UV_BIN"; then
       INSTALLED=1
     fi
@@ -265,13 +313,14 @@ if [ "$INSTALLED" -eq 0 ] || ! _py_ok "$VENV_DIR/bin/python"; then
   _log "Automatic setup failed! See $LOG_FILE for details."
   cat "$LOG_FILE" >&2 || true
   if [ ! -t 2 ] && command -v zenity >/dev/null 2>&1; then
-    zenity --error --title="OpenZenless Setup Failed" \
+    zenity --error --title="OpenGacha Setup Failed" \
       --text="Could not install Python dependencies.\nSee log: $LOG_FILE" >/dev/null 2>&1 || true
   fi
   exit 1
 fi
 
+_progress 95 "Verifying Python environment..."
 printf '%s\n' "$REQ_HASH" > "$VENV_DIR/.req.sha256"
-_log "Python environment ready!"
+_progress 100 "Python environment ready!"
 _cleanup
 exec "$VENV_DIR/bin/python" "$APP_MAIN" "$@"

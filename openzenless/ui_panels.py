@@ -1,10 +1,10 @@
-"""Modular PySide6 dialogs & preview panels for OpenZenless v1.5.0."""
+"""Modular PySide6 dialogs & preview panels for OpenGacha v1.5.0."""
 from __future__ import annotations
 
 import threading
 from pathlib import Path
 
-from . import config as cfg, storage
+from . import config as cfg, error_reporting, storage
 from .containers import human_size
 from .exporters import extract_preview_textures
 from .indexer import export_textmap_subset, load_cached_textmap_entries, search_textmap
@@ -26,9 +26,9 @@ def build_ui_panel_classes():
 
     def _checkerboard_pixmap(w: int, h: int, tile: int = 10) -> QPixmap:
         pix = QPixmap(max(1, w), max(1, h))
-        pix.fill(QColor("#1e293b"))
+        pix.fill(QColor("#1c1c20"))
         p = QPainter(pix)
-        c2 = QColor("#334155")
+        c2 = QColor("#26262c")
         for y in range(0, h, tile):
             for x in range(0, w, tile):
                 if ((x // tile) + (y // tile)) % 2:
@@ -66,29 +66,29 @@ def build_ui_panel_classes():
             lay.setContentsMargins(18, 16, 18, 16)
             lay.setSpacing(10)
 
-            title = QLabel("Help keep OpenZenless alive after game updates?")
-            title.setStyleSheet("font-size: 16px; font-weight: 700; color: #f59e0b;")
+            title = QLabel("Help keep OpenGacha alive after game updates?")
+            title.setStyleSheet("font-size: 16px; font-weight: 700; color: #f5d800;")
             title.setWordWrap(True)
             lay.addWidget(title)
 
             guilt = QLabel(
-                "OpenZenless is completely free and maintained in spare time. Every time HoYoverse "
+                "OpenGacha is completely free and maintained in spare time. Every time HoYoverse "
                 "updates ZZZ's container formats or shaders, things break silently for thousands of "
                 "users — most people just close the app instead of taking time to write a GitHub bug "
                 "report.\n\n"
-                "If you opt in, OpenZenless quietly reports which exports are slow or failing and sends "
+                "If you opt in, OpenGacha quietly reports which exports are slow or failing and sends "
                 "sanitized crash tracebacks automatically so broken patches get fixed before your "
                 "weekend renders. Or leave it off and make the solo dev guess in the dark — zero "
                 "pressure, everything in the app works identically either way."
             )
             guilt.setWordWrap(True)
-            guilt.setStyleSheet("color: #cbd5e1; font-size: 12px; line-height: 1.4;")
+            guilt.setStyleSheet("color: #c9c9d2; font-size: 12px; line-height: 1.4;")
             lay.addWidget(guilt)
 
             cur = cfg.get_telemetry_consent()
             cur_txt = "Currently: Opted In" if cur is True else "Currently: Opted Out (default until you choose)"
             status_lbl = QLabel(cur_txt)
-            status_lbl.setStyleSheet("color: #7dd3fc; font-size: 11px; font-weight: 600;")
+            status_lbl.setStyleSheet("color: #d4d4dc; font-size: 11px; font-weight: 600;")
             lay.addWidget(status_lbl)
 
             self.btn_details = QPushButton("What gets collected? (Inspect exact data) ▾")
@@ -101,12 +101,12 @@ def build_ui_panel_classes():
             self.details_box.setVisible(False)
             self.details_box.setMaximumHeight(190)
             self.details_box.setHtml(
-                "<div style='font-size:12px;color:#cbd5e1;'>"
+                "<div style='font-size:12px;color:#c9c9d2;'>"
                 "<b>Collected ONLY if you click Opt In:</b>"
                 "<ul style='margin:4px 0 8px 18px;'>"
                 "<li><b>Anonymous Daily ID:</b> Daily-rotated SHA-256 hash of a random local UUID + UTC date "
                 "(rotates every 24h so days cannot be linked together).</li>"
-                "<li><b>App &amp; OS:</b> OpenZenless version (e.g. 1.5.0) and OS family (Windows / Linux / macOS).</li>"
+                "<li><b>App &amp; OS:</b> OpenGacha version (e.g. 1.5.0) and OS family (Windows / Linux / macOS).</li>"
                 "<li><b>Export Metrics:</b> Category name, elapsed milliseconds, and done/failed status.</li>"
                 "<li><b>Auto Crash Reports:</b> Exception type, sanitized stack trace (home folders redacted to <code>~/</code>), "
                 "and last 10 app breadcrumbs — no manual GitHub issue needed.</li>"
@@ -163,7 +163,7 @@ def build_ui_panel_classes():
             lay.setSpacing(10)
 
             self.summary_lbl = QLabel("Scanning storage...")
-            self.summary_lbl.setStyleSheet("color: #f59e0b; font-weight: 700; font-size: 13px;")
+            self.summary_lbl.setStyleSheet("color: #f5d800; font-weight: 700; font-size: 13px;")
             lay.addWidget(self.summary_lbl)
 
             self.tabs = QTabWidget()
@@ -241,7 +241,7 @@ def build_ui_panel_classes():
         def refresh(self):
             snap = storage.scan_storage_components(self.game_root)
             self.summary_lbl.setText(
-                f"Managed OpenZenless Footprint: {human_size(snap['total_bytes'])}  "
+                f"Managed OpenGacha Footprint: {human_size(snap['total_bytes'])}  "
                 f"(Tools: {human_size(snap['tools_bytes'])}  •  Clearable Caches: {human_size(snap['cache_bytes'])})"
             )
             rows: list[tuple[str, dict]] = [("tool", c) for c in snap["components"]] + [
@@ -310,6 +310,11 @@ def build_ui_panel_classes():
             else:
                 ok, msg = storage.clear_cache_bucket(rec["id"], game_root=self.game_root)
             if not ok:
+                error_reporting.report_handled_error(
+                    title="Storage Manager removal failed",
+                    message=msg,
+                    context="storage",
+                )
                 QMessageBox.warning(self, "Storage Manager", msg)
             self.refresh()
 
@@ -436,7 +441,7 @@ def build_ui_panel_classes():
 
             top = QHBoxLayout()
             lbl = QLabel("2D Preview")
-            lbl.setStyleSheet("font-weight: 700; color: #f59e0b; font-size: 11px;")
+            lbl.setStyleSheet("font-weight: 700; color: #f5d800; font-size: 11px;")
             top.addWidget(lbl)
             self.channel_combo = QComboBox()
             self.channel_combo.addItems(["RGBA", "RGB", "Alpha"])
@@ -474,11 +479,11 @@ def build_ui_panel_classes():
             self.preview_scroll.setMaximumHeight(220)
             self.preview_scroll.setAlignment(Qt.AlignCenter)
             self.preview_scroll.setWidgetResizable(True)
-            self.preview_scroll.setStyleSheet("QScrollArea { background-color: #0b0f19; border-radius: 6px; border: 1px solid #1e293b; }")
+            self.preview_scroll.setStyleSheet("QScrollArea { background-color: #09090b; border-radius: 0px; border: 1px solid #292930; }")
 
             self.preview_lbl = QLabel("Click 'Load Previews' to decode PNG thumbnails.")
             self.preview_lbl.setAlignment(Qt.AlignCenter)
-            self.preview_lbl.setStyleSheet("background-color: transparent; color: #94a3b8; font-size: 11px;")
+            self.preview_lbl.setStyleSheet("background-color: transparent; color: #8f8f99; font-size: 11px;")
             self.preview_scroll.setWidget(self.preview_lbl)
             lay.addWidget(self.preview_scroll)
 
@@ -628,7 +633,7 @@ def build_ui_panel_classes():
             scroll = QScrollArea()
             scroll.setAlignment(Qt.AlignCenter)
             scroll.setWidgetResizable(False)
-            scroll.setStyleSheet("QScrollArea { background-color: #0b0f19; border: 1px solid #1e293b; }")
+            scroll.setStyleSheet("QScrollArea { background-color: #09090b; border: 1px solid #292930; border-radius: 0px; }")
             img_lbl = QLabel()
             img_lbl.setAlignment(Qt.AlignCenter)
             scroll.setWidget(img_lbl)
@@ -711,7 +716,7 @@ def build_ui_panel_classes():
             lay.addLayout(top)
 
             self.status_lbl = QLabel("Loading TextMap cache...")
-            self.status_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            self.status_lbl.setStyleSheet("color: #8f8f99; font-size: 11px;")
             lay.addWidget(self.status_lbl)
 
             self.table = QTableWidget(0, 2)

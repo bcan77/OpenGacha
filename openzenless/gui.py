@@ -1,4 +1,4 @@
-"""PySide6 OpenIV-style desktop GUI for OpenZenless."""
+"""PySide6 OpenIV-style Zenless Zone Zero studio GUI for OpenGacha."""
 from __future__ import annotations
 
 import json
@@ -11,7 +11,16 @@ import threading
 import time
 from pathlib import Path
 
-from . import __version__, audio_map, catalog, cdn_downloader, config as cfg, diff, error_reporting, portraits, rust_bridge, telemetry, updater, vfx
+from opengacha import game_art
+from opengacha.registry import get_registry
+from opengacha.theme import (
+    BoundedPixmapCache,
+    ENDFIELD_QSS,
+    build_endfield_kit,
+    configure_low_ram_qt,
+    load_cropped_pixmap,
+)
+from . import __version__, audio_map, catalog, cdn_downloader, config as cfg, diagnostics, diff, error_reporting, portraits, rust_bridge, telemetry, updater, vfx
 from .task_queue import TaskQueueEngine
 from .adb_import import (
     adb_connect_wireless,
@@ -138,8 +147,8 @@ CATEGORY_ACCENTS: dict[str, str] = {
     "media2d": "#e879f9",
     "spine": "#f472b6",
     "audio": "#2dd4bf",
-    "textmap": "#60a5fa",
-    "fonts": "#94a3b8",
+    "textmap": "#f5d800",
+    "fonts": "#8f8f99",
 }
 
 
@@ -195,7 +204,7 @@ def render_vector_icon_pixmap(kind: str, size: int, accent: str = "#38bdf8", *, 
         bg_c = QColor("#38bdf8")
 
     if badge:
-        backing = QColor("#111622")
+        backing = QColor("#141417")
         p.setPen(Qt.NoPen)
         p.setBrush(backing)
         p.drawEllipse(QRectF(1.5, 1.5, sz - 3.0, sz - 3.0))
@@ -392,7 +401,11 @@ def render_vector_icon_pixmap(kind: str, size: int, accent: str = "#38bdf8", *, 
     return out
 
 
-def launch_gui(root_path: Path):
+def launch_gui(root_path: Path, *, skip_launcher: bool = False):
+    if not skip_launcher and os.environ.get("_OG_BUILD_ONLY") != "1":
+        from opengacha.launcher_gui import launch_opengacha_gui
+
+        return launch_opengacha_gui(root_path)
     from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, QUrl, Signal
     from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QKeySequence, QPainter, QPainterPath, QPixmap, QShortcut
     from PySide6.QtWidgets import (
@@ -436,6 +449,22 @@ def launch_gui(root_path: Path):
             _detached_threads.append(th)
             th.finished.connect(lambda t=th: _detached_threads.remove(t) if t in _detached_threads else None)
 
+    def _capture_handled_error(
+        title: str,
+        message: str,
+        *,
+        context: str = "runtime",
+        details: str = "",
+        wait_for_telemetry: bool = False,
+    ) -> dict:
+        return error_reporting.report_handled_error(
+            title=title,
+            message=message,
+            context=context,
+            details=details,
+            wait_for_telemetry=wait_for_telemetry,
+        )
+
     class _PortraitSignals(QObject):
         catalog_ready = Signal(object)
         image_ready = Signal(str, str)
@@ -443,10 +472,16 @@ def launch_gui(root_path: Path):
     class _ErrorReportSignals(QObject):
         report_ready = Signal(dict)
 
+    _ef_kit = build_endfield_kit()
+    EndfieldHazardBar = _ef_kit["EndfieldHazardBar"]
+    EndfieldSectionHeader = _ef_kit["EndfieldSectionHeader"]
+    EndfieldChamferFrame = _ef_kit["EndfieldChamferFrame"]
+    EndfieldActionButton = _ef_kit["EndfieldActionButton"]
+
     def _esc(val: object) -> str:
         return str(val or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-    def _make_circle_pixmap(pix: QPixmap, size: int, ring_color: str = "#f59e0b", fill_bg: str = "#111622") -> QPixmap:
+    def _make_circle_pixmap(pix: QPixmap, size: int, ring_color: str = "#f59e0b", fill_bg: str = "#141417") -> QPixmap:
         out = QPixmap(size, size)
         out.fill(Qt.transparent)
         p = QPainter(out)
@@ -488,7 +523,7 @@ def launch_gui(root_path: Path):
         by = out.height() - badge_d - 1
         p = QPainter(out)
         p.setRenderHint(QPainter.Antialiasing, True)
-        p.setPen(QColor("#0b0f19"))
+        p.setPen(QColor("#09090b"))
         p.setBrush(QColor("#22c55e"))
         p.drawEllipse(bx, by, badge_d, badge_d)
         pen = p.pen()
@@ -508,180 +543,7 @@ def launch_gui(root_path: Path):
         p.end()
         return out
 
-    DARK_QSS = """
-    QMainWindow, QWidget, QDialog {
-        background-color: #0d1017; color: #e5e9f0;
-        font-family: "Inter", "Segoe UI", "Noto Sans", sans-serif; font-size: 12px;
-    }
-    QLabel { background: transparent; color: #e5e9f0; }
-    #headerBanner {
-        background-color: #131722;
-        border-bottom: 1px solid #22293a;
-    }
-    QFrame#modeTabs {
-        background-color: #0a0d13;
-        border: 1px solid #232b3e;
-        border-radius: 9px;
-        padding: 2px;
-    }
-    QPushButton#modeBtn {
-        background-color: transparent; border: none; border-radius: 7px;
-        padding: 5px 15px; color: #94a3b8; font-weight: 600; font-size: 12px;
-    }
-    QPushButton#modeBtn:hover { color: #e2e8f0; background-color: #161c2a; }
-    QPushButton#modeBtn:checked {
-        background-color: #223049; color: #ffffff;
-    }
-    QToolButton#menuBtn {
-        background-color: #1b2232; border: 1px solid #2b3449; border-radius: 7px;
-        padding: 4px 10px; color: #cbd5e1; font-weight: 700; font-size: 14px;
-    }
-    QToolButton#menuBtn:hover { background-color: #252f44; border-color: #f59e0b; color: #ffffff; }
-    QToolButton#menuBtn::menu-indicator { image: none; width: 0px; }
-    QMenu {
-        background-color: #151a26; border: 1px solid #2c364d; border-radius: 8px;
-        padding: 5px; color: #e5e9f0;
-    }
-    QMenu::item { padding: 6px 20px 6px 12px; border-radius: 5px; }
-    QMenu::item:selected { background-color: #26354d; color: #ffffff; }
-    QMenu::separator { height: 1px; background: #242c3f; margin: 4px 8px; }
-    QMenu::indicator {
-        width: 13px; height: 13px; border-radius: 3px;
-        border: 1px solid #475569; background-color: #090c12;
-        margin-left: 6px;
-    }
-    QMenu::indicator:checked {
-        background-color: #f59e0b; border-color: #fbbf24;
-    }
-    QPushButton#statusPill {
-        background-color: #192030; border: 1px solid #283248; border-radius: 9px;
-        padding: 2px 10px; color: #cbd5e1; font-size: 11px; font-weight: 600;
-    }
-    QPushButton#statusPill:hover { border-color: #f59e0b; color: #fde68a; background-color: #212a3e; }
-    QLabel#statusVerLbl {
-        color: #64748b; font-size: 11px; padding: 0 4px;
-    }
-    QLineEdit, QComboBox, QSpinBox {
-        background-color: #090c12; border: 1px solid #262f42; border-radius: 6px;
-        padding: 5px 10px; color: #e5e9f0; min-height: 20px;
-    }
-    QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #f59e0b; }
-    QComboBox QAbstractItemView {
-        background-color: #141822; border: 1px solid #2b3344; color: #e5e9f0;
-        selection-background-color: #26354d; selection-color: #ffffff;
-    }
-    QSpinBox::up-button, QSpinBox::down-button {
-        background-color: #1e2433; border-left: 1px solid #2b3344; width: 18px;
-    }
-    QSpinBox::up-button:hover, QSpinBox::down-button:hover { background-color: #283044; }
-    QCheckBox { spacing: 8px; color: #e5e9f0; }
-    QCheckBox:disabled { color: #5b6478; }
-    QCheckBox::indicator {
-        width: 15px; height: 15px; border-radius: 4px;
-        border: 1px solid #475569; background-color: #090c12;
-    }
-    QCheckBox::indicator:hover { border-color: #f59e0b; }
-    QCheckBox::indicator:checked {
-        background-color: #f59e0b; border-color: #fbbf24;
-    }
-    QCheckBox::indicator:disabled {
-        border-color: #222736; background-color: #141822;
-    }
-    QPushButton {
-        background-color: #1a2130; border: 1px solid #2c364c; border-radius: 7px;
-        padding: 5px 12px; color: #e5e9f0; font-weight: 500;
-    }
-    QPushButton:hover { background-color: #242d42; border-color: #f59e0b; }
-    QPushButton:pressed { background-color: #141925; }
-    QPushButton#viewerBtn { padding: 4px 8px; font-size: 11px; }
-    QToolButton#sceneMenuBtn {
-        background-color: #1a2130; border: 1px solid #2c364c; border-radius: 7px;
-        padding: 4px 9px; color: #cbd5e1; font-size: 11px; font-weight: 600;
-    }
-    QToolButton#sceneMenuBtn:hover { background-color: #242d42; border-color: #f59e0b; color: #ffffff; }
-    QToolButton#sceneMenuBtn::menu-indicator { image: none; width: 0px; }
-    QPushButton:checked {
-        background-color: #2c2212; border: 1px solid #f59e0b;
-        color: #fde68a; font-weight: 700;
-    }
-    QPushButton:checked:hover {
-        background-color: #3a2c16; border-color: #fbbf24; color: #ffffff;
-    }
-    QPushButton:disabled { color: #5b6478; background-color: #131722; border-color: #1f2534; }
-    QPushButton#primaryBtn {
-        background-color: #f59e0b; border: 1px solid #fbbf24; color: #0f1117; font-weight: 700;
-    }
-    QPushButton#primaryBtn:hover { background-color: #fbbf24; }
-    QGroupBox {
-        border: 1px solid #232b3e; border-radius: 7px; margin-top: 8px; padding-top: 10px;
-        font-weight: 600; color: #9ca3af;
-    }
-    QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }
-    QFrame#sourceCard {
-        background-color: #131722; border: 1px solid #262e42; border-radius: 8px;
-    }
-    QFrame#sourceCard:hover { border-color: #f59e0b; }
-    QFrame#detailHero {
-        background-color: #131824; border: 1px solid #253047; border-radius: 10px;
-    }
-    QFrame#statCard {
-        background-color: #111622; border: 1px solid #1f2739; border-radius: 8px;
-    }
-    QLabel#badgePill {
-        border-radius: 5px; padding: 2px 7px; font-size: 10px; font-weight: 700;
-    }
-    QLabel#countPill {
-        color: #94a3b8; font-size: 11px; font-weight: 600;
-        background-color: #131824; border: 1px solid #242e42; border-radius: 6px; padding: 3px 8px;
-    }
-    QPushButton#queueBtn {
-        background-color: #1a2130; border: 1px solid #2c364c; border-radius: 7px;
-        padding: 5px 11px; color: #cbd5e1; font-weight: 600;
-    }
-    QPushButton#queueBtn:hover { border-color: #f59e0b; color: #ffffff; }
-    QPushButton#queueBtnActive {
-        background-color: #2c2212; border: 1px solid #f59e0b; border-radius: 7px;
-        padding: 5px 11px; color: #fde68a; font-weight: 700;
-    }
-    QFrame#queueDrawer {
-        background-color: #0e121b; border-top: 2px solid #253047;
-    }
-    QFrame#outputStrip {
-        background-color: #101521; border: 1px solid #1f2739; border-radius: 7px;
-    }
-    QFrame#toastBanner {
-        background-color: #132033; border: 1px solid #2c466b; border-radius: 7px;
-    }
-    QTreeWidget, QListWidget, QTableWidget, QPlainTextEdit, QTextBrowser {
-        background-color: #0a0d13; border: 1px solid #1f2636; border-radius: 7px;
-        alternate-background-color: #10141d; gridline-color: #1a202e;
-        selection-background-color: #24334d; selection-color: #ffffff;
-    }
-    QListWidget::item, QTreeWidget::item { padding: 3px 4px; }
-    QHeaderView::section {
-        background-color: #151a26; color: #94a3b8; border: none;
-        border-right: 1px solid #1f2636; border-bottom: 1px solid #1f2636;
-        padding: 6px 10px; font-weight: 600;
-    }
-    QTabWidget::pane { border: 1px solid #1f2636; border-radius: 7px; background-color: #0a0d13; }
-    QTabBar::tab {
-        background-color: #131722; color: #94a3b8; padding: 7px 14px;
-        border: 1px solid #1f2636; border-bottom: none; border-top-left-radius: 7px; border-top-right-radius: 7px;
-        margin-right: 2px;
-    }
-    QTabBar::tab:selected { background-color: #0a0d13; color: #f59e0b; font-weight: 600; }
-    QStatusBar {
-        background-color: #111520; border-top: 1px solid #22293a; color: #94a3b8;
-        padding: 2px 6px; font-size: 11px;
-    }
-    QStatusBar::item { border: none; }
-    QScrollBar:vertical { background: #0a0d13; width: 9px; border-radius: 4px; }
-    QScrollBar::handle:vertical { background: #293246; border-radius: 4px; min-height: 24px; }
-    QScrollBar::handle:vertical:hover { background: #475569; }
-    QScrollBar:horizontal { background: #0a0d13; height: 9px; border-radius: 4px; }
-    QScrollBar::handle:horizontal { background: #293246; border-radius: 4px; min-width: 24px; }
-    QScrollBar::handle:horizontal:hover { background: #475569; }
-    """
+    DARK_QSS = ENDFIELD_QSS
 
     class BlkInspectWorker(QThread):
         finished_ok = Signal(str, list, str)
@@ -821,17 +683,17 @@ def launch_gui(root_path: Path):
         def __init__(self, game_root: Path, parent=None):
             super().__init__(parent)
             self.game_root = game_root
-            self.setWindowTitle("OpenZenless — Building Asset Map")
+            self.setWindowTitle("OpenGacha — Building Asset Map")
             _fit_to_screen(self, 680, 420)
             lay = QVBoxLayout(self)
             lay.setSpacing(10)
 
             title = QLabel("Indexing Game Assets Before Opening Viewer")
-            title.setStyleSheet("font-size: 15px; font-weight: 700; color: #f59e0b;")
+            title.setStyleSheet("font-size: 15px; font-weight: 700; color: #f5d800;")
             lay.addWidget(title)
 
             self.status_lbl = QLabel(f"Scanning {cfg.resolve_files_root(game_root)}...")
-            self.status_lbl.setStyleSheet("color: #94a3b8;")
+            self.status_lbl.setStyleSheet("color: #8f8f99;")
             self.status_lbl.setWordWrap(True)
             lay.addWidget(self.status_lbl)
 
@@ -871,7 +733,7 @@ def launch_gui(root_path: Path):
 
         def _on_done(self, _manifest: dict):
             self.pbar.setValue(100)
-            self.status_lbl.setText("Asset Map complete! Opening OpenZenless...")
+            self.status_lbl.setText("Asset Map complete! Opening OpenGacha...")
             QApplication.processEvents()
             self.accept()
 
@@ -880,6 +742,7 @@ def launch_gui(root_path: Path):
             self.log_box.appendPlainText(f"[ERROR] {msg}")
             self.btn_skip.setEnabled(True)
             self.btn_skip.setText("Continue Anyway")
+            _capture_handled_error("Asset map failed", msg, context="asset_map")
 
         def reject(self):
             if self.worker.isRunning():
@@ -917,13 +780,13 @@ def launch_gui(root_path: Path):
             self.worker: BatchExportWorker | None = None
             self._exp_start_t = 0.0
             self._exp_scope = "general"
-            self.setWindowTitle("OpenZenless — Batch & Pipeline Export")
+            self.setWindowTitle("OpenGacha — Batch & Pipeline Export")
             _fit_to_screen(self, 900, 680)
             lay = QVBoxLayout(self)
 
             tool_bar = QHBoxLayout()
             self.tool_status_lbl = QLabel()
-            self.tool_status_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            self.tool_status_lbl.setStyleSheet("color: #8f8f99; font-size: 11px;")
             self.btn_setup_tools = QPushButton("Tools & Auto-Install...")
             self.btn_setup_tools.setToolTip("Inspect and auto-install AnimeStudio.CLI, Wine, .NET 9, ADB, vgmstream & Blender")
             self.btn_setup_tools.clicked.connect(self._setup_tools)
@@ -1333,7 +1196,8 @@ def launch_gui(root_path: Path):
             if rc == 0:
                 self.parent_win.curated_maps = load_curated_map_index()
                 self.parent_win._populate_basic_categories()
-                self.parent_win.viewer_widget.refresh_catalog()
+                if self.parent_win.viewer_widget is not None:
+                    self.parent_win.viewer_widget.refresh_catalog()
 
         def _on_err(self, msg: str):
             self.btn_run.setEnabled(True)
@@ -1345,8 +1209,14 @@ def launch_gui(root_path: Path):
                 category=self._exp_scope,
                 status="failed",
                 duration_ms=dur_ms,
-                error_code=str(msg or "error")[:120],
+                error_code=str(msg or "error")[:500],
                 app_version=__version__,
+            )
+            _capture_handled_error(
+                f"Export failed ({self._exp_scope})",
+                msg,
+                context="export",
+                details=f"Scope: {self._exp_scope}\n{msg}",
             )
             QMessageBox.warning(self, "Export Error", msg)
 
@@ -1434,7 +1304,7 @@ def launch_gui(root_path: Path):
             super().__init__(parent)
             self.game_root = game_root
             self._worker: ToolsInstallWorker | None = None
-            self.setWindowTitle("OpenZenless — Environment & Tool Dependencies")
+            self.setWindowTitle("OpenGacha — Environment & Tool Dependencies")
             _fit_to_screen(self, 860, 620)
 
             lay = QVBoxLayout(self)
@@ -1442,17 +1312,17 @@ def launch_gui(root_path: Path):
             lay.setSpacing(10)
 
             title = QLabel("Cross-Device Compatibility, Build Info & Auto-Installers")
-            title.setStyleSheet("font-size: 15px; font-weight: 700; color: #f59e0b;")
+            title.setStyleSheet("font-size: 15px; font-weight: 700; color: #f5d800;")
             lay.addWidget(title)
 
             self.env_summary = QLabel("")
             self.env_summary.setWordWrap(True)
-            self.env_summary.setStyleSheet("color: #cbd5e1;")
+            self.env_summary.setStyleSheet("color: #c9c9d2;")
             lay.addWidget(self.env_summary)
 
             self.build_summary = QLabel("")
             self.build_summary.setWordWrap(True)
-            self.build_summary.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            self.build_summary.setStyleSheet("color: #8f8f99; font-size: 11px;")
             lay.addWidget(self.build_summary)
 
             self.tools_table = QTableWidget(0, 3)
@@ -1504,7 +1374,7 @@ def launch_gui(root_path: Path):
             lay.addLayout(act_row)
 
             self.prog_lbl = QLabel("")
-            self.prog_lbl.setStyleSheet("color: #93c5fd; font-weight: 600;")
+            self.prog_lbl.setStyleSheet("color: #f5d800; font-weight: 600;")
             self.prog_lbl.setMinimumWidth(0)
             self.prog_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             self.prog_lbl.setVisible(False)
@@ -1612,6 +1482,7 @@ def launch_gui(root_path: Path):
             self._set_busy(False)
             self.log_box.appendPlainText(f"[ERROR] {msg}")
             self._refresh()
+            _capture_handled_error("Tool installation failed", msg, context="tools")
             QMessageBox.warning(self, "Tool Installation Warning", msg)
 
         def _cancel(self):
@@ -1702,7 +1573,7 @@ def launch_gui(root_path: Path):
             lay.setSpacing(10)
 
             title = QLabel("Download Official Zenless Zone Zero PC Files (HoYoverse CDN)")
-            title.setStyleSheet("font-size: 15px; font-weight: 700; color: #f59e0b;")
+            title.setStyleSheet("font-size: 15px; font-weight: 700; color: #f5d800;")
             lay.addWidget(title)
 
             desc = QLabel(
@@ -1710,7 +1581,7 @@ def launch_gui(root_path: Path):
                 "Supports resume across restarts and verifies MD5 checksums on every chunk."
             )
             desc.setWordWrap(True)
-            desc.setStyleSheet("color: #94a3b8;")
+            desc.setStyleSheet("color: #8f8f99;")
             lay.addWidget(desc)
 
             form = QFormLayout()
@@ -1776,7 +1647,7 @@ def launch_gui(root_path: Path):
             lay.addWidget(self.space_lbl)
 
             self.status_lbl = QLabel("")
-            self.status_lbl.setStyleSheet("color: #93c5fd; font-weight: 600;")
+            self.status_lbl.setStyleSheet("color: #f5d800; font-weight: 600;")
             self.status_lbl.setMinimumWidth(0)
             self.status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             self.status_lbl.setVisible(False)
@@ -1823,7 +1694,7 @@ def launch_gui(root_path: Path):
                 self._info_worker.wait(1500)
             reg = self.region_combo.currentData() or "global"
             self.build_lbl.setText(f"Querying HoYoverse CDN ({reg})...")
-            self.build_lbl.setStyleSheet("color: #93c5fd;")
+            self.build_lbl.setStyleSheet("color: #f5d800;")
             self._info_worker = CdnInfoWorker(reg)
             self._info_worker.ready.connect(self._on_info_ready)
             self._info_worker.failed.connect(self._on_info_failed)
@@ -1848,6 +1719,7 @@ def launch_gui(root_path: Path):
         def _on_info_failed(self, msg: str):
             self.build_lbl.setText(f"Could not query CDN: {msg}")
             self.build_lbl.setStyleSheet("color: #f87171;")
+            _capture_handled_error("CDN info query failed", msg, context="cdn")
 
         def _update_size_estimate(self):
             dest = Path(self.dest_edit.text().strip() or str(Path.home() / "OpenZenless_ZZZ_PC")).expanduser()
@@ -1860,7 +1732,7 @@ def launch_gui(root_path: Path):
                 free_gb = 0.0
             if not self._info:
                 self.space_lbl.setText(f"Free disk space at destination: {free_gb:.1f} GB")
-                self.space_lbl.setStyleSheet("color: #94a3b8;")
+                self.space_lbl.setStyleSheet("color: #8f8f99;")
                 return
             pk = self.profile_combo.currentData() or "assets"
             st = self._info["profiles"].get(pk) or {}
@@ -1891,7 +1763,7 @@ def launch_gui(root_path: Path):
 
             self.log_box.clear()
             self.status_lbl.setText("Starting HoYoverse CDN download...")
-            self.status_lbl.setStyleSheet("color: #93c5fd; font-weight: 600;")
+            self.status_lbl.setStyleSheet("color: #f5d800; font-weight: 600;")
             self.status_lbl.setVisible(True)
             self.pbar.setRange(0, 0)
             self.pbar.setVisible(True)
@@ -1948,6 +1820,12 @@ def launch_gui(root_path: Path):
             self.status_lbl.setText(f"Stopped: {msg}")
             self.status_lbl.setStyleSheet("color: #f87171; font-weight: 600;")
             self.log_box.appendPlainText(f"ERROR: {msg}")
+            _capture_handled_error(
+                "CDN download failed",
+                msg,
+                context="cdn",
+                details=self.log_box.toPlainText(),
+            )
             QMessageBox.warning(self, "HoYoverse CDN Download", msg)
 
         def reject(self):
@@ -1974,7 +1852,7 @@ def launch_gui(root_path: Path):
             lay.setSpacing(10)
 
             title = QLabel("Import ZZZ From Connected Android Phone (ADB)")
-            title.setStyleSheet("font-size: 15px; font-weight: 700; color: #f59e0b;")
+            title.setStyleSheet("font-size: 15px; font-weight: 700; color: #f5d800;")
             lay.addWidget(title)
 
             dev_row = QHBoxLayout()
@@ -2029,7 +1907,7 @@ def launch_gui(root_path: Path):
             lay.addWidget(self.chk_apks)
 
             self.transfer_status = QLabel("")
-            self.transfer_status.setStyleSheet("color: #93c5fd; font-weight: 600;")
+            self.transfer_status.setStyleSheet("color: #f5d800; font-weight: 600;")
             self.transfer_status.setMinimumWidth(0)
             self.transfer_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             self.transfer_status.setVisible(False)
@@ -2072,7 +1950,7 @@ def launch_gui(root_path: Path):
                 return
             self.log_box.clear()
             self.transfer_status.setText("Installing Google Android Platform-Tools (ADB)...")
-            self.transfer_status.setStyleSheet("color: #93c5fd; font-weight: 600;")
+            self.transfer_status.setStyleSheet("color: #f5d800; font-weight: 600;")
             self.transfer_status.setVisible(True)
             self.progress.setRange(0, 0)
             self.progress.setVisible(True)
@@ -2101,6 +1979,7 @@ def launch_gui(root_path: Path):
             self.btn_refresh.setEnabled(True)
             self.transfer_status.setText(f"ADB install failed: {msg}")
             self.transfer_status.setStyleSheet("color: #f87171; font-weight: 600;")
+            _capture_handled_error("ADB install failed", msg, context="phone_import")
             QMessageBox.warning(self, "ADB Install Failed", msg)
 
         def _connect_wireless(self):
@@ -2111,6 +1990,7 @@ def launch_gui(root_path: Path):
             ok, msg = adb_connect_wireless(target)
             self.log_box.appendPlainText(msg)
             if not ok:
+                _capture_handled_error("Wireless ADB failed", msg, context="phone_import")
                 QMessageBox.warning(self, "Wireless ADB", msg)
             self._refresh_devices()
 
@@ -2228,7 +2108,7 @@ def launch_gui(root_path: Path):
 
             self.log_box.clear()
             self.transfer_status.setText("Starting ADB import...")
-            self.transfer_status.setStyleSheet("color: #93c5fd; font-weight: 600;")
+            self.transfer_status.setStyleSheet("color: #f5d800; font-weight: 600;")
             self.transfer_status.setVisible(True)
             self.progress.setRange(0, 0)
             self.progress.setVisible(True)
@@ -2291,6 +2171,12 @@ def launch_gui(root_path: Path):
             self.transfer_status.setText(f"Failed: {msg}")
             self.transfer_status.setStyleSheet("color: #f87171; font-weight: 600;")
             self.log_box.appendPlainText(f"ERROR: {msg}")
+            _capture_handled_error(
+                "ADB import failed",
+                msg,
+                context="phone_import",
+                details=self.log_box.toPlainText(),
+            )
             QMessageBox.warning(self, "ADB Import Failed", msg)
 
         def reject(self):
@@ -2305,7 +2191,7 @@ def launch_gui(root_path: Path):
 
         def __init__(self, initial_root: Path, parent=None):
             super().__init__(parent)
-            self.setWindowTitle("OpenZenless — Game Data Source Manager")
+            self.setWindowTitle("OpenGacha — Game Data Source Manager")
             _fit_to_screen(self, 680, 500)
             self.selected_root = initial_root
 
@@ -2316,7 +2202,7 @@ def launch_gui(root_path: Path):
             hdr_row = QHBoxLayout()
             hdr_row.setSpacing(8)
             title = QLabel("Game Sources")
-            title.setStyleSheet("font-size: 16px; font-weight: 700; color: #f59e0b;")
+            title.setStyleSheet("font-size: 16px; font-weight: 700; color: #f5d800;")
             hdr_row.addWidget(title)
             hdr_row.addStretch()
 
@@ -2354,7 +2240,7 @@ def launch_gui(root_path: Path):
                 "Use zero-install On-Demand CDN streaming or point to a local ZZZ folder."
             )
             desc.setWordWrap(True)
-            desc.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            desc.setStyleSheet("color: #8f8f99; font-size: 11px;")
             lay.addWidget(desc)
 
             ws_box = QGroupBox("Active Workspace && On-Demand CDN")
@@ -2420,10 +2306,10 @@ def launch_gui(root_path: Path):
                 c_lay.setContentsMargins(14, 12, 14, 12)
                 c_lay.setSpacing(8)
                 t_lbl = QLabel(card_title)
-                t_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #f59e0b;" if primary else "font-size: 13px; font-weight: 700; color: #e2e8f0;")
+                t_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #f5d800;" if primary else "font-size: 13px; font-weight: 700; color: #ecece8;")
                 b_lbl = QLabel(body)
                 b_lbl.setWordWrap(True)
-                b_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+                b_lbl.setStyleSheet("color: #8f8f99; font-size: 11px;")
                 c_lay.addWidget(t_lbl)
                 c_lay.addWidget(b_lbl, 1)
                 btn = QPushButton(btn_label)
@@ -2461,7 +2347,7 @@ def launch_gui(root_path: Path):
             btn_row = QHBoxLayout()
             btn_row.setSpacing(8)
             hint_lbl = QLabel("Bulk CDN, Phone ADB & Tools in ☰")
-            hint_lbl.setStyleSheet("color: #64748b; font-size: 11px;")
+            hint_lbl.setStyleSheet("color: #7e7e8a; font-size: 11px;")
             btn_row.addWidget(hint_lbl)
             btn_row.addStretch()
             self.btn_skip = QPushButton("Cancel")
@@ -2538,7 +2424,7 @@ def launch_gui(root_path: Path):
                 self.status_lbl.setText(
                     f"Ready for On-Demand CDN Mode — will initialize workspace at {p} with the bundled catalog."
                 )
-                self.status_lbl.setStyleSheet("color: #93c5fd;")
+                self.status_lbl.setStyleSheet("color: #f5d800;")
                 self.btn_continue.setEnabled(True)
             else:
                 self.status_lbl.setText(
@@ -2578,7 +2464,7 @@ def launch_gui(root_path: Path):
         def __init__(self, report: dict, parent=None):
             super().__init__(parent)
             self.report = report
-            self.setWindowTitle("OpenZenless — Unexpected Error Report")
+            self.setWindowTitle("OpenGacha — Unexpected Error Report")
             _fit_to_screen(self, 740, 560)
             lay = QVBoxLayout(self)
             lay.setContentsMargins(14, 14, 14, 14)
@@ -2586,7 +2472,7 @@ def launch_gui(root_path: Path):
 
             banner = QFrame()
             banner.setStyleSheet(
-                "QFrame { background-color: #1d1520; border: 1px solid #ef4444; border-radius: 8px; }"
+                "QFrame { background-color: #1c1012; border: 1px solid #3f2024; border-left: 3px solid #ef4444; border-radius: 0px; }"
             )
             b_lay = QVBoxLayout(banner)
             b_lay.setContentsMargins(12, 10, 12, 10)
@@ -2602,7 +2488,7 @@ def launch_gui(root_path: Path):
             )
             sub = QLabel(note_txt)
             sub.setWordWrap(True)
-            sub.setStyleSheet("color: #cbd5e1; font-size: 11px; border: none; background: transparent;")
+            sub.setStyleSheet("color: #c9c9d2; font-size: 11px; border: none; background: transparent;")
             b_lay.addWidget(sub)
             lay.addWidget(banner)
 
@@ -2650,7 +2536,7 @@ def launch_gui(root_path: Path):
     class CrashReportsDialog(QDialog):
         def __init__(self, parent=None):
             super().__init__(parent)
-            self.setWindowTitle("OpenZenless — Report Bug & Crash Logs")
+            self.setWindowTitle("OpenGacha — Report Bug & Crash Logs")
             _fit_to_screen(self, 860, 600)
             lay = QVBoxLayout(self)
             lay.setContentsMargins(14, 14, 14, 14)
@@ -2658,7 +2544,7 @@ def launch_gui(root_path: Path):
 
             top_row = QHBoxLayout()
             hdr = QLabel("Captured Crash & Error Logs (home directories and usernames automatically scrubbed)")
-            hdr.setStyleSheet("color: #cbd5e1; font-size: 12px; font-weight: 600;")
+            hdr.setStyleSheet("color: #c9c9d2; font-size: 12px; font-weight: 600;")
             self.chk_auto = QCheckBox("Enable Auto Error Reporting")
             self.chk_auto.setChecked(cfg.is_auto_error_reporting_enabled())
             self.chk_auto.toggled.connect(cfg.set_auto_error_reporting)
@@ -2767,11 +2653,14 @@ def launch_gui(root_path: Path):
     class _UpdateCheckSignals(QObject):
         result_ready = Signal(dict, bool)
 
+    class _PatchDiffSignals(QObject):
+        result_ready = Signal(dict)
+
     class UpdateAvailableDialog(QDialog):
         def __init__(self, info: dict, parent=None):
             super().__init__(parent)
             self.info = dict(info or {})
-            self.setWindowTitle("OpenZenless Update Available")
+            self.setWindowTitle("OpenGacha Update Available")
             self.resize(580, 440)
             lay = QVBoxLayout(self)
             lay.setContentsMargins(16, 14, 16, 14)
@@ -2780,22 +2669,22 @@ def launch_gui(root_path: Path):
             latest = str(self.info.get("latest_version") or "?")
             cur = str(self.info.get("current_version") or __version__)
             pub = str(self.info.get("published_at") or "")[:10]
-            hdr = QLabel(f"OpenZenless v{latest} is available!")
-            hdr.setStyleSheet("font-size: 16px; font-weight: 700; color: #f59e0b;")
+            hdr = QLabel(f"OpenGacha v{latest} is available!")
+            hdr.setStyleSheet("font-size: 16px; font-weight: 700; color: #f5d800;")
             lay.addWidget(hdr)
 
             sub_txt = f"Installed: v{cur}  •  Latest: v{latest}"
             if pub:
                 sub_txt += f"  •  Released: {pub}"
             sub = QLabel(sub_txt)
-            sub.setStyleSheet("color: #94a3b8; font-size: 12px;")
+            sub.setStyleSheet("color: #8f8f99; font-size: 12px;")
             lay.addWidget(sub)
 
             asset = self.info.get("asset")
             if isinstance(asset, dict) and asset.get("name"):
                 sz_s = f" ({human_size(asset['size'])})" if asset.get("size") else ""
                 albl = QLabel(f"Recommended download for this OS: {asset['name']}{sz_s}")
-                albl.setStyleSheet("color: #7dd3fc; font-size: 12px; font-weight: 600;")
+                albl.setStyleSheet("color: #d4d4dc; font-size: 12px; font-weight: 600;")
                 lay.addWidget(albl)
 
             notes_view = QTextBrowser()
@@ -2809,10 +2698,16 @@ def launch_gui(root_path: Path):
 
             foot = QHBoxLayout()
             dl_url = asset.get("download_url") if isinstance(asset, dict) else ""
+            self._install_dialog = None
             if dl_url:
-                btn_dl = QPushButton(f"Download {asset.get('name', 'Release')}")
-                btn_dl.setObjectName("primaryBtn")
-                btn_dl.clicked.connect(lambda _=False, u=dl_url: QDesktopServices.openUrl(QUrl(u)))
+                if updater.is_self_update_supported():
+                    btn_dl = QPushButton("Download && Install")
+                    btn_dl.setObjectName("primaryBtn")
+                    btn_dl.clicked.connect(self._open_installer)
+                else:
+                    btn_dl = QPushButton(f"Download {asset.get('name', 'Release')}")
+                    btn_dl.setObjectName("primaryBtn")
+                    btn_dl.clicked.connect(lambda _=False, u=dl_url: QDesktopServices.openUrl(QUrl(u)))
                 foot.addWidget(btn_dl)
             rel_url = str(self.info.get("release_url") or cfg.GITHUB_RELEASES_URL)
             btn_rel = QPushButton("View on GitHub")
@@ -2827,20 +2722,464 @@ def launch_gui(root_path: Path):
             foot.addWidget(btn_later)
             lay.addLayout(foot)
 
+        def _open_installer(self):
+            self._install_dialog = UpdateInstallDialog(self.info, self)
+            self._install_dialog.exec()
+
         def _skip_version(self):
             ver = str(self.info.get("latest_version") or "").strip()
             if ver:
                 cfg.set_skipped_update_version(ver)
             self.reject()
 
+    class _UpdateDownloadWorker(QThread):
+        progress = Signal(int, str)
+        ready = Signal(dict)
+        failed = Signal(str)
+
+        def __init__(self, info: dict):
+            super().__init__()
+            self.info = dict(info or {})
+            self._cancel_event = threading.Event()
+
+        def cancel(self):
+            self._cancel_event.set()
+
+        def run(self):
+            try:
+                res = updater.download_update(
+                    self.info,
+                    progress_cb=self._progress,
+                    cancel_event=self._cancel_event,
+                )
+                if self._cancel_event.is_set():
+                    self.failed.emit("Update download cancelled.")
+                    return
+                self.ready.emit(res)
+            except updater.UpdateCancelled:
+                self.failed.emit("Update download cancelled.")
+            except Exception as exc:
+                self.failed.emit(str(exc))
+
+        def _progress(self, done: int, total: int, msg: str):
+            pct = int((done * 100) / total) if total > 0 else -1
+            suffix = human_size(done) + (f" / {human_size(total)}" if total > 0 else "")
+            self.progress.emit(pct, f"{msg} {suffix}")
+
+    class UpdateInstallDialog(QDialog):
+        def __init__(self, info: dict, parent=None):
+            super().__init__(parent)
+            self.info = dict(info or {})
+            self.download: dict | None = None
+            self.worker = None
+            self._last_prog_milestone = -1
+            self.setWindowTitle("Download & Install OpenGacha Update")
+            _fit_to_screen(self, 620, 430)
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(16, 14, 16, 14)
+            lay.setSpacing(10)
+
+            latest = str(self.info.get("latest_version") or "?")
+            title = QLabel(f"Installing OpenGacha v{latest}")
+            title.setStyleSheet("font-size: 15px; font-weight: 700; color: #f5d800;")
+            lay.addWidget(title)
+
+            self.status_lbl = QLabel("Preparing download...")
+            self.status_lbl.setWordWrap(True)
+            self.status_lbl.setStyleSheet("color: #c9c9d2; font-size: 12px;")
+            lay.addWidget(self.status_lbl)
+
+            self.pbar = QProgressBar()
+            self.pbar.setRange(0, 0)
+            lay.addWidget(self.pbar)
+
+            self.log_box = QPlainTextEdit()
+            self.log_box.setReadOnly(True)
+            self.log_box.setFont(QFont("JetBrains Mono, Consolas, monospace", 9))
+            self.log_box.setPlaceholderText("Download and verification log...")
+            lay.addWidget(self.log_box, 1)
+
+            foot = QHBoxLayout()
+            self.btn_install = QPushButton("Install && Restart")
+            self.btn_install.setObjectName("primaryBtn")
+            self.btn_install.setEnabled(False)
+            self.btn_install.clicked.connect(self._install)
+            self.btn_cancel = QPushButton("Cancel")
+            self.btn_cancel.clicked.connect(self._cancel)
+            self.btn_manual = QPushButton("Open Release Page")
+            rel_url = str(self.info.get("release_url") or cfg.GITHUB_RELEASES_URL)
+            self.btn_manual.clicked.connect(lambda _=False, u=rel_url: QDesktopServices.openUrl(QUrl(u)))
+            foot.addWidget(self.btn_install)
+            foot.addWidget(self.btn_cancel)
+            foot.addWidget(self.btn_manual)
+            foot.addStretch()
+            lay.addLayout(foot)
+
+            QTimer.singleShot(0, self._start)
+
+        def _start(self):
+            if self.worker is not None and self.worker.isRunning():
+                return
+            self.btn_install.setEnabled(False)
+            self.btn_cancel.setEnabled(True)
+            self.pbar.setRange(0, 0)
+            self.log_box.appendPlainText("Downloading update from GitHub Releases...")
+            self.worker = _UpdateDownloadWorker(self.info)
+            self.worker.progress.connect(self._on_progress)
+            self.worker.ready.connect(self._on_ready)
+            self.worker.failed.connect(self._on_failed)
+            self.worker.start()
+
+        def _on_progress(self, pct: int, msg: str):
+            if pct < 0:
+                self.pbar.setRange(0, 0)
+                self.status_lbl.setText(msg)
+                return
+            pct_i = max(0, min(100, int(pct)))
+            self.pbar.setRange(0, 100)
+            self.pbar.setValue(pct_i)
+            self.status_lbl.setText(msg)
+            milestone = (pct_i // 10) * 10
+            if milestone > self._last_prog_milestone or pct_i == 100:
+                self._last_prog_milestone = milestone
+                self.log_box.appendPlainText(msg)
+
+        def _on_ready(self, res: dict):
+            self.download = res
+            self.pbar.setRange(0, 100)
+            self.pbar.setValue(100)
+            self.btn_cancel.setEnabled(False)
+            self.btn_install.setEnabled(True)
+            verified = bool(res.get("verified"))
+            note = "SHA-256 verified" if verified else "checksum not published; size downloaded"
+            self.status_lbl.setText(
+                f"Downloaded {res.get('name', 'update')} ({human_size(int(res.get('size') or 0))}) • {note}. "
+                "Restart OpenGacha to finish installing."
+            )
+            self.log_box.appendPlainText(self.status_lbl.text())
+
+        def _on_failed(self, msg: str):
+            self.pbar.setRange(0, 100)
+            self.pbar.setValue(0)
+            self.btn_cancel.setEnabled(False)
+            self.btn_install.setEnabled(False)
+            self.status_lbl.setText(f"Update download failed: {msg}")
+            self.log_box.appendPlainText(f"[ERROR] {msg}")
+
+        def _install(self):
+            if not self.download:
+                return
+            ans = QMessageBox.question(
+                self,
+                "Restart & Install",
+                "OpenGacha will close, install the downloaded update, and restart automatically.\n\n"
+                "Your exports, settings, caches, and game sources will be kept.",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            )
+            if ans != QMessageBox.Yes:
+                return
+            try:
+                updater.install_downloaded_update(self.download, self.info)
+            except Exception as exc:
+                QMessageBox.critical(self, "Update Install Failed", f"Could not stage the update:\n{exc}")
+                self.log_box.appendPlainText(f"[ERROR] {exc}")
+                return
+            self.btn_install.setEnabled(False)
+            self.btn_cancel.setEnabled(False)
+            self.status_lbl.setText("Update staged. OpenGacha will restart in a moment...")
+            self.log_box.appendPlainText("Update staged. Restarting...")
+            app = QApplication.instance()
+            if app is not None:
+                QTimer.singleShot(250, app.quit)
+
+        def _cancel(self):
+            if self.worker is not None and self.worker.isRunning():
+                self.worker.cancel()
+                self.btn_cancel.setEnabled(False)
+                self.status_lbl.setText("Cancelling update download...")
+                return
+            self.reject()
+
+        def reject(self):
+            if self.worker is not None and self.worker.isRunning():
+                self.worker.cancel()
+                self.worker.wait(2500)
+            super().reject()
+
+    class _PipRepairWorker(QThread):
+        log_line = Signal(str)
+        done = Signal(bool, str)
+
+        def __init__(self, requirements: Path):
+            super().__init__()
+            self.requirements = requirements
+            self._cancel_event = threading.Event()
+            self._proc: subprocess.Popen | None = None
+
+        def cancel(self):
+            self._cancel_event.set()
+            proc = self._proc
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+        def run(self):
+            try:
+                self._proc = subprocess.Popen(
+                    [sys.executable, "-m", "pip", "install", "--upgrade", "-r", str(self.requirements)],
+                    cwd=str(cfg.APP_DIR),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    **cfg.subprocess_no_window_kwargs(),
+                )
+                assert self._proc.stdout is not None
+                for line in self._proc.stdout:
+                    if self._cancel_event.is_set():
+                        try:
+                            self._proc.terminate()
+                        except Exception:
+                            pass
+                        break
+                    line = line.rstrip()
+                    if line:
+                        self.log_line.emit(line)
+                rc = self._proc.wait()
+                if self._cancel_event.is_set():
+                    self.done.emit(False, "Python dependency repair cancelled.")
+                else:
+                    self.done.emit(rc == 0, f"pip install exited with code {rc}.")
+            except Exception as exc:
+                self.done.emit(False, str(exc))
+
+    class DiagnosticsDialog(QDialog):
+        def __init__(self, game_root: Path, parent=None, *, open_tools_cb=None):
+            super().__init__(parent)
+            self.game_root = game_root
+            self._open_tools_cb = open_tools_cb
+            self.snapshot = diagnostics.collect_snapshot(game_root)
+            self.gl_info: dict | None = None
+            self._pip_worker: _PipRepairWorker | None = None
+            self.setWindowTitle("OpenGacha — Diagnostics & Repair Center")
+            _fit_to_screen(self, 980, 720)
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(16, 14, 16, 14)
+            lay.setSpacing(10)
+
+            hdr = QHBoxLayout()
+            title = QLabel("Diagnostics & Repair Center")
+            title.setStyleSheet("font-size: 16px; font-weight: 700; color: #f5d800;")
+            self.status_lbl = QLabel("")
+            self.status_lbl.setStyleSheet("color: #8f8f99; font-size: 11px;")
+            hdr.addWidget(title)
+            hdr.addStretch()
+            hdr.addWidget(self.status_lbl)
+            lay.addLayout(hdr)
+
+            self.tabs = QTabWidget()
+            self.report_view = QPlainTextEdit()
+            self.report_view.setReadOnly(True)
+            self.report_view.setFont(QFont("JetBrains Mono, Consolas, monospace", 9))
+            self.tabs.addTab(self.report_view, "Environment & OpenGL")
+            self.log_view = QPlainTextEdit()
+            self.log_view.setReadOnly(True)
+            self.log_view.setFont(QFont("JetBrains Mono, Consolas, monospace", 9))
+            self.log_view.setPlaceholderText("Repair and diagnostic logs appear here...")
+            self.tabs.addTab(self.log_view, "Logs")
+            lay.addWidget(self.tabs, 1)
+
+            row1 = QHBoxLayout()
+            self.btn_gl = QPushButton("Test OpenGL")
+            self.btn_gl.setObjectName("primaryBtn")
+            self.btn_gl.clicked.connect(self._run_gl_test)
+            self.btn_copy = QPushButton("Copy Diagnostics")
+            self.btn_copy.clicked.connect(self._copy_report)
+            self.btn_refresh = QPushButton("Refresh")
+            self.btn_refresh.clicked.connect(self._refresh)
+            self.btn_logs = QPushButton("Open Logs Folder")
+            self.btn_logs.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(cfg.DATA_DIR))))
+            self.btn_crashes = QPushButton("Open Crash Reports")
+            self.btn_crashes.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(cfg.CRASH_REPORTS_DIR))))
+            for b in (self.btn_gl, self.btn_copy, self.btn_refresh, self.btn_logs, self.btn_crashes):
+                row1.addWidget(b)
+            row1.addStretch()
+            lay.addLayout(row1)
+
+            row2 = QHBoxLayout()
+            self.btn_safe = QPushButton("Restart in Safe Mode")
+            self.btn_safe.setToolTip("Restart with software OpenGL for VMs, RDP, and broken GPU drivers")
+            self.btn_safe.clicked.connect(lambda: self._restart(safe=True))
+            self.btn_normal = QPushButton("Restart Normally")
+            self.btn_normal.clicked.connect(lambda: self._restart(safe=False))
+            self.btn_repair = QPushButton("Repair Installation")
+            self.btn_repair.clicked.connect(self._repair)
+            self.btn_rollback = QPushButton("Rollback Last Update")
+            self.btn_rollback.setEnabled(updater.rollback_available())
+            self.btn_rollback.clicked.connect(self._rollback)
+            self.btn_tools = QPushButton("Tools && Dependencies...")
+            self.btn_tools.clicked.connect(self._open_tools)
+            for b in (self.btn_safe, self.btn_normal, self.btn_repair, self.btn_rollback, self.btn_tools):
+                row2.addWidget(b)
+            row2.addStretch()
+            self.btn_close = QPushButton("Close")
+            self.btn_close.clicked.connect(self.accept)
+            row2.addWidget(self.btn_close)
+            lay.addLayout(row2)
+
+            self._refresh()
+
+        def _report_text(self) -> str:
+            return diagnostics.format_snapshot(self.snapshot, self.gl_info)
+
+        def _refresh(self):
+            self.snapshot = diagnostics.collect_snapshot(self.game_root)
+            self.report_view.setPlainText(self._report_text())
+            if self.log_view.toPlainText().strip() == "":
+                parts: list[str] = []
+                app_log = diagnostics.log_file_path()
+                app_tail = diagnostics.read_log_tail(app_log)
+                if app_tail.strip():
+                    parts.append(f"=== {app_log.name} ===\n{app_tail.strip()}")
+                setup_log = Path(cfg.DATA_DIR) / "setup.log"
+                setup_tail = diagnostics.read_log_tail(setup_log)
+                if setup_tail.strip():
+                    parts.append(f"=== setup.log ===\n{setup_tail.strip()}")
+                if parts:
+                    self.log_view.setPlainText("\n\n".join(parts))
+            self.status_lbl.setText("Environment refreshed")
+
+        def _run_gl_test(self):
+            self.status_lbl.setText("Probing OpenGL...")
+            QApplication.processEvents()
+            self.gl_info = diagnostics.probe_opengl()
+            self.report_view.setPlainText(self._report_text())
+            if self.gl_info.get("ok"):
+                mode = "software" if self.gl_info.get("software") else "hardware"
+                self.status_lbl.setText(f"OpenGL OK ({mode})")
+            else:
+                self.status_lbl.setText("OpenGL FAILED — try Restart in Safe Mode")
+                self.log_view.appendPlainText(f"[OpenGL] {self.gl_info.get('error')}")
+
+        def _copy_report(self):
+            cb = QApplication.clipboard()
+            cb.setText(self._report_text())
+            self.status_lbl.setText("Diagnostics copied to clipboard")
+
+        def _restart(self, *, safe: bool):
+            label = "Safe Mode (software OpenGL)" if safe else "normal mode"
+            if QMessageBox.question(
+                self,
+                "Restart OpenGacha",
+                f"Restart OpenGacha in {label}?\n\nYour current window will close and reopen automatically.",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            ) != QMessageBox.Yes:
+                return
+            try:
+                diagnostics.restart_app(safe_gl=safe)
+            except Exception as exc:
+                QMessageBox.critical(self, "Restart Failed", f"Could not restart OpenGacha:\n{exc}")
+                return
+            self.status_lbl.setText("Restarting...")
+            app = QApplication.instance()
+            if app is not None:
+                QTimer.singleShot(200, app.quit)
+
+        def _repair(self):
+            plan = diagnostics.restart_plan(repair=True)
+            if plan.get("kind") == "launcher":
+                if QMessageBox.question(
+                    self,
+                    "Repair Installation",
+                    "Re-extract the application payload, rebuild the Python environment, and restart OpenGacha?\n\n"
+                    "Your settings, exports, caches, and game sources will be kept.",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.Yes,
+                ) != QMessageBox.Yes:
+                    return
+                try:
+                    diagnostics.repair_installation()
+                except Exception as exc:
+                    QMessageBox.critical(self, "Repair Failed", f"Could not start the launcher repair:\n{exc}")
+                    return
+                self.status_lbl.setText("Repairing and restarting...")
+                app = QApplication.instance()
+                if app is not None:
+                    QTimer.singleShot(200, app.quit)
+                return
+            req = Path(cfg.APP_DIR) / "requirements.txt"
+            if not req.is_file():
+                QMessageBox.warning(self, "Repair Unavailable", f"requirements.txt was not found at:\n{req}")
+                return
+            if self._pip_worker is not None and self._pip_worker.isRunning():
+                return
+            self.tabs.setCurrentWidget(self.log_view)
+            self.log_view.appendPlainText("[Repair] Upgrading Python dependencies...")
+            self.btn_repair.setEnabled(False)
+            self._pip_worker = _PipRepairWorker(req)
+            self._pip_worker.log_line.connect(self.log_view.appendPlainText)
+            self._pip_worker.done.connect(self._on_pip_done)
+            self._pip_worker.start()
+
+        def _on_pip_done(self, ok: bool, msg: str):
+            self.btn_repair.setEnabled(True)
+            self.log_view.appendPlainText(f"[Repair] {msg}")
+            self.status_lbl.setText("Dependency repair complete" if ok else "Dependency repair failed")
+            if ok:
+                self._refresh()
+
+        def _rollback(self):
+            if not updater.rollback_available():
+                QMessageBox.information(self, "Rollback Unavailable", "No previous update backup is available.")
+                return
+            if QMessageBox.question(
+                self,
+                "Rollback Update",
+                "Restore the previous OpenGacha version and restart now?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            ) != QMessageBox.Yes:
+                return
+            try:
+                updater.rollback_update()
+            except Exception as exc:
+                QMessageBox.critical(self, "Rollback Failed", f"Could not roll back the update:\n{exc}")
+                return
+            self.status_lbl.setText("Rolling back and restarting...")
+            app = QApplication.instance()
+            if app is not None:
+                QTimer.singleShot(200, app.quit)
+
+        def _open_tools(self):
+            if callable(self._open_tools_cb):
+                self._open_tools_cb()
+
+        def reject(self):
+            if self._pip_worker is not None and self._pip_worker.isRunning():
+                self._pip_worker.cancel()
+                self._pip_worker.wait(2500)
+            super().reject()
+
+        def closeEvent(self, event):
+            if self._pip_worker is not None and self._pip_worker.isRunning():
+                self._pip_worker.cancel()
+                self._pip_worker.wait(2500)
+            super().closeEvent(event)
+
     class PatchDiffDialog(QDialog):
-        def __init__(self, parent_win):
+        def __init__(self, parent_win, initial_result: dict | None = None):
             super().__init__(parent_win)
             self.parent_win = parent_win
             self.setWindowTitle("Patch Diff / What's New")
             self.resize(840, 620)
             self._last_report: dict | None = None
             self._last_mapped: dict | None = None
+            self._initial_result = initial_result if isinstance(initial_result, dict) else None
 
             lay = QVBoxLayout(self)
             lay.setContentsMargins(14, 14, 14, 14)
@@ -2873,7 +3212,7 @@ def launch_gui(root_path: Path):
             self.btn_compare.setObjectName("primaryBtn")
             self.btn_compare.clicked.connect(self._run_compare)
             self.summary_lbl = QLabel("Choose two Res.dat files (3.3 / 3.4+) and click Compare.")
-            self.summary_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            self.summary_lbl.setStyleSheet("color: #8f8f99; font-size: 11px;")
             self.summary_lbl.setWordWrap(True)
             act_row.addWidget(self.btn_compare)
             act_row.addWidget(self.summary_lbl, 1)
@@ -2901,7 +3240,15 @@ def launch_gui(root_path: Path):
             foot.addWidget(btn_close)
             lay.addLayout(foot)
 
-            if self.old_edit.text().strip() and self.new_edit.text().strip():
+            if self._initial_result is not None:
+                self.old_edit.setText(str(
+                    self._initial_result.get("previous_baseline_path")
+                    or self._initial_result.get("baseline_path")
+                    or ""
+                ))
+                self.new_edit.setText(str(self._initial_result.get("current_path") or ""))
+                self._apply_result(self._initial_result)
+            elif self.old_edit.text().strip() and self.new_edit.text().strip():
                 self._run_compare()
 
         def _browse_dat(self, edit: QLineEdit, title: str):
@@ -2927,6 +3274,17 @@ def launch_gui(root_path: Path):
             except Exception as exc:
                 self.summary_lbl.setText(f"Diff failed: {exc}")
                 return
+            self._populate_diff(report, mapped)
+
+        def _apply_result(self, result: dict):
+            report = result.get("report") if isinstance(result.get("report"), dict) else {}
+            mapped = result.get("mapped") if isinstance(result.get("mapped"), dict) else {}
+            if not report:
+                self.summary_lbl.setText(str(result.get("message") or "No patch diff data is available."))
+                return
+            self._populate_diff(report, mapped, prefix="Auto-detected game update • ")
+
+        def _populate_diff(self, report: dict, mapped: dict, *, prefix: str = ""):
             self._last_report = report
             self._last_mapped = mapped
             self.diff_tree.clear()
@@ -2965,9 +3323,10 @@ def launch_gui(root_path: Path):
                 self.diff_tree.addTopLevelItem(unm_node)
 
             self.summary_lbl.setText(
-                f"Matched {total_mapped} new catalog asset(s) • "
-                f"+{report['added_asset_hashes_count']:,} / -{report['removed_asset_hashes_count']:,} asset hashes • "
-                f"+{len(report['added_blocks']):,} / -{len(report['removed_blocks']):,} .blk"
+                prefix
+                + f"Matched {total_mapped} new catalog asset(s) • "
+                f"+{int(report.get('added_asset_hashes_count') or 0):,} / -{int(report.get('removed_asset_hashes_count') or 0):,} asset hashes • "
+                f"+{len(report.get('added_blocks') or ()):,} / -{len(report.get('removed_blocks') or ()):,} .blk"
             )
             self.btn_queue_sel.setEnabled(total_mapped > 0)
 
@@ -3028,12 +3387,15 @@ def launch_gui(root_path: Path):
 
         def show_toast(self, text: str, *, kind: str = "info", action_text: str = "", action_cb=None, timeout_ms: int = 4500):
             palette = {
-                "info": ("#132033", "#2c466b", "#bae6fd"),
-                "success": ("#0f2419", "#1e4631", "#86efac"),
-                "warn": ("#271d0f", "#593e18", "#fcd34d"),
-                "error": ("#2a1216", "#6b232c", "#fca5a5"),
-            }.get(kind, ("#132033", "#2c466b", "#bae6fd"))
-            self.setStyleSheet(f"QFrame#toastBanner {{ background-color: {palette[0]}; border: 1px solid {palette[1]}; border-radius: 7px; }}")
+                "info": ("#141417", "#f5d800", "#f2f2ee"),
+                "success": ("#0c1f14", "#22c55e", "#86efac"),
+                "warn": ("#231b0b", "#f59e0b", "#fde68a"),
+                "error": ("#261012", "#ef4444", "#fca5a5"),
+            }.get(kind, ("#141417", "#f5d800", "#f2f2ee"))
+            self.setStyleSheet(
+                f"QFrame#toastBanner {{ background-color: {palette[0]}; border: 1px solid #292930; "
+                f"border-left: 3px solid {palette[1]}; border-radius: 0px; }}"
+            )
             self.msg_lbl.setStyleSheet(f"color: {palette[2]}; font-weight: 600; font-size: 12px;")
             self.msg_lbl.setText(text)
             self._action_cb = action_cb
@@ -3056,9 +3418,10 @@ def launch_gui(root_path: Path):
         _StorageManagerDialog = StorageManagerDialog
         _QuickJumpDialog = QuickJumpDialog
         _TextMapBrowserDialog = TextMapBrowserDialog
-        def __init__(self, initial_root: Path):
+        def __init__(self, initial_root: Path, *, return_to_launcher_cb=None):
             super().__init__()
-            self.setWindowTitle("OpenZenless — ZZZ Proprietary File Explorer")
+            self._return_to_launcher_cb = return_to_launcher_cb
+            self.setWindowTitle("OpenGacha — Zenless Zone Zero Studio")
             if cfg.LOGO_ICON.is_file():
                 self.setWindowIcon(QIcon(str(cfg.LOGO_ICON)))
             _fit_to_screen(self, 1500, 920)
@@ -3099,12 +3462,16 @@ def launch_gui(root_path: Path):
             self._latest_update_info: dict | None = None
             self._update_sigs = _UpdateCheckSignals(self)
             self._update_sigs.result_ready.connect(self._on_update_check_result, Qt.QueuedConnection)
+            self._pending_patch_diff: dict | None = None
+            self._patch_diff_sigs = _PatchDiffSignals(self)
+            self._patch_diff_sigs.result_ready.connect(self._on_patch_diff_ready, Qt.QueuedConnection)
             self.basic_all_items: list[dict] = []
 
             self.portrait_store = portraits.get_portrait_store()
             self.portrait_store.set_game_root(self.game_root)
             self.portrait_catalog = self.portrait_store.load_cached_catalog()
-            self._pix_cache: dict[tuple[str, int, str], QPixmap] = {}
+            self._pix_cache = BoundedPixmapCache(max_items=256)
+            self.viewer_widget = None
             self._url_tree_items: dict[str, list[QTreeWidgetItem]] = {}
             self._selected_portrait_url: str = ""
             self._closing_app = False
@@ -3160,43 +3527,78 @@ def launch_gui(root_path: Path):
             root_layout.setSpacing(0)
             self.setCentralWidget(root_widget)
 
+            root_layout.addWidget(EndfieldHazardBar(3))
+
             header = QWidget()
             header.setObjectName("headerBanner")
-            header.setFixedHeight(44)
+            header.setFixedHeight(50)
             h_lay = QHBoxLayout(header)
-            h_lay.setContentsMargins(12, 6, 12, 6)
+            h_lay.setContentsMargins(14, 6, 14, 6)
             h_lay.setSpacing(10)
+
+            if callable(self._return_to_launcher_cb):
+                self.btn_games_back = QPushButton("◀ HUB")
+                self.btn_games_back.setObjectName("gamesBackBtn")
+                self.btn_games_back.setToolTip("Return to OpenGacha Main Launcher / Game Selector")
+                self.btn_games_back.clicked.connect(self._return_to_launcher_cb)
+                h_lay.addWidget(self.btn_games_back)
 
             logo_lbl = QLabel()
             if cfg.LOGO_HEADER.is_file():
-                pix = QPixmap(str(cfg.LOGO_HEADER))
+                pix = load_cropped_pixmap(cfg.LOGO_HEADER, max_height=22, trim_transparent=False)
                 if not pix.isNull():
-                    logo_lbl.setPixmap(pix.scaledToHeight(24, Qt.SmoothTransformation))
+                    logo_lbl.setPixmap(pix)
             else:
-                logo_lbl.setText("OpenZenless")
-                logo_lbl.setStyleSheet("font-size: 16px; font-weight: 700; color: #f59e0b;")
+                logo_lbl.setText("OPENGACHA")
+                logo_lbl.setStyleSheet("font-size: 15px; font-weight: 800; color: #f5d800; letter-spacing: 1px;")
             h_lay.addWidget(logo_lbl)
+
+            hdr_sep = QFrame()
+            hdr_sep.setFixedSize(1, 22)
+            hdr_sep.setStyleSheet("background-color:#292930; border:none;")
+            h_lay.addWidget(hdr_sep)
+
+            zzz_chip = QFrame()
+            zzz_chip.setStyleSheet(
+                "QFrame { background-color:#1c1c20; border:1px solid #3f3f48; border-left:2px solid #f5d800; border-radius:0px; }"
+            )
+            zc_lay = QHBoxLayout(zzz_chip)
+            zc_lay.setContentsMargins(5, 3, 8, 3)
+            zc_lay.setSpacing(6)
+            zzz_icon_lbl = QLabel()
+            zzz_icon_pix = game_art.load_game_icon_pixmap(get_registry().get("zzz"), size=20)
+            if not zzz_icon_pix.isNull():
+                zzz_icon_lbl.setPixmap(zzz_icon_pix)
+            zzz_icon_lbl.setStyleSheet("border:none; background:transparent;")
+            zc_lay.addWidget(zzz_icon_lbl)
+            zzz_pill = QLabel("ZENLESS ZONE ZERO")
+            zzz_pill.setStyleSheet(
+                "border:none; background:transparent; color:#f2f2ee; "
+                "font-family:'JetBrains Mono','Consolas',monospace; font-size:9px; font-weight:800; letter-spacing:0.6px;"
+            )
+            zc_lay.addWidget(zzz_pill)
+            h_lay.addWidget(zzz_chip)
 
             mode_tabs = QFrame()
             mode_tabs.setObjectName("modeTabs")
             tab_lay = QHBoxLayout(mode_tabs)
-            tab_lay.setContentsMargins(2, 2, 2, 2)
-            tab_lay.setSpacing(2)
+            tab_lay.setContentsMargins(0, 0, 0, 0)
+            tab_lay.setSpacing(0)
 
-            self.btn_mode_basic = QPushButton("Basic")
+            self.btn_mode_basic = QPushButton("01 BASIC")
             self.btn_mode_basic.setObjectName("modeBtn")
             self.btn_mode_basic.setCheckable(True)
             self.btn_mode_basic.setChecked(True)
             self.btn_mode_basic.clicked.connect(lambda: self._switch_mode(0))
             tab_lay.addWidget(self.btn_mode_basic)
 
-            self.btn_mode_adv = QPushButton("Advanced")
+            self.btn_mode_adv = QPushButton("02 ARCHIVES")
             self.btn_mode_adv.setObjectName("modeBtn")
             self.btn_mode_adv.setCheckable(True)
             self.btn_mode_adv.clicked.connect(lambda: self._switch_mode(1))
             tab_lay.addWidget(self.btn_mode_adv)
 
-            self.btn_mode_viewer = QPushButton("3D Viewer")
+            self.btn_mode_viewer = QPushButton("03 3D STUDIO")
             self.btn_mode_viewer.setObjectName("modeBtn")
             self.btn_mode_viewer.setCheckable(True)
             self.btn_mode_viewer.setToolTip("Interactive 3D GLB + Catalog Viewer for exported Characters & Maps")
@@ -3206,8 +3608,8 @@ def launch_gui(root_path: Path):
             h_lay.addWidget(mode_tabs)
             h_lay.addStretch()
 
-            self.btn_batch_export = QPushButton("Export...")
-            self.btn_batch_export.setObjectName("primaryBtn")
+            self.btn_batch_export = EndfieldActionButton("EXPORT...", variant="primary", chamfer=8)
+            self.btn_batch_export.setMinimumHeight(30)
             self.btn_batch_export.setToolTip("Batch export characters, animations, scenes, fonts, audio, or full game (Ctrl+E)")
             self.btn_batch_export.clicked.connect(self.open_batch_export_dialog)
             h_lay.addWidget(self.btn_batch_export)
@@ -3237,6 +3639,11 @@ def launch_gui(root_path: Path):
             self.act_patch_diff = QAction("Patch Diff / What's New...", self)
             self.act_patch_diff.triggered.connect(self.show_patch_diff_dialog)
             more_menu.addAction(self.act_patch_diff)
+            self.act_auto_patch_diff = QAction("Auto What's New on Game Updates", self)
+            self.act_auto_patch_diff.setCheckable(True)
+            self.act_auto_patch_diff.setChecked(cfg.is_auto_patch_diff_enabled())
+            self.act_auto_patch_diff.toggled.connect(self._toggle_auto_patch_diff)
+            more_menu.addAction(self.act_auto_patch_diff)
             self.act_textmap = QAction("Subtitles && TextMap Browser...", self)
             self.act_textmap.triggered.connect(self.show_textmap_browser)
             more_menu.addAction(self.act_textmap)
@@ -3249,6 +3656,9 @@ def launch_gui(root_path: Path):
             self.act_tools = QAction("Tools && Dependencies...", self)
             self.act_tools.triggered.connect(self.show_version_dialog)
             more_menu.addAction(self.act_tools)
+            self.act_diagnostics = QAction("Diagnostics && Repair...", self)
+            self.act_diagnostics.triggered.connect(self.show_diagnostics_dialog)
+            more_menu.addAction(self.act_diagnostics)
             self.act_output = QAction("Output Folder...", self)
             self.act_output.triggered.connect(self._choose_output_root)
             more_menu.addAction(self.act_output)
@@ -3280,7 +3690,7 @@ def launch_gui(root_path: Path):
             self.act_check_updates = QAction("Check for Updates...", self)
             self.act_check_updates.triggered.connect(self.check_for_updates_manual)
             more_menu.addAction(self.act_check_updates)
-            self.act_about = QAction("About OpenZenless", self)
+            self.act_about = QAction("About OpenGacha", self)
             self.act_about.triggered.connect(self.show_about_dialog)
             more_menu.addAction(self.act_about)
             self.btn_more.setMenu(more_menu)
@@ -3436,7 +3846,9 @@ def launch_gui(root_path: Path):
             splitter.addWidget(self.tabs)
             splitter.setSizes([250, 760, 490])
 
-            self.viewer_page = self._build_viewer_page()
+            # Lazy 3D Viewer placeholder: avoids allocating OpenGL context/shaders/LUT RAM until opened.
+            self.viewer_page = QWidget()
+            self._viewer_placeholder = self.viewer_page
             self.mode_stack.addWidget(self.viewer_page)
 
             self.status = QStatusBar()
@@ -3467,17 +3879,36 @@ def launch_gui(root_path: Path):
             self.header_version_pill = self.status_source_pill
             self.setStatusBar(self.status)
 
+        def _ensure_viewer_widget(self):
+            if self.viewer_widget is not None:
+                return self.viewer_widget
+            vw = self._build_viewer_page()
+            old_ph = getattr(self, "_viewer_placeholder", None)
+            if old_ph is not None and old_ph is not vw:
+                idx_ph = self.mode_stack.indexOf(old_ph)
+                if idx_ph >= 0:
+                    cur = self.mode_stack.currentIndex()
+                    self.mode_stack.removeWidget(old_ph)
+                    self.mode_stack.insertWidget(idx_ph, vw)
+                    if cur == idx_ph:
+                        self.mode_stack.setCurrentIndex(idx_ph)
+                old_ph.deleteLater()
+                self._viewer_placeholder = None
+            self.viewer_page = vw
+            return vw
+
         def _switch_mode(self, idx: int):
             prev_idx = self.mode_stack.currentIndex()
             error_reporting.record_breadcrumb(f"Switch tab -> {('Basic', 'Advanced', '3D Viewer')[idx]}")
-            if prev_idx == 2 and idx != 2 and hasattr(self, "viewer_widget"):
+            if prev_idx == 2 and idx != 2 and self.viewer_widget is not None:
                 self.viewer_widget.unload_scene("left 3D Viewer")
+            if idx == 2:
+                vw = self._ensure_viewer_widget()
+                vw.refresh_catalog()
             self.mode_stack.setCurrentIndex(idx)
             self.btn_mode_basic.setChecked(idx == 0)
             self.btn_mode_adv.setChecked(idx == 1)
             self.btn_mode_viewer.setChecked(idx == 2)
-            if idx == 2:
-                self.viewer_widget.refresh_catalog()
 
         def _focus_search(self):
             idx = self.mode_stack.currentIndex()
@@ -3487,12 +3918,12 @@ def launch_gui(root_path: Path):
             elif idx == 1:
                 self.search_box.setFocus()
                 self.search_box.selectAll()
-            elif idx == 2 and hasattr(self, "viewer_widget") and hasattr(self.viewer_widget, "search_edit"):
+            elif idx == 2 and self.viewer_widget is not None and hasattr(self.viewer_widget, "search_edit"):
                 self.viewer_widget.search_edit.setFocus()
                 self.viewer_widget.search_edit.selectAll()
 
         def _release_viewer_before_heavy_task(self, reason: str = "starting task"):
-            if hasattr(self, "viewer_widget") and self.viewer_widget.has_loaded_scene():
+            if self.viewer_widget is not None and self.viewer_widget.has_loaded_scene():
                 self.viewer_widget.unload_scene(reason)
 
         def _build_viewer_page(self) -> QWidget:
@@ -3511,7 +3942,7 @@ def launch_gui(root_path: Path):
                     lay.setContentsMargins(28, 28, 28, 28)
                     lay.setSpacing(12)
                     title = QLabel("3D Viewer Dependencies Required")
-                    title.setStyleSheet("font-size: 16px; font-weight: 700; color: #f59e0b;")
+                    title.setStyleSheet("font-size: 16px; font-weight: 700; color: #f5d800;")
                     lay.addWidget(title)
                     msg = QLabel(
                         "The native OpenGL 3D Viewer requires `numpy`, `PyOpenGL`, and `pygltflib` "
@@ -3519,7 +3950,7 @@ def launch_gui(root_path: Path):
                         f"Import error: {_VIEWER_IMPORT_ERR}"
                     )
                     msg.setWordWrap(True)
-                    msg.setStyleSheet("color: #cbd5e1;")
+                    msg.setStyleSheet("color: #c9c9d2;")
                     lay.addWidget(msg)
                     self.btn_install = QPushButton("Install 3D Viewer Dependencies (numpy, PyOpenGL, pygltflib)")
                     self.btn_install.setObjectName("primaryBtn")
@@ -3551,20 +3982,35 @@ def launch_gui(root_path: Path):
                             cb(ln.rstrip("\n"))
                         return proc.wait()
 
-                    self._worker = BatchExportWorker(_task)
-                    self._worker.log_line.connect(self.log_box.appendPlainText)
-                    self._worker.finished_rc.connect(lambda rc: (
-                        self.btn_install.setEnabled(True),
+                    def _on_deps_done(rc: int):
+                        self.btn_install.setEnabled(True)
+                        if rc != 0:
+                            _capture_handled_error(
+                                "3D viewer dependency install failed",
+                                f"pip exited with code {rc}",
+                                context="viewer",
+                                details=self.log_box.toPlainText(),
+                            )
                         QMessageBox.information(
                             self, "3D Viewer Dependencies",
-                            "Installed! Restart OpenZenless to enable the Native 3D Viewer."
+                            "Installed! Restart OpenGacha to enable the Native 3D Viewer."
                             if rc == 0 else f"pip exited with code {rc}; see log.",
-                        ),
-                    ))
-                    self._worker.failed.connect(lambda err: (
-                        self.btn_install.setEnabled(True),
-                        self.log_box.appendPlainText(f"[ERROR] {err}"),
-                    ))
+                        )
+
+                    def _on_deps_failed(err: str):
+                        self.btn_install.setEnabled(True)
+                        self.log_box.appendPlainText(f"[ERROR] {err}")
+                        _capture_handled_error(
+                            "3D viewer dependency install failed",
+                            err,
+                            context="viewer",
+                            details=self.log_box.toPlainText(),
+                        )
+
+                    self._worker = BatchExportWorker(_task)
+                    self._worker.log_line.connect(self.log_box.appendPlainText)
+                    self._worker.finished_rc.connect(_on_deps_done)
+                    self._worker.failed.connect(_on_deps_failed)
                     self._worker.start()
 
                 def unload_scene(self, _reason: str = ""):
@@ -3592,7 +4038,8 @@ def launch_gui(root_path: Path):
             cfg.set_final_root(new_root)
             self._refresh_export_dir_ui()
             self._reload_indexes()
-            self.viewer_widget.refresh_catalog()
+            if self.viewer_widget is not None:
+                self.viewer_widget.refresh_catalog()
             self.status.showMessage(f"Output Root set to {cfg.FINAL_ROOT}")
 
         def _refresh_export_dir_ui(self):
@@ -3637,17 +4084,17 @@ def launch_gui(root_path: Path):
             drawer.setObjectName("queueDrawer")
             drawer.setMinimumHeight(140)
             lay = QVBoxLayout(drawer)
-            lay.setContentsMargins(10, 6, 10, 8)
+            lay.setContentsMargins(10, 0, 10, 8)
             lay.setSpacing(6)
+            lay.addWidget(EndfieldHazardBar(2))
 
             bar = QHBoxLayout()
             bar.setSpacing(6)
-            title = QLabel("Task Queue")
-            title.setStyleSheet("font-size: 13px; font-weight: 700; color: #f59e0b;")
+            q_hdr = EndfieldSectionHeader("Q", "TASK QUEUE")
             self.queue_summary_lbl = QLabel("Idle")
-            self.queue_summary_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
-            bar.addWidget(title)
-            bar.addWidget(self.queue_summary_lbl, 1)
+            self.queue_summary_lbl.setStyleSheet("color: #8f8f99; font-size: 10px; font-family: 'JetBrains Mono', Consolas, monospace;")
+            q_hdr.add_right_widget(self.queue_summary_lbl)
+            bar.addWidget(q_hdr, 1)
 
             self.btn_q_pause = QPushButton("Pause")
             self.btn_q_pause.clicked.connect(self._queue_pause_clicked)
@@ -3792,11 +4239,11 @@ def launch_gui(root_path: Path):
             self.queue_table.blockSignals(True)
             self.queue_table.setRowCount(len(snaps))
             status_colors = {
-                "queued": "#94a3b8",
+                "queued": "#8f8f99",
                 "running": "#fbbf24",
                 "done": "#4ade80",
                 "failed": "#fca5a5",
-                "cancelled": "#cbd5e1",
+                "cancelled": "#c9c9d2",
             }
             sel_row = -1
             for row, s in enumerate(snaps):
@@ -3806,7 +4253,7 @@ def launch_gui(root_path: Path):
                     prog = "100%"
                 it0 = QTableWidgetItem(st.upper())
                 it0.setData(Qt.UserRole, s["task_id"])
-                it0.setForeground(QColor(status_colors.get(st, "#e2e8f0")))
+                it0.setForeground(QColor(status_colors.get(st, "#ecece8")))
                 it1 = QTableWidgetItem(s["title"])
                 it2 = QTableWidgetItem(prog)
                 it3 = QTableWidgetItem(Path(s["dest_dir"]).name if s["dest_dir"] else "—")
@@ -3875,7 +4322,8 @@ def launch_gui(root_path: Path):
                     app_version=__version__,
                 )
                 if payload.get("status") == "done":
-                    self.viewer_widget.refresh_catalog()
+                    if self.viewer_widget is not None:
+                        self.viewer_widget.refresh_catalog()
                     self._refresh_version_badge()
                     self._refresh_basic_exported_badges()
                     self._on_basic_item_selected()
@@ -3979,8 +4427,61 @@ def launch_gui(root_path: Path):
 
         def show_patch_diff_dialog(self):
             """Open the Patch Diff / What's New dialog."""
-            dlg = PatchDiffDialog(self)
+            initial = self._pending_patch_diff
+            self._pending_patch_diff = None
+            if hasattr(self, "act_patch_diff"):
+                self.act_patch_diff.setText("Patch Diff / What's New...")
+            dlg = PatchDiffDialog(self, initial_result=initial)
             dlg.exec()
+
+        def _toggle_auto_patch_diff(self, checked: bool):
+            cfg.set_auto_patch_diff(checked)
+
+        def _show_pending_patch_diff(self):
+            if self._closing_app or self._pending_patch_diff is None:
+                return
+            self.show_patch_diff_dialog()
+
+        def _on_patch_diff_ready(self, res: dict):
+            if self._closing_app or not isinstance(res, dict):
+                return
+            if res.get("status") != "update" or not res.get("has_new_assets"):
+                if res.get("status") == "error":
+                    error_reporting.record_breadcrumb(
+                        f"Patch diff check failed: {str(res.get('message') or '')[:160]}"
+                    )
+                return
+            self._pending_patch_diff = res
+            n_mapped = int(res.get("mapped_total") or 0)
+            n_added = int(res.get("added_count") or 0)
+            badge = f" ({n_mapped or n_added})"
+            if hasattr(self, "act_patch_diff"):
+                self.act_patch_diff.setText(f"Patch Diff / What's New...{badge}")
+            if hasattr(self, "status"):
+                self.status.showMessage(
+                    f"Game update detected: {n_mapped} new catalog asset(s)" if n_mapped else "Game update detected: new assets"
+                )
+            if hasattr(self, "toast_banner"):
+                self.toast_banner.show_toast(
+                    f"Game update detected: {n_mapped} new catalog asset(s)" if n_mapped else "Game update detected: new assets",
+                    kind="success",
+                    action_text="See What's New",
+                    action_cb=self._show_pending_patch_diff,
+                    timeout_ms=10000,
+                )
+            if (
+                cfg.is_auto_patch_diff_enabled()
+                and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+                and QApplication.activeModalWidget() is None
+            ):
+                QTimer.singleShot(1400, self._show_pending_patch_diff)
+
+        def show_diagnostics_dialog(self):
+            DiagnosticsDialog(
+                self.game_root,
+                self,
+                open_tools_cb=self.show_version_dialog,
+            ).exec()
 
         def _enqueue_diff_assets(self, items: list[dict]) -> int:
             """Convert mapped Patch Diff entries into export queue tasks and return count queued."""
@@ -4386,17 +4887,31 @@ def launch_gui(root_path: Path):
             page = QSplitter(Qt.Horizontal)
             page.setContentsMargins(8, 8, 8, 8)
 
+            cats_wrap = QWidget()
+            cats_wrap.setMinimumWidth(240)
+            cats_wrap.setMaximumWidth(300)
+            cats_lay = QVBoxLayout(cats_wrap)
+            cats_lay.setContentsMargins(0, 0, 0, 0)
+            cats_lay.setSpacing(6)
+            cats_lay.addWidget(EndfieldSectionHeader("01", "CATEGORIES"))
             self.basic_cats = QListWidget()
-            self.basic_cats.setMinimumWidth(185)
-            self.basic_cats.setMaximumWidth(230)
+            self.basic_cats.setObjectName("categoryNav")
+            self.basic_cats.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            self.basic_cats.setTextElideMode(Qt.ElideMiddle)
             self.basic_cats.setIconSize(QSize(18, 18))
             self.basic_cats.currentRowChanged.connect(self._on_basic_category_changed)
-            page.addWidget(self.basic_cats)
+            cats_lay.addWidget(self.basic_cats, 1)
+            page.addWidget(cats_wrap)
 
             mid = QWidget()
             mid_lay = QVBoxLayout(mid)
-            mid_lay.setContentsMargins(0, 0, 0, 0)
+            mid_lay.setContentsMargins(4, 0, 4, 0)
             mid_lay.setSpacing(6)
+            mid_hdr = EndfieldSectionHeader("02", "ASSET INDEX")
+            self.basic_count_lbl = QLabel("0")
+            self.basic_count_lbl.setObjectName("countPill")
+            mid_hdr.add_right_widget(self.basic_count_lbl)
+            mid_lay.addWidget(mid_hdr)
             top_filter_row = QHBoxLayout()
             top_filter_row.setSpacing(6)
             self.basic_search = QLineEdit()
@@ -4418,10 +4933,6 @@ def launch_gui(root_path: Path):
             self.btn_basic_fav_only.toggled.connect(self._filter_basic_items)
             top_filter_row.addWidget(self.btn_basic_fav_only)
 
-            self.basic_count_lbl = QLabel("0")
-            self.basic_count_lbl.setObjectName("countPill")
-            top_filter_row.addWidget(self.basic_count_lbl)
-
             self.btn_basic_reset = QPushButton("Reset")
             self.btn_basic_reset.setObjectName("viewerBtn")
             self.btn_basic_reset.setToolTip("Clear search text and filter (Esc)")
@@ -4432,7 +4943,7 @@ def launch_gui(root_path: Path):
 
             self.basic_tree = QTreeWidget()
             self.basic_tree.setIconSize(QSize(26, 26))
-            self.basic_tree.setHeaderLabels(["Name / Group", "Count / Status", "Identifier"])
+            self.basic_tree.setHeaderLabels(["NAME // GROUP", "STATUS / COUNT", "IDENTIFIER"])
             self.basic_tree.setAlternatingRowColors(True)
             self.basic_tree.setRootIsDecorated(True)
             self.basic_tree.setUniformRowHeights(True)
@@ -4444,7 +4955,8 @@ def launch_gui(root_path: Path):
             hdr.setSectionResizeMode(0, QHeaderView.Interactive)
             hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
             hdr.setSectionResizeMode(2, QHeaderView.Stretch)
-            self.basic_tree.setColumnWidth(0, 260)
+            self.basic_tree.setColumnWidth(0, 215)
+            self.basic_tree.setTextElideMode(Qt.ElideMiddle)
             self.basic_tree.itemSelectionChanged.connect(self._on_basic_item_selected)
             self.basic_tree.itemClicked.connect(self._on_basic_tree_item_clicked)
             self.basic_tree.itemDoubleClicked.connect(self._on_basic_tree_item_double_clicked)
@@ -4457,28 +4969,41 @@ def launch_gui(root_path: Path):
             d_lay = QVBoxLayout(detail)
             d_lay.setContentsMargins(6, 0, 0, 0)
             d_lay.setSpacing(8)
+            d_lay.addWidget(EndfieldSectionHeader("03", "INSPECTOR", inverted_paper=True))
 
-            self.basic_hero = QFrame()
+            self.basic_hero = EndfieldChamferFrame(
+                chamfer=14,
+                corner_ticks=True,
+                hatched_corner=True,
+                fill_color="#141417",
+                border_color="#292930",
+                accent_color="#3f3f48",
+                left_rail_width=3,
+            )
             self.basic_hero.setObjectName("detailHero")
             hero_lay = QHBoxLayout(self.basic_hero)
-            hero_lay.setContentsMargins(12, 10, 12, 10)
+            hero_lay.setContentsMargins(14, 12, 14, 12)
             hero_lay.setSpacing(12)
 
             self.basic_avatar_lbl = QLabel()
-            self.basic_avatar_lbl.setFixedSize(70, 70)
+            self.basic_avatar_lbl.setFixedSize(72, 72)
             self.basic_avatar_lbl.setAlignment(Qt.AlignCenter)
+            self.basic_avatar_lbl.setStyleSheet(
+                "background-color:#09090b; border:1px solid #3f3f48; border-radius:0px;"
+            )
             hero_lay.addWidget(self.basic_avatar_lbl)
 
             hero_meta = QVBoxLayout()
             hero_meta.setContentsMargins(0, 0, 0, 0)
             hero_meta.setSpacing(3)
             self.basic_title = QLabel("Select an item to inspect")
-            self.basic_title.setStyleSheet("font-size: 15px; font-weight: 700; color: #f8fafc;")
+            self.basic_title.setStyleSheet("font-size: 15px; font-weight: 700; color: #f2f2ee;")
             self.basic_title.setWordWrap(True)
             hero_meta.addWidget(self.basic_title)
 
             self.basic_subtitle = QLabel("")
-            self.basic_subtitle.setStyleSheet("font-size: 11px; color: #94a3b8; font-family: 'JetBrains Mono', Consolas, monospace;")
+            self.basic_subtitle.setStyleSheet("font-size: 10px; color: #8f8f99; font-family: 'JetBrains Mono', Consolas, monospace;")
+            self.basic_subtitle.setWordWrap(True)
             self.basic_subtitle.setMinimumWidth(0)
             self.basic_subtitle.setTextInteractionFlags(Qt.TextSelectableByMouse)
             hero_meta.addWidget(self.basic_subtitle)
@@ -4509,9 +5034,9 @@ def launch_gui(root_path: Path):
                 c_lay.setContentsMargins(9, 6, 9, 6)
                 c_lay.setSpacing(2)
                 k_lbl = QLabel("—")
-                k_lbl.setStyleSheet("font-size: 9px; font-weight: 700; color: #64748b;")
+                k_lbl.setStyleSheet("font-size: 9px; font-weight: 700; color: #7e7e8a;")
                 v_lbl = QLabel("—")
-                v_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #e2e8f0;")
+                v_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #ecece8;")
                 v_lbl.setMinimumWidth(0)
                 c_lay.addWidget(k_lbl)
                 c_lay.addWidget(v_lbl)
@@ -4530,8 +5055,8 @@ def launch_gui(root_path: Path):
             self.btn_basic_view3d = QPushButton("3D Viewer")
             self.btn_basic_view3d.clicked.connect(self._basic_view_in_3d)
             self.btn_basic_view3d.setVisible(False)
-            self.btn_basic_export1 = QPushButton("Queue Export")
-            self.btn_basic_export1.setObjectName("primaryBtn")
+            self.btn_basic_export1 = EndfieldActionButton("QUEUE EXPORT", variant="primary", chamfer=9)
+            self.btn_basic_export1.setMinimumHeight(34)
             self.btn_basic_export1.setToolTip("Queue export immediately to Default Export Folder (Ctrl+Enter)")
             self.btn_basic_export1.clicked.connect(lambda: self._basic_export_primary(prompt_dir=False))
             self.btn_basic_export1.setEnabled(False)
@@ -4606,11 +5131,11 @@ def launch_gui(root_path: Path):
             self.audio_seek_slider.setRange(0, 0)
             self.audio_seek_slider.sliderMoved.connect(self._seek_voice_ms)
             self.audio_time_lbl = QLabel("0:00 / 0:00")
-            self.audio_time_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            self.audio_time_lbl.setStyleSheet("color: #8f8f99; font-size: 11px;")
             ap_seek.addWidget(self.audio_seek_slider, 1)
             ap_seek.addWidget(self.audio_time_lbl)
             vol_lbl = QLabel("Vol")
-            vol_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            vol_lbl.setStyleSheet("color: #8f8f99; font-size: 11px;")
             self.audio_vol_slider = QSlider(Qt.Horizontal)
             self.audio_vol_slider.setRange(0, 100)
             self.audio_vol_slider.setValue(85)
@@ -4621,7 +5146,7 @@ def launch_gui(root_path: Path):
             ap_seek.addWidget(self.audio_vol_slider)
             ap_lay.addLayout(ap_seek)
             self.audio_status_lbl = QLabel("")
-            self.audio_status_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            self.audio_status_lbl.setStyleSheet("color: #8f8f99; font-size: 11px;")
             self.audio_status_lbl.setWordWrap(True)
             ap_lay.addWidget(self.audio_status_lbl)
             d_lay.addWidget(self.audio_preview_frame)
@@ -4632,7 +5157,7 @@ def launch_gui(root_path: Path):
             out_lay.setContentsMargins(8, 5, 8, 5)
             out_lay.setSpacing(6)
             self.basic_out_lbl = QLabel("")
-            self.basic_out_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            self.basic_out_lbl.setStyleSheet("color: #8f8f99; font-size: 11px;")
             self.basic_out_lbl.setMinimumWidth(0)
             self.btn_out_change = QPushButton("Change...")
             self.btn_out_change.setObjectName("viewerBtn")
@@ -4694,7 +5219,7 @@ def launch_gui(root_path: Path):
             d_lay.addWidget(self.basic_more_panel)
 
             page.addWidget(detail)
-            page.setSizes([185, 815, 420])
+            page.setSizes([255, 745, 405])
             page.setStretchFactor(0, 0)
             page.setStretchFactor(1, 3)
             page.setStretchFactor(2, 1)
@@ -4706,12 +5231,12 @@ def launch_gui(root_path: Path):
             kind_key = str(r.get("kind_key") or "")
             out = {
                 "url": "",
-                "accent": CATEGORY_ACCENTS.get(cat, "#94a3b8"),
+                "accent": CATEGORY_ACCENTS.get(cat, "#8f8f99"),
                 "icon_kind": resolve_vector_icon_kind(cat, subkind, kind_key),
                 "rank": "",
-                "rank_color": "#94a3b8",
+                "rank_color": "#8f8f99",
                 "element": "",
-                "element_color": "#94a3b8",
+                "element_color": "#8f8f99",
                 "specialty": "",
                 "base_stats": {},
             }
@@ -4879,10 +5404,10 @@ def launch_gui(root_path: Path):
                 if key is None:
                     it.setFlags(Qt.NoItemFlags)
                     it.setFont(hdr_font)
-                    it.setForeground(QColor("#64748b"))
+                    it.setForeground(QColor("#7e7e8a"))
                 else:
                     ic_kind = resolve_vector_icon_kind(key)
-                    ic_acc = CATEGORY_ACCENTS.get(key, "#94a3b8")
+                    ic_acc = CATEGORY_ACCENTS.get(key, "#8f8f99")
                     ck = ("cat_side", ic_kind, 18, ic_acc)
                     if ck not in self._pix_cache:
                         self._pix_cache[ck] = render_vector_icon_pixmap(ic_kind, 18, accent=ic_acc, badge=False)
@@ -5903,7 +6428,8 @@ def launch_gui(root_path: Path):
                     lbl.setText(str(text))
                     lbl.setStyleSheet(
                         f"background-color: {bg}; color: {fg}; border: 1px solid {fg}; "
-                        "border-radius: 5px; padding: 2px 7px; font-size: 10px; font-weight: 700;"
+                        "border-radius: 0px; padding: 2px 6px; font-size: 9px; font-weight: 800; "
+                        "font-family: 'JetBrains Mono', Consolas, monospace; letter-spacing: 0.4px;"
                     )
                     lbl.setVisible(True)
                 else:
@@ -5926,21 +6452,23 @@ def launch_gui(root_path: Path):
                 if mk not in self._pix_cache:
                     self._pix_cache[mk] = render_vector_icon_pixmap("multi", 70, "#f59e0b", badge=True)
                 self.basic_avatar_lbl.setPixmap(self._pix_cache[mk])
-                self.basic_hero.setStyleSheet("QFrame#detailHero { background-color: #131824; border: 1px solid #f59e0b; border-radius: 10px; }")
+                self.basic_hero.set_accent_color("#f5d800")
+                self.basic_hero.set_border_color("#f5d800")
+                self.basic_hero.set_selected(True)
                 self.basic_title.setText(f"{len(sel_items)} items selected")
                 cats = sorted({str(x.get("cat") or "").upper() for x in sel_items})
                 self.basic_subtitle.setText("  •  ".join(cats))
-                self._set_hero_badges([(f"{len(sel_items)} Selected", "#251d10", "#f59e0b")])
+                self._set_hero_badges([(f"{len(sel_items)} Selected", "#231b0b", "#f59e0b")])
                 self._set_stat_cards([
                     ("Queued Batch", f"{len(sel_items)} items"),
                     ("Categories", ", ".join(cats)),
                     ("Destination", cfg.get_default_export_dir().name or str(cfg.get_default_export_dir())),
                     ("Order", "Sequential FIFO"),
                 ])
-                li = "".join(f"<li><b>{_esc(x.get('name'))}</b> <span style='color:#64748b;'>({_esc(x.get('id'))})</span></li>" for x in sel_items[:25])
-                more = f"<div style='color:#64748b;margin-top:4px;'>... and {len(sel_items) - 25} more</div>" if len(sel_items) > 25 else ""
+                li = "".join(f"<li><b>{_esc(x.get('name'))}</b> <span style='color:#7e7e8a;'>({_esc(x.get('id'))})</span></li>" for x in sel_items[:25])
+                more = f"<div style='color:#7e7e8a;margin-top:4px;'>... and {len(sel_items) - 25} more</div>" if len(sel_items) > 25 else ""
                 self.basic_info.setHtml(
-                    "<div style='color:#cbd5e1;font-size:12px;'>"
+                    "<div style='color:#c9c9d2;font-size:12px;'>"
                     "<p>Click <b>Queue Selected</b> to append all selected items sequentially to the background export queue.</p>"
                     f"<ul style='margin:4px 0 0 16px;padding:0;'>{li}</ul>{more}</div>"
                 )
@@ -5974,16 +6502,18 @@ def launch_gui(root_path: Path):
             r = self._selected_basic_item()
             if not r:
                 self._selected_portrait_url = ""
-                dk = ("vec", "default", 70, "#475569")
+                dk = ("vec", "default", 70, "#5e5e68")
                 if dk not in self._pix_cache:
-                    self._pix_cache[dk] = render_vector_icon_pixmap("default", 70, "#475569", badge=True)
+                    self._pix_cache[dk] = render_vector_icon_pixmap("default", 70, "#5e5e68", badge=True)
                 self.basic_avatar_lbl.setPixmap(self._pix_cache[dk])
-                self.basic_hero.setStyleSheet("QFrame#detailHero { background-color: #131824; border: 1px solid #253047; border-radius: 10px; }")
+                self.basic_hero.set_accent_color("#3f3f48")
+                self.basic_hero.set_border_color("#292930")
+                self.basic_hero.set_selected(False)
                 self.basic_title.setText("Select an item to inspect")
                 self.basic_subtitle.setText("")
                 self._set_hero_badges([])
                 self._set_stat_cards([])
-                self.basic_info.setHtml("<p style='color:#64748b;'>Choose an entry on the left to inspect metadata, export status, and files.</p>")
+                self.basic_info.setHtml("<p style='color:#7e7e8a;'>Choose an entry on the left to inspect metadata, export status, and files.</p>")
                 self.btn_basic_inspect.setEnabled(False)
                 self.btn_basic_view3d.setVisible(False)
                 self.btn_basic_export1.setEnabled(False)
@@ -6044,10 +6574,10 @@ def launch_gui(root_path: Path):
             vis = self._resolve_item_visual(r)
             accent = vis.get("accent") or "#f59e0b"
             c_acc = QColor(accent)
-            border_hex = c_acc.name() if c_acc.isValid() else "#253047"
-            self.basic_hero.setStyleSheet(
-                f"QFrame#detailHero {{ background-color: #131824; border: 1px solid {border_hex}; border-radius: 10px; }}"
-            )
+            border_hex = c_acc.name() if c_acc.isValid() else "#3f3f48"
+            self.basic_hero.set_accent_color(border_hex)
+            self.basic_hero.set_border_color("#292930")
+            self.basic_hero.set_selected(False)
             av_pix, p_url = self._pixmap_for_visual(vis, r["name"], 70)
             self._selected_portrait_url = p_url
             if p_url and self.portrait_store.get_cached_image_path(p_url) is None:
@@ -6063,29 +6593,29 @@ def launch_gui(root_path: Path):
             badges: list[tuple[str, str, str]] = []
             if vis.get("rank"):
                 r_col = vis.get("rank_color") or "#f59e0b"
-                badges.append((f"{vis['rank']}-Rank", "#251d10" if vis["rank"] == "S" else "#201730", r_col))
+                badges.append((f"{vis['rank']}-Rank", "#231b0b" if vis["rank"] == "S" else "#1e1a28", r_col))
             if vis.get("element"):
                 e_col = vis.get("element_color") or "#38bdf8"
-                badges.append((vis["element"], "#132033", e_col))
+                badges.append((vis["element"], "#1c1c20", e_col))
             if vis.get("specialty"):
-                badges.append((vis["specialty"], "#1b2232", "#cbd5e1"))
+                badges.append((vis["specialty"], "#1c1c20", "#c9c9d2"))
             if cat == "characters" and info and len(badges) < 3:
                 k_lbl = catalog.CHAR_KIND_LABELS.get(info["kind"], info["kind"])
                 if k_lbl.lower() not in {b[0].lower() for b in badges}:
-                    badges.append((k_lbl, "#182030", "#e2e8f0"))
+                    badges.append((k_lbl, "#1c1c20", "#ecece8"))
             elif cat == "maps" and info:
-                badges.append((catalog.MAP_CATEGORY_LABELS.get(info["category"], info["category"]), "#132334", "#7dd3fc"))
+                badges.append((catalog.MAP_CATEGORY_LABELS.get(info["category"], info["category"]), "#1a1a1f", "#d4d4dc"))
             elif cat in ("bangboo", "monsters", "npcs", "weapons", "props") and info and not vis.get("specialty"):
                 kind_lbl = {
                     "wengine": "W-Engine",
                     "accessory": "Accessory",
                     "destruction": "Destructible",
                 }.get(str(info.get("kind") or cat).lower(), str(info.get("kind") or cat).title())
-                badges.append((kind_lbl, "#1b2232", "#cbd5e1"))
+                badges.append((kind_lbl, "#1c1c20", "#c9c9d2"))
             elif cat == "vfx":
-                badges.append((str(r.get("kind_key") or "VFX").title(), "#251d30", "#c084fc"))
+                badges.append((str(r.get("kind_key") or "VFX").title(), "#1e1a28", "#c084fc"))
             elif cat in ("media2d", "spine", "audio", "textmap", "fonts"):
-                badges.append((str(r.get("subkind") or cat).replace("_", " ").title(), "#1b2232", "#cbd5e1"))
+                badges.append((str(r.get("subkind") or cat).replace("_", " ").title(), "#1c1c20", "#c9c9d2"))
             self._set_hero_badges(badges)
 
             blocks = r.get("blocks") or []
@@ -6135,7 +6665,7 @@ def launch_gui(root_path: Path):
                     ("Meshes / Blocks", f"{info['mesh_count']} mesh • {len(blocks)} .blk"),
                     ("Animations", f"{info['anim_count']} clips"),
                     ("Local Sources", src_stat),
-                    ("Signature W-Engine", sig_w[1] if sig_w else (f"Family ({len(mem_ids)})" if len(mem_ids) > 1 else (info.get("base") or "Standalone"))),
+                    ("Signature W-Engine" if sig_w else "Variant Group", sig_w[1] if sig_w else (f"Family ({len(mem_ids)})" if len(mem_ids) > 1 else (info.get("base") or "Standalone"))),
                 ]
                 if info.get("base"):
                     extra_rows.append(("Base Variant", info["base"]))
@@ -6416,16 +6946,16 @@ def launch_gui(root_path: Path):
 
             html_parts = [
                 "<style>"
-                "body{color:#cbd5e1;font-size:12px;margin:0;}"
-                ".box{background:#101521;border:1px solid #1f2739;border-radius:6px;padding:8px 10px;margin-bottom:8px;}"
-                ".ok{background:#0f2419;border:1px solid #1e4631;color:#86efac;}"
-                ".warn{background:#271d0f;border:1px solid #593e18;color:#fcd34d;}"
-                ".hdr{color:#94a3b8;font-size:10px;font-weight:700;text-transform:uppercase;margin-bottom:4px;}"
+                "body{color:#c9c9d2;font-size:12px;margin:0;}"
+                ".box{background:#121215;border:1px solid #28282f;border-left:2px solid #3f3f48;border-radius:0px;padding:8px 10px;margin-bottom:8px;}"
+                ".ok{background:#0c1f14;border:1px solid #1f5c39;border-left:2px solid #22c55e;color:#86efac;}"
+                ".warn{background:#231b0b;border:1px solid #6b4e16;border-left:2px solid #f5d800;color:#fde68a;}"
+                ".hdr{color:#8f8f99;font-family:'JetBrains Mono',Consolas,monospace;font-size:10px;font-weight:700;letter-spacing:0.8px;text-transform:uppercase;margin-bottom:5px;}"
                 "table{width:100%;border-collapse:collapse;}"
                 "td{padding:2px 4px;vertical-align:top;}"
-                ".k{color:#64748b;width:115px;font-weight:600;}"
-                ".v{color:#e2e8f0;}"
-                ".mono{font-family:'JetBrains Mono',Consolas,monospace;font-size:11px;color:#93c5fd;}"
+                ".k{color:#7e7e8a;width:115px;font-weight:600;}"
+                ".v{color:#ecece8;}"
+                ".mono{font-family:'JetBrains Mono',Consolas,monospace;font-size:11px;color:#d4d4dc;}"
                 "</style>"
             ]
 
@@ -6465,10 +6995,10 @@ def launch_gui(root_path: Path):
             children = r.get("children") or []
             if children:
                 ch_items = "".join(
-                    f"<li><b>{_esc(c.get('name'))}</b> <span style='color:#64748b;'>({_esc(c.get('status'))})</span></li>"
+                    f"<li><b>{_esc(c.get('name'))}</b> <span style='color:#7e7e8a;'>({_esc(c.get('status'))})</span></li>"
                     for c in children[:18]
                 )
-                more = f"<div style='color:#64748b;margin-top:3px;'>... and {len(children) - 18} more</div>" if len(children) > 18 else ""
+                more = f"<div style='color:#7e7e8a;margin-top:3px;'>... and {len(children) - 18} more</div>" if len(children) > 18 else ""
                 lbl = "Subgroup Items" if is_folder else "Skins / Variants / Companions"
                 html_parts.append(
                     f"<div class='box'><div class='hdr'>{lbl} ({len(children)})</div>"
@@ -6499,7 +7029,7 @@ def launch_gui(root_path: Path):
 
             if blocks:
                 blk_preview = ", ".join(_esc(b) for b in blocks[:24])
-                tail = f" <span style='color:#64748b;'>(+{len(blocks) - 24} more)</span>" if len(blocks) > 24 else ""
+                tail = f" <span style='color:#7e7e8a;'>(+{len(blocks) - 24} more)</span>" if len(blocks) > 24 else ""
                 html_parts.append(
                     f"<div class='box'><div class='hdr'>Container Blocks ({len(blocks)})</div>"
                     f"<div class='mono'>{blk_preview}{tail}</div></div>"
@@ -6617,7 +7147,8 @@ def launch_gui(root_path: Path):
             if w.isRunning():
                 cancel_active_exports()
                 _retire_thread(w, wait_ms=3000)
-            self.viewer_widget.refresh_catalog()
+            if self.viewer_widget is not None:
+                self.viewer_widget.refresh_catalog()
             self._refresh_version_badge()
             self._on_basic_item_selected()
             return int(done_rc[0])
@@ -6641,7 +7172,7 @@ def launch_gui(root_path: Path):
                 bundle_p = self._find_exported_sidecar("vfx", r["id"])
                 if bundle_p is not None and bundle_p.is_file():
                     self._switch_mode(2)
-                    self.viewer_widget.load_vfx_preview(bundle_p)
+                    self._ensure_viewer_widget().load_vfx_preview(bundle_p)
                     return
                 out_dir = cfg.FINAL_ROOT
 
@@ -6651,7 +7182,7 @@ def launch_gui(root_path: Path):
                     bp = self._find_exported_sidecar("vfx", item_id)
                     if bp is not None and bp.is_file():
                         self._switch_mode(2)
-                        self.viewer_widget.load_vfx_preview(bp)
+                        self._ensure_viewer_widget().load_vfx_preview(bp)
                     else:
                         QMessageBox.information(self, "3D Viewer", f"Could not export VFX {item_id}.")
 
@@ -6673,7 +7204,7 @@ def launch_gui(root_path: Path):
             glb_p = catalog.find_exported_glb(r["id"], cfg.get_export_search_roots())
             if glb_p is not None and glb_p.is_file():
                 self._switch_mode(2)
-                self.viewer_widget.load_model(glb_p)
+                self._ensure_viewer_widget().load_model(glb_p)
                 return
 
             out_dir = cfg.get_default_export_dir()
@@ -6691,7 +7222,7 @@ def launch_gui(root_path: Path):
                 gp = catalog.find_exported_glb(item_id, cfg.get_export_search_roots())
                 if gp is not None and gp.is_file():
                     self._switch_mode(2)
-                    self.viewer_widget.load_model(gp)
+                    self._ensure_viewer_widget().load_model(gp)
                 else:
                     QMessageBox.information(
                         self, "3D Viewer",
@@ -7019,9 +7550,9 @@ def launch_gui(root_path: Path):
                 if viewer_file is not None and viewer_file.is_file():
                     self._switch_mode(2)
                     if r.get("cat") == "vfx":
-                        self.viewer_widget.load_vfx_preview(viewer_file)
+                        self._ensure_viewer_widget().load_vfx_preview(viewer_file)
                     else:
-                        self.viewer_widget.load_model(viewer_file)
+                        self._ensure_viewer_widget().load_model(viewer_file)
                     return True
                 if export_dir is not None and export_dir.exists():
                     self._open_path_in_os(export_dir)
@@ -7350,7 +7881,7 @@ def launch_gui(root_path: Path):
 
         def show_quick_guide_dialog(self):
             dlg = QDialog(self)
-            dlg.setWindowTitle("OpenZenless — Quick Guide")
+            dlg.setWindowTitle("OpenGacha — Quick Guide")
             _fit_to_screen(dlg, 720, 600)
             lay = QVBoxLayout(dlg)
             lay.setContentsMargins(16, 14, 16, 14)
@@ -7358,10 +7889,10 @@ def launch_gui(root_path: Path):
 
             hdr = QHBoxLayout()
             hdr.setSpacing(8)
-            title = QLabel("OpenZenless Quick Guide")
-            title.setStyleSheet("font-size: 16px; font-weight: 700; color: #f59e0b;")
+            title = QLabel("OpenGacha Quick Guide")
+            title.setStyleSheet("font-size: 16px; font-weight: 700; color: #f5d800;")
             ver_lbl = QLabel(f"v{__version__}")
-            ver_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
+            ver_lbl.setStyleSheet("color: #7e7e8a; font-size: 11px; font-weight: 600;")
             hdr.addWidget(title)
             hdr.addStretch()
             hdr.addWidget(ver_lbl)
@@ -7371,15 +7902,15 @@ def launch_gui(root_path: Path):
             view.setOpenExternalLinks(True)
             view.setHtml(
                 "<style>"
-                "body{color:#cbd5e1;font-size:12px;margin:0;}"
-                ".card{background-color:#111622;margin-bottom:8px;}"
-                ".st{color:#f8fafc;font-size:13px;font-weight:700;margin-bottom:4px;}"
+                "body{color:#c9c9d2;font-size:12px;margin:0;}"
+                ".card{background-color:#141417;margin-bottom:8px;}"
+                ".st{color:#f2f2ee;font-size:13px;font-weight:700;margin-bottom:4px;}"
                 ".n{color:#f59e0b;font-weight:800;}"
-                "code{background-color:#1c2334;color:#fde68a;font-family:'JetBrains Mono',Consolas,monospace;font-size:11px;padding:1px 4px;}"
+                "code{background-color:#1c1c20;color:#fde68a;font-family:'JetBrains Mono',Consolas,monospace;font-size:11px;padding:1px 4px;}"
                 "ul{margin:4px 0 0 18px;padding:0;}"
                 "li{margin-bottom:3px;}"
                 "table.keys{width:100%;border-collapse:collapse;margin-top:4px;}"
-                "table.keys td{padding:3px 6px;border-bottom:1px solid #1c2436;}"
+                "table.keys td{padding:3px 6px;border-bottom:1px solid #292930;}"
                 "</style>"
                 "<table width='100%' cellspacing='0' cellpadding='10' class='card'><tr><td>"
                 "<div class='st'><span class='n'>1. </span>Pick a Game Source</div>"
@@ -7469,12 +8000,16 @@ def launch_gui(root_path: Path):
             if self._closing_app or self._err_dialog_open:
                 return
             if report.get("auto_submitted") and hasattr(self, "toast_banner"):
+                summary = str(report.get("message") or report.get("title") or "Unexpected error").strip()
+                summary = summary.splitlines()[0] if summary else "Unexpected error"
+                if len(summary) > 140:
+                    summary = summary[:137] + "..."
                 self.toast_banner.show_toast(
-                    "Unexpected error captured & sent automatically (telemetry opted-in).",
+                    f"Error captured & sent automatically: {summary}",
                     kind="warn",
                     action_text="View Crash Logs",
                     action_cb=self.show_crash_reports_dialog,
-                    timeout_ms=6500,
+                    timeout_ms=8000,
                 )
                 return
             if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen" and not getattr(self, "_allow_offscreen_err_dlg", False):
@@ -7505,6 +8040,11 @@ def launch_gui(root_path: Path):
                 current_version=__version__,
                 force=False,
             )
+            if cfg.is_auto_patch_diff_enabled() and cfg.is_valid_game_root(self.game_root):
+                diff.check_for_patch_diff_async(
+                    lambda res: self._patch_diff_sigs.result_ready.emit(res),
+                    game_root=self.game_root,
+                )
 
         def check_for_updates_manual(self):
             if hasattr(self, "status"):
@@ -7679,7 +8219,7 @@ def launch_gui(root_path: Path):
             v = cfg.collect_game_version(self.game_root)
             QMessageBox.about(
                 self,
-                "About OpenZenless",
+                "About OpenGacha",
                 (
                     f"<h3>OpenZenless v{__version__}</h3>"
                     "<p>Native cross-platform Zenless Zone Zero asset explorer, extractor, and 3D viewer.</p>"
@@ -7963,7 +8503,7 @@ def launch_gui(root_path: Path):
                 if r.get("is_dir"):
                     it_name.setForeground(QColor("#fbbf24"))
                 elif r["type"].startswith("ZZZ BLK"):
-                    it_name.setForeground(QColor("#60a5fa"))
+                    it_name.setForeground(QColor("#f5d800"))
                 elif r["type"].startswith("Wwise"):
                     it_name.setForeground(QColor("#34d399"))
                 it_type = QTableWidgetItem(r["type"])
@@ -8257,7 +8797,7 @@ def launch_gui(root_path: Path):
                 reply = QMessageBox.question(
                     self,
                     "Exports in Progress",
-                    f"{counts['active']} queued/running export task(s) are still active.\n\nCancel active tasks and exit OpenZenless?",
+                    f"{counts['active']} queued/running export task(s) are still active.\n\nCancel active tasks and exit OpenGacha?",
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.No,
                 )
@@ -8271,7 +8811,7 @@ def launch_gui(root_path: Path):
                 self.task_queue.shutdown(wait_timeout=3.0)
             for w in list(self.workers):
                 _retire_thread(w, wait_ms=2500)
-            if hasattr(self, "viewer_widget"):
+            if self.viewer_widget is not None:
                 self.viewer_widget.shutdown()
             super().closeEvent(event)
 
@@ -8302,36 +8842,7 @@ def launch_gui(root_path: Path):
     fmt.setSamples(0 if safe_gl else 4)
     fmt.setSwapInterval(1)
     QSurfaceFormat.setDefaultFormat(fmt)
-    if cfg.is_windows():
-        try:
-            import ctypes
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("OpenZenless.App")
-        except Exception:
-            pass
-    app = QApplication(sys.argv)
-    app.setApplicationName("OpenZenless")
-    app.setDesktopFileName("OpenZenless")
-    if cfg.LOGO_ICON.is_file():
-        app.setWindowIcon(QIcon(str(cfg.LOGO_ICON)))
-    app.setStyleSheet(DARK_QSS)
-
-    active_win: list[BlkExplorerWindow | None] = [None]
-    app_closing = [False]
-    err_sigs = _ErrorReportSignals(app)
-
-    def _dispatch_error_report(rep: dict):
-        if app_closing[0]:
-            return
-        w_ref = active_win[0]
-        if w_ref is not None:
-            w_ref._present_error_report(rep)
-        elif os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
-            ErrorReportDialog(rep).exec()
-
-    err_sigs.report_ready.connect(_dispatch_error_report, Qt.QueuedConnection)
-    error_reporting.install_global_error_hooks(on_report=err_sigs.report_ready.emit, include_qt=True)
-
-    try:
+    def _build_explorer_window(root_path: Path, *, return_to_launcher_cb=None) -> BlkExplorerWindow:
         should_index = True
         if not cfg.has_saved_game_root() or not cfg.is_valid_game_root(root_path):
             dlg = GameRootDialog(root_path)
@@ -8341,31 +8852,92 @@ def launch_gui(root_path: Path):
                 should_index = False
         if should_index and not has_asset_map(root_path) and cfg.is_valid_game_root(root_path):
             AssetMapDialog(root_path).exec()
-        win = BlkExplorerWindow(root_path)
-        active_win[0] = win
-        win.show()
-        win.raise_()
-        win.activateWindow()
-        rc = app.exec()
-    except Exception as exc:
-        import traceback
+        return BlkExplorerWindow(root_path, return_to_launcher_cb=return_to_launcher_cb)
 
-        tb = traceback.format_exc()
-        log_env = os.environ.get("OPENZENLESS_LAUNCH_LOG", "").strip()
-        log_p = Path(log_env) if log_env else (cfg.DATA_DIR / "launch.log")
+    def _run_standalone(app, root_path: Path):
+        active_win: list[BlkExplorerWindow | None] = [None]
+        app_closing = [False]
+        err_sigs = _ErrorReportSignals(app)
+
+        def _dispatch_error_report(rep: dict):
+            if app_closing[0]:
+                return
+            w_ref = active_win[0]
+            if w_ref is not None:
+                w_ref._present_error_report(rep)
+            elif os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                ErrorReportDialog(rep).exec()
+
+        err_sigs.report_ready.connect(_dispatch_error_report, Qt.QueuedConnection)
+        error_reporting.install_global_error_hooks(on_report=err_sigs.report_ready.emit, include_qt=True)
+
         try:
-            log_p.parent.mkdir(parents=True, exist_ok=True)
-            with log_p.open("a", encoding="utf-8", errors="replace") as fh:
-                fh.write(f"\n[run_gui fatal] {exc}\n{tb}\n")
+            win = _build_explorer_window(root_path)
+            active_win[0] = win
+            win.show()
+            win.raise_()
+            win.activateWindow()
+            rc = app.exec()
+        except Exception as exc:
+            import traceback
+
+            tb = traceback.format_exc()
+            log_p = cfg.env_path_any("OPENGACHA_LAUNCH_LOG", "OPENZENLESS_LAUNCH_LOG") or (cfg.DATA_DIR / "launch.log")
+            try:
+                log_p.parent.mkdir(parents=True, exist_ok=True)
+                with log_p.open("a", encoding="utf-8", errors="replace") as fh:
+                    fh.write(f"\n[run_gui fatal] {exc}\n{tb}\n")
+            except Exception:
+                pass
+            rep = error_reporting.report_handled_error(
+                exc_info=exc,
+                title="OpenGacha startup failed",
+                message=str(exc),
+                context="startup",
+                details=tb,
+                wait_for_telemetry=True,
+            )
+            rep_note = f"\nCrash report: {rep.get('md_path')}" if rep.get("md_path") else ""
+            if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                QMessageBox.critical(None, "OpenGacha Startup Error", f"Failed to start OpenGacha:\n{exc}\n\nLog: {log_p}{rep_note}")
+            sys.exit(1)
+        app_closing[0] = True
+        win._closing_app = True
+        for th in list(_detached_threads):
+            if th.isRunning():
+                th.wait(5000)
+        sys.exit(rc)
+
+    if os.environ.get("_OG_BUILD_ONLY") == "1":
+        return _build_explorer_window, BlkExplorerWindow
+
+    if cfg.is_windows():
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("OpenGacha.App")
         except Exception:
             pass
-        if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
-            QMessageBox.critical(None, "OpenZenless Startup Error", f"Failed to start OpenZenless:\n{exc}\n\nLog: {log_p}")
-        sys.exit(1)
-    app_closing[0] = True
-    win._closing_app = True
-    for th in list(_detached_threads):
-        if th.isRunning():
-            th.wait(5000)
-    sys.exit(rc)
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName("OpenGacha")
+    app.setDesktopFileName("OpenGacha")
+    if cfg.LOGO_ICON.is_file():
+        app.setWindowIcon(QIcon(str(cfg.LOGO_ICON)))
+    configure_low_ram_qt(app)
+    app.setStyleSheet(DARK_QSS)
+    _run_standalone(app, root_path)
 
+
+def open_zzz_explorer(app, root_path: Path, *, return_to_launcher_cb=None):
+    """Build, show, and return the ZZZ `BlkExplorerWindow` inside an existing `QApplication`."""
+    os.environ["_OG_BUILD_ONLY"] = "1"
+    try:
+        build_fn, _cls = launch_gui(root_path)
+    finally:
+        os.environ.pop("_OG_BUILD_ONLY", None)
+    configure_low_ram_qt(app)
+    app.setStyleSheet(ENDFIELD_QSS)
+    win = build_fn(root_path, return_to_launcher_cb=return_to_launcher_cb)
+    win.show()
+    win.raise_()
+    win.activateWindow()
+    return win

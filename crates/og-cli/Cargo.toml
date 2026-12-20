@@ -1,0 +1,17 @@
+[package]
+name = "og-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OpenGacha native multi-game Rust engine CLI (Phase 4)"
+
+[[bin]]
+name = "opengacha-rs"
+path = "src/main.rs"
+
+[dependencies]
+og-core = { path = "../og-core" }
+rayon = "1"
+regex = "1"
+serde_json = "1"

@@ -203,7 +203,7 @@ def send_export_telemetry(
         "status": str(status or "done")[:24],
         "duration_ms": max(0, int(duration_ms or 0)),
         "item_count": max(1, int(item_count or 1)),
-        "error_code": str(error_code or "")[:120],
+        "error_code": str(error_code or "")[:500],
     }
     return _post_telemetry_json("/telemetry/export", payload, ver=ver, endpoint=endpoint, timeout=timeout)
 
@@ -233,8 +233,8 @@ def send_crash_telemetry(
         "fingerprint": str(report.get("fingerprint") or "")[:32],
         "context": str(report.get("context") or "runtime")[:48],
         "title": str(report.get("title") or "Unexpected Error")[:180],
-        "message": str(report.get("message") or "")[:500],
-        "traceback": str(report.get("traceback") or "")[:6000],
+        "message": str(report.get("message") or "")[:2000],
+        "traceback": str(report.get("traceback") or "")[:12000],
         "breadcrumbs": bcs,
     }
     return _post_telemetry_json("/telemetry/crash", payload, ver=ver, endpoint=endpoint, timeout=timeout)

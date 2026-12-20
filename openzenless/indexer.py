@@ -3639,7 +3639,7 @@ def build_asset_map(
         use_cli_assetmap
         and (cancel_event is None or not cancel_event.is_set())
         and blk_files
-        and cfg.can_run_cli()
+        and (rust_bridge.is_rust_accelerator_available() or cfg.can_run_cli())
         and (
             force_full
             or bool(delta_blks)
@@ -3673,73 +3673,92 @@ def build_asset_map(
                 if (len(scan_blks) < len(blk_files) and unchanged_rels)
                 else f"{len(scan_blks)} .blk files"
             )
-            _prog(35, f"Indexing {mode_tag} across {workers} AnimeStudio worker(s)...")
-            shard_lists: list[Path] = []
-            shard_jsonls: list[Path] = []
-            for wi in range(workers):
-                sblks = scan_blks[wi::workers]
-                sl = map_dir / f"_oz_shard_{wi}.blklist"
-                sj = map_dir / f"_oz_shard_{wi}.jsonl"
-                sl.write_text(
-                    "\n".join(cfg.to_cli_path(p) for p in sblks) + "\n",
-                    encoding="utf-8",
+            rust_jsonl = map_dir / "_oz_rust_index.jsonl"
+            rust_ok = False
+            if rust_bridge.is_rust_accelerator_available():
+                _prog(35, f"Indexing {mode_tag} natively via opengacha-rs...")
+                rust_ok = rust_bridge.dump_oz_index_fast(
+                    scan_blks,
+                    rust_jsonl,
+                    base_dir=common_base,
+                    game="zzz",
+                    log_cb=log_cb,
                 )
-                shard_lists.append(sl)
-                shard_jsonls.append(sj)
+            if rust_ok:
+                shard_lists: list[Path] = []
+                shard_jsonls: list[Path] = [rust_jsonl]
+            elif cfg.can_run_cli():
+                _prog(35, f"Indexing {mode_tag} across {workers} AnimeStudio worker(s)...")
+                shard_lists = []
+                shard_jsonls = []
+                for wi in range(workers):
+                    sblks = scan_blks[wi::workers]
+                    sl = map_dir / f"_oz_shard_{wi}.blklist"
+                    sj = map_dir / f"_oz_shard_{wi}.jsonl"
+                    sl.write_text(
+                        "\n".join(cfg.to_cli_path(p) for p in sblks) + "\n",
+                        encoding="utf-8",
+                    )
+                    shard_lists.append(sl)
+                    shard_jsonls.append(sj)
 
-            done_counts = [0] * workers
-            done_lock = threading.Lock()
-            oz_re = re.compile(r"\[OzIndex\]\s+(\d+)/(\d+)")
-            procs: list[subprocess.Popen] = []
+                done_counts = [0] * workers
+                done_lock = threading.Lock()
+                oz_re = re.compile(r"\[OzIndex\]\s+(\d+)/(\d+)")
+                procs: list[subprocess.Popen] = []
 
-            def _run_shard(wi: int):
-                env = cfg.build_cli_env({
-                    "AS_DUMP_OZ_INDEX": cfg.to_cli_path(shard_jsonls[wi]),
-                    "AS_OZ_INDEX_BASE_DIR": cfg.to_cli_path(common_base),
-                })
-                cmd = cfg.build_cli_cmd([
-                    cfg.to_cli_path(shard_lists[wi]),
-                    cfg.to_cli_path(map_dir),
-                    "--game", "ZZZ",
-                ])
-                proc = subprocess.Popen(
-                    cmd, cwd=str(cfg.CLI_DIR), env=env,
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1,
-                    **cfg.subprocess_no_window_kwargs(),
-                )
-                with done_lock:
-                    procs.append(proc)
-                assert proc.stdout is not None
-                for line in proc.stdout:
-                    if cancel_event is not None and cancel_event.is_set():
-                        with done_lock:
-                            for p in procs:
-                                try:
-                                    p.terminate()
-                                except Exception:
-                                    pass
-                        break
-                    sline = line.rstrip("\n")
-                    m = oz_re.search(sline)
-                    if m:
-                        cur = int(m.group(1))
-                        with done_lock:
-                            done_counts[wi] = cur
-                            tot_done = sum(done_counts)
-                        pct = 35 + int(50 * tot_done / max(1, len(scan_blks)))
-                        _prog(pct, f"AnimeStudio Index [{tot_done}/{len(scan_blks)}]")
-                    elif "[Error]" in sline or "[Warning]" in sline:
-                        _emit(log_cb, sline)
-                proc.wait()
+                def _run_shard(wi: int):
+                    env = cfg.build_cli_env({
+                        "AS_DUMP_OZ_INDEX": cfg.to_cli_path(shard_jsonls[wi]),
+                        "AS_OZ_INDEX_BASE_DIR": cfg.to_cli_path(common_base),
+                    })
+                    cmd = cfg.build_cli_cmd([
+                        cfg.to_cli_path(shard_lists[wi]),
+                        cfg.to_cli_path(map_dir),
+                        "--game", "ZZZ",
+                    ])
+                    proc = subprocess.Popen(
+                        cmd, cwd=str(cfg.CLI_DIR), env=env,
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1,
+                        **cfg.subprocess_no_window_kwargs(),
+                    )
+                    with done_lock:
+                        procs.append(proc)
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
+                        if cancel_event is not None and cancel_event.is_set():
+                            with done_lock:
+                                for p in procs:
+                                    try:
+                                        p.terminate()
+                                    except Exception:
+                                        pass
+                            break
+                        sline = line.rstrip("\n")
+                        m = oz_re.search(sline)
+                        if m:
+                            cur = int(m.group(1))
+                            with done_lock:
+                                done_counts[wi] = cur
+                                tot_done = sum(done_counts)
+                            pct = 35 + int(50 * tot_done / max(1, len(scan_blks)))
+                            _prog(pct, f"AnimeStudio Index [{tot_done}/{len(scan_blks)}]")
+                        elif "[Error]" in sline or "[Warning]" in sline:
+                            _emit(log_cb, sline)
+                    proc.wait()
 
-            threads = [threading.Thread(target=_run_shard, args=(wi,), daemon=True) for wi in range(workers)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
+                threads = [threading.Thread(target=_run_shard, args=(wi,), daemon=True) for wi in range(workers)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+            else:
+                shard_lists = []
+                shard_jsonls = []
+                _emit(log_cb, "[WARN] Neither opengacha-rs nor AnimeStudio.CLI is available for indexing.")
 
             try:
-                if cancel_event is None or not cancel_event.is_set():
+                if shard_jsonls and (cancel_event is None or not cancel_event.is_set()):
                     _prog(86, "Merging incremental cache & building OZ v5 indexes + Maps/ZZZ.bin...")
                     _merge_incremental_records(
                         records_cache_file,
@@ -3998,20 +4017,38 @@ def sync_ondemand_blks_index(
             return True
         return False
 
-    if not cfg.can_run_cli():
+    has_rust = rust_bridge.is_rust_accelerator_available()
+    if not has_rust and not cfg.can_run_cli():
         return False
 
     _emit(log_cb, f"[Index] Scanning {len(delta_blks)} newly available .blk container(s) -> Maps/ZZZ.bin...")
-    workers = 1 if len(delta_blks) < 8 else min(cfg.adaptive_worker_count("index", max_workers=6), len(delta_blks))
-    shard_lists: list[Path] = []
-    shard_jsonls: list[Path] = []
-    for wi in range(workers):
-        sblks = delta_blks[wi::workers]
-        sl = ws_dir / f"_ondemand_shard_{wi}.blklist"
-        sj = ws_dir / f"_ondemand_shard_{wi}.jsonl"
-        sl.write_text("\n".join(cfg.to_cli_path(p) for p in sblks) + "\n", encoding="utf-8")
-        shard_lists.append(sl)
-        shard_jsonls.append(sj)
+    rust_jsonl = ws_dir / "_ondemand_rust.jsonl"
+    rust_ok = False
+    if has_rust:
+        rust_ok = rust_bridge.dump_oz_index_fast(
+            delta_blks,
+            rust_jsonl,
+            base_dir=common_base,
+            game="zzz",
+            log_cb=log_cb,
+        )
+    if rust_ok:
+        workers = 1
+        shard_lists: list[Path] = []
+        shard_jsonls: list[Path] = [rust_jsonl]
+    elif cfg.can_run_cli():
+        workers = 1 if len(delta_blks) < 8 else min(cfg.adaptive_worker_count("index", max_workers=6), len(delta_blks))
+        shard_lists = []
+        shard_jsonls = []
+        for wi in range(workers):
+            sblks = delta_blks[wi::workers]
+            sl = ws_dir / f"_ondemand_shard_{wi}.blklist"
+            sj = ws_dir / f"_ondemand_shard_{wi}.jsonl"
+            sl.write_text("\n".join(cfg.to_cli_path(p) for p in sblks) + "\n", encoding="utf-8")
+            shard_lists.append(sl)
+            shard_jsonls.append(sj)
+    else:
+        return False
 
     def _run_shard(wi: int):
         env = cfg.build_cli_env({
@@ -4036,11 +4073,12 @@ def sync_ondemand_blks_index(
         return proc.returncode
 
     try:
-        if workers == 1:
-            _run_shard(0)
-        else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                list(pool.map(_run_shard, range(workers)))
+        if not rust_ok:
+            if workers == 1:
+                _run_shard(0)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    list(pool.map(_run_shard, range(workers)))
 
         _merge_incremental_records(
             records_file,

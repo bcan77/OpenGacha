@@ -1,0 +1,10 @@
+[package]
+name = "og-acl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Statically linked HoYo-patched ACL v2 animation decompression bridge for OpenGacha"
+
+[build-dependencies]
+cc = "1"

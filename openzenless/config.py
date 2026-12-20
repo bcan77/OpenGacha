@@ -1,4 +1,4 @@
-"""Configuration, path detection, and build/version inspection for OpenZenless."""
+"""Configuration, path detection, and build/version inspection for OpenGacha."""
 from __future__ import annotations
 
 import ctypes
@@ -27,48 +27,141 @@ def is_linux() -> bool:
     return sys.platform.startswith("linux")
 
 
+def env_text(name: str, default: str = "") -> str:
+    """Return a stripped environment variable value, treating blank values as unset."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip()
+
+
+def env_path(name: str, default: str | Path | None = None) -> Path | None:
+    """Parse an environment path, tolerating surrounding quotes and env/home tokens."""
+    raw = env_text(name)
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        raw = raw[1:-1].strip()
+    if not raw:
+        return Path(default) if default not in (None, "") else None
+    try:
+        expanded = os.path.expanduser(os.path.expandvars(raw))
+        return Path(expanded)
+    except Exception:
+        return Path(raw)
+
+
+def env_text_any(*names: str, default: str = "") -> str:
+    """Return the first non-blank stripped environment variable from `names`."""
+    for name in names:
+        val = env_text(name)
+        if val:
+            return val
+    return default
+
+
+def env_path_any(*names: str, default: str | Path | None = None) -> Path | None:
+    """Return the first set parsed environment path from `names`."""
+    for name in names:
+        val = env_path(name)
+        if val is not None:
+            return val
+    return Path(default) if default not in (None, "") else None
+
+
 def _resolve_config_dir() -> Path:
-    legacy = Path.home() / ".config" / "openzenless"
+    legacy_home = Path.home() / ".config" / "openzenless"
+    new_home = Path.home() / ".config" / "opengacha"
     if is_windows():
-        if legacy.exists():
-            return legacy
-        appdata = os.environ.get("APPDATA")
-        if appdata:
-            return Path(appdata) / "OpenZenless"
-        return Path.home() / "AppData" / "Roaming" / "OpenZenless"
+        appdata = env_path("APPDATA")
+        base = appdata if appdata else (Path.home() / "AppData" / "Roaming")
+        new_dir = base / "OpenGacha"
+        legacy_dir = base / "OpenZenless"
+        if new_dir.exists():
+            return new_dir
+        if legacy_dir.exists():
+            return legacy_dir
+        if legacy_home.exists():
+            return legacy_home
+        return new_dir
     if is_macos():
-        if legacy.exists():
-            return legacy
-        return Path.home() / "Library" / "Application Support" / "OpenZenless"
-    xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
-    return (Path(xdg_cfg) / "openzenless") if xdg_cfg else legacy
+        base = Path.home() / "Library" / "Application Support"
+        new_dir = base / "OpenGacha"
+        legacy_dir = base / "OpenZenless"
+        if new_dir.exists():
+            return new_dir
+        if legacy_dir.exists():
+            return legacy_dir
+        if legacy_home.exists():
+            return legacy_home
+        return new_dir
+    xdg_cfg = env_path("XDG_CONFIG_HOME")
+    if xdg_cfg:
+        new_xdg = xdg_cfg / "opengacha"
+        legacy_xdg = xdg_cfg / "openzenless"
+        if new_xdg.exists():
+            return new_xdg
+        if legacy_xdg.exists():
+            return legacy_xdg
+        return new_xdg
+    if new_home.exists():
+        return new_home
+    if legacy_home.exists():
+        return legacy_home
+    return new_home
 
 
 def _resolve_data_dir() -> Path:
-    legacy = Path.home() / ".local" / "share" / "openzenless"
+    legacy_home = Path.home() / ".local" / "share" / "openzenless"
+    new_home = Path.home() / ".local" / "share" / "opengacha"
     if is_windows():
-        if legacy.exists():
-            return legacy
-        local = os.environ.get("LOCALAPPDATA")
-        if local:
-            return Path(local) / "OpenZenless"
-        return Path.home() / "AppData" / "Local" / "OpenZenless"
+        local = env_path("LOCALAPPDATA")
+        base = local if local else (Path.home() / "AppData" / "Local")
+        new_dir = base / "OpenGacha"
+        legacy_dir = base / "OpenZenless"
+        if new_dir.exists():
+            return new_dir
+        if legacy_dir.exists():
+            return legacy_dir
+        if legacy_home.exists():
+            return legacy_home
+        return new_dir
     if is_macos():
-        if legacy.exists():
-            return legacy
-        return Path.home() / "Library" / "Application Support" / "OpenZenless"
-    xdg_data = os.environ.get("XDG_DATA_HOME")
-    return (Path(xdg_data) / "openzenless") if xdg_data else legacy
+        base = Path.home() / "Library" / "Application Support"
+        new_dir = base / "OpenGacha"
+        legacy_dir = base / "OpenZenless"
+        if new_dir.exists():
+            return new_dir
+        if legacy_dir.exists():
+            return legacy_dir
+        if legacy_home.exists():
+            return legacy_home
+        return new_dir
+    xdg_data = env_path("XDG_DATA_HOME")
+    if xdg_data:
+        new_xdg = xdg_data / "opengacha"
+        legacy_xdg = xdg_data / "openzenless"
+        if new_xdg.exists():
+            return new_xdg
+        if legacy_xdg.exists():
+            return legacy_xdg
+        return new_xdg
+    if new_home.exists():
+        return new_home
+    if legacy_home.exists():
+        return legacy_home
+    return new_home
 
 
+APP_NAME = "OpenGacha"
+LEGACY_APP_NAME = "OpenZenless"
 APP_DIR = Path(__file__).resolve().parent.parent
 CONFIG_DIR = _resolve_config_dir()
 DATA_DIR = _resolve_data_dir()
+GAMES_DIR = DATA_DIR / "games"
 TOOLS_DIR = DATA_DIR / "tools"
 CRASH_REPORTS_DIR = DATA_DIR / "crash_reports"
 EXPORT_HISTORY_FILE = DATA_DIR / "export_history.json"
 CONFIG_FILE = CONFIG_DIR / "config.json"
-GITHUB_REPO = "bcan77/OpenZenless"
+GITHUB_REPO = "bcan77/OpenGacha"
 GITHUB_ISSUES_URL = f"https://github.com/{GITHUB_REPO}/issues/new"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -78,16 +171,29 @@ DEFAULT_DAU_ENDPOINT = "https://openzenless-dau.dau-counter.workers.dev"
 _STDIO_LOG_FH = None
 
 
+def _reconfigure_utf8_stream(stream) -> None:
+    if stream is None:
+        return
+    reconfigure = getattr(stream, "reconfigure", None)
+    if not callable(reconfigure):
+        return
+    try:
+        reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
 def ensure_stdio_handles() -> None:
-    """Redirect None sys.stdout / sys.stderr (e.g. under Windows pythonw.exe) to a log file."""
+    """Use crash-safe UTF-8 stdio and redirect None streams (Windows pythonw.exe) to a log file."""
     global _STDIO_LOG_FH
     os.environ.setdefault("PYTHONUTF8", "1")
     os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    _reconfigure_utf8_stream(sys.stdout)
+    _reconfigure_utf8_stream(sys.stderr)
     if sys.stdout is not None and sys.stderr is not None:
         return
     try:
-        log_env = os.environ.get("OPENZENLESS_LAUNCH_LOG", "").strip()
-        log_path = Path(log_env) if log_env else (DATA_DIR / "openzenless.log")
+        log_path = env_path_any("OPENGACHA_LAUNCH_LOG", "OPENZENLESS_LAUNCH_LOG") or (DATA_DIR / "opengacha.log")
         log_path.parent.mkdir(parents=True, exist_ok=True)
         if _STDIO_LOG_FH is None or _STDIO_LOG_FH.closed:
             _STDIO_LOG_FH = log_path.open("a", encoding="utf-8", errors="replace", buffering=1)
@@ -96,7 +202,16 @@ def ensure_stdio_handles() -> None:
         if sys.stderr is None:
             sys.stderr = _STDIO_LOG_FH
     except Exception:
-        pass
+        try:
+            if sys.stdout is None or sys.stderr is None:
+                if _STDIO_LOG_FH is None or _STDIO_LOG_FH.closed:
+                    _STDIO_LOG_FH = open(os.devnull, "w", encoding="utf-8", errors="replace")
+                if sys.stdout is None:
+                    sys.stdout = _STDIO_LOG_FH
+                if sys.stderr is None:
+                    sys.stderr = _STDIO_LOG_FH
+        except Exception:
+            pass
 
 
 ensure_stdio_handles()
@@ -112,13 +227,23 @@ def load_user_config() -> dict:
 
 
 def save_user_config(cfg: dict):
+    tmp = None
     try:
         CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
         cur = load_user_config()
         cur.update(cfg)
-        CONFIG_FILE.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+        tmp = CONFIG_FILE.with_name(f".{CONFIG_FILE.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+        os.replace(tmp, CONFIG_FILE)
+        tmp = None
     except Exception:
         pass
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def record_export_dir(path: Path) -> None:
@@ -338,7 +463,7 @@ def clear_export_history() -> None:
 
 def is_auto_error_reporting_enabled() -> bool:
     """Return True when automatic crash/error capture and reporting prompts are enabled."""
-    env = os.environ.get("OPENZENLESS_AUTO_ERROR_REPORT", "").strip().lower()
+    env = env_text_any("OPENGACHA_AUTO_ERROR_REPORT", "OPENZENLESS_AUTO_ERROR_REPORT").lower()
     if env in ("0", "false", "no", "off"):
         return False
     if env in ("1", "true", "yes", "on"):
@@ -354,7 +479,7 @@ def set_auto_error_reporting(enabled: bool) -> None:
 
 def is_auto_update_check_enabled() -> bool:
     """Return True when automatic GitHub Release update checks on startup are enabled."""
-    env = os.environ.get("OPENZENLESS_AUTO_UPDATE_CHECK", "").strip().lower()
+    env = env_text_any("OPENGACHA_AUTO_UPDATE_CHECK", "OPENZENLESS_AUTO_UPDATE_CHECK").lower()
     if env in ("0", "false", "no", "off"):
         return False
     if env in ("1", "true", "yes", "on"):
@@ -366,6 +491,45 @@ def is_auto_update_check_enabled() -> bool:
 def set_auto_update_check(enabled: bool) -> None:
     """Persist the automatic startup update check preference."""
     save_user_config({"auto_update_check": bool(enabled)})
+
+
+def is_auto_patch_diff_enabled() -> bool:
+    """Return True when startup Res.dat change detection / What's New prompts are enabled."""
+    env = env_text_any("OPENGACHA_AUTO_PATCH_DIFF", "OPENZENLESS_AUTO_PATCH_DIFF").lower()
+    if env in ("0", "false", "no", "off"):
+        return False
+    if env in ("1", "true", "yes", "on"):
+        return True
+    val = load_user_config().get("auto_patch_diff")
+    return True if val is None else bool(val)
+
+
+def get_last_selected_game() -> str:
+    """Return the last selected game module ID in OpenGacha Launcher (defaults to `zzz`)."""
+    raw = str(load_user_config().get("last_selected_game") or "zzz").strip().lower()
+    return raw or "zzz"
+
+
+def set_last_selected_game(game_id: str) -> str:
+    """Persist the active game module ID selected in OpenGacha Launcher."""
+    cleaned = str(game_id or "zzz").strip().lower() or "zzz"
+    save_user_config({"last_selected_game": cleaned})
+    return cleaned
+
+
+def is_auto_launch_game_enabled() -> bool:
+    """Return True if the user opted to skip the OpenIV-style game selector on launch."""
+    return bool(load_user_config().get("auto_launch_game", False))
+
+
+def set_auto_launch_game_enabled(enabled: bool) -> None:
+    """Persist whether OpenGacha Launcher auto-opens the last ready game on startup."""
+    save_user_config({"auto_launch_game": bool(enabled)})
+
+
+def set_auto_patch_diff(enabled: bool) -> None:
+    """Persist the automatic game-update What's New detection preference."""
+    save_user_config({"auto_patch_diff": bool(enabled)})
 
 
 def get_skipped_update_version() -> str:
@@ -521,8 +685,9 @@ def is_cdn_workspace_root(game_root: Path) -> bool:
 
 
 def detect_default_game_root() -> Path:
-    if os.environ.get("ZZZ_GAME_ROOT"):
-        return Path(os.environ["ZZZ_GAME_ROOT"])
+    env_root = env_path("ZZZ_GAME_ROOT")
+    if env_root is not None:
+        return env_root
     cfg = load_user_config()
     if cfg.get("game_root") and Path(cfg["game_root"]).exists():
         return Path(cfg["game_root"])
@@ -530,7 +695,8 @@ def detect_default_game_root() -> Path:
 
 
 def has_saved_game_root() -> bool:
-    if os.environ.get("ZZZ_GAME_ROOT") and Path(os.environ["ZZZ_GAME_ROOT"]).exists():
+    env_root = env_path("ZZZ_GAME_ROOT")
+    if env_root is not None and env_root.exists():
         return True
     cfg = load_user_config()
     return bool(cfg.get("game_root") and Path(cfg["game_root"]).exists())
@@ -586,8 +752,9 @@ def is_valid_game_root(game_root: Path) -> bool:
 
 
 def detect_default_final_root() -> Path:
-    if os.environ.get("ZZZ_FINAL_OUTPUT"):
-        return Path(os.environ["ZZZ_FINAL_OUTPUT"])
+    env_final = env_path("ZZZ_FINAL_OUTPUT")
+    if env_final is not None:
+        return env_final
     cfg = load_user_config()
     if cfg.get("final_root") and Path(cfg["final_root"]).exists():
         return Path(cfg["final_root"])
@@ -606,10 +773,7 @@ FINAL_ROOT = detect_default_final_root()
 EXTRACTOR_ROOT = FINAL_ROOT / "Extractor"
 CLI_DIR = EXTRACTOR_ROOT / "tools" / "AnimeStudioUltimate" / "AnimeStudio.CLI" / "bin" / "Release" / "net9.0"
 CLI_EXE = CLI_DIR / "AnimeStudio.CLI.exe"
-CACHE_DIR = Path(
-    os.environ.get("ZZZ_BLK_EXPLORER_CACHE")
-    or (DATA_DIR / "cache")
-)
+CACHE_DIR = env_path("ZZZ_BLK_EXPLORER_CACHE") or (DATA_DIR / "cache")
 _LEGACY_TMP_CACHE = Path(tempfile.gettempdir()) / "zzz_blk_explorer"
 if not (CACHE_DIR / "asset_map").exists() and (_LEGACY_TMP_CACHE / "asset_map").exists():
     try:
@@ -619,8 +783,14 @@ if not (CACHE_DIR / "asset_map").exists() and (_LEGACY_TMP_CACHE / "asset_map").
         pass
 ASSETS_DIR = APP_DIR / "assets"
 TOON_PRESETS_DIR = ASSETS_DIR / "toon_presets"
-LOGO_HEADER = ASSETS_DIR / "OpenZenless_Header.png"
-LOGO_ICON = ASSETS_DIR / "OpenZenless_AppLogo.png"
+LOGO_HEADER = ASSETS_DIR / "OpenGacha_Header.png"
+LOGO_ICON = ASSETS_DIR / "OpenGacha_AppLogo.png"
+LOGO_BANNER = ASSETS_DIR / "brand" / "OpenGacha_RevisedBanner.png"
+LOGO_WORDMARK_LIGHT = ASSETS_DIR / "brand" / "OpenGacha_W.png"
+LOGO_WORDMARK_DARK = ASSETS_DIR / "brand" / "OpenGacha_B.png"
+LOGO_SQUARE_LIGHT = ASSETS_DIR / "brand" / "OpenGacha_S_W.png"
+LOGO_SQUARE_DARK = ASSETS_DIR / "brand" / "OpenGacha_S_B.png"
+GAMES_ASSETS_DIR = ASSETS_DIR / "games"
 SECTIONS_INDEX_FILE = APP_DIR / "texture_sections_index.json"
 AUDIO_MAP_FILE = CACHE_DIR / "asset_map" / "oz_audio_map.ozam"
 ANIMEWWISE_DIR = EXTRACTOR_ROOT / "tools" / "AnimeWwise"
@@ -631,10 +801,10 @@ CHARACTER_NAMES_FILE = CONFIG_DIR / "character_names.json"
 
 
 def http_user_agent() -> str:
-    """Return a consistent OpenZenless HTTP User-Agent matching the package version."""
+    """Return a consistent OpenGacha HTTP User-Agent matching the package version."""
     from . import __version__
 
-    return f"OpenZenless/{__version__}"
+    return f"OpenGacha/{__version__}"
 
 
 _LOGGER_CONFIGURED = False
@@ -661,9 +831,9 @@ def _first_existing_exe(
     which_names: tuple[str, ...] = (),
 ) -> str | None:
     if env_var:
-        ev = os.environ.get(env_var, "").strip()
-        if ev and Path(ev).is_file():
-            return str(Path(ev))
+        ev = env_path(env_var)
+        if ev is not None and ev.is_file():
+            return str(ev)
     for cand in direct_cands:
         if cand.is_file():
             return str(cand)
@@ -693,14 +863,14 @@ def find_adb() -> str | None:
     exe = "adb.exe" if is_windows() else "adb"
     cands = [TOOLS_DIR / "platform-tools" / exe]
     for sdk_var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
-        val = os.environ.get(sdk_var, "").strip()
-        if val:
-            cands.append(Path(val) / "platform-tools" / exe)
+        sdk_val = env_path(sdk_var)
+        if sdk_val:
+            cands.append(sdk_val / "platform-tools" / exe)
     cands.append(Path.home() / "Android" / "Sdk" / "platform-tools" / exe)
     if is_windows():
-        local_app = os.environ.get("LOCALAPPDATA", "")
+        local_app = env_path("LOCALAPPDATA")
         if local_app:
-            cands.append(Path(local_app) / "Android" / "Sdk" / "platform-tools" / exe)
+            cands.append(local_app / "Android" / "Sdk" / "platform-tools" / exe)
     elif is_macos():
         cands.append(Path.home() / "Library" / "Android" / "sdk" / "platform-tools" / exe)
     return _first_existing_exe("OPENZENLESS_ADB", cands, (exe, "adb"))
@@ -716,9 +886,9 @@ def find_dotnet() -> str | None:
     ]
     if is_windows():
         for pf_var in ("ProgramFiles", "ProgramFiles(x86)"):
-            pf = os.environ.get(pf_var, "").strip()
+            pf = env_path(pf_var)
             if pf:
-                cands.append(Path(pf) / "dotnet" / exe)
+                cands.append(pf / "dotnet" / exe)
     elif is_macos():
         cands.extend([Path("/usr/local/share/dotnet") / exe, Path("/opt/homebrew/opt/dotnet/bin") / exe])
     return _first_existing_exe("OPENZENLESS_DOTNET", cands, (exe, "dotnet"))
@@ -731,9 +901,9 @@ def find_blender() -> str | None:
     if (TOOLS_DIR / "blender").is_dir():
         cands.extend(sorted((TOOLS_DIR / "blender").glob(f"*/{exe}")))
     if is_windows():
-        for pf_var in ("ProgramFiles",):
-            pf = os.environ.get(pf_var, r"C:\Program Files")
-            bf_root = Path(pf) / "Blender Foundation"
+        pf = env_path("ProgramFiles", default=r"C:\Program Files")
+        if pf is not None:
+            bf_root = pf / "Blender Foundation"
             if bf_root.is_dir():
                 cands.extend(sorted(bf_root.glob(f"Blender*/{exe}"), reverse=True))
     elif is_macos():
@@ -760,8 +930,9 @@ def find_vgmstream() -> Path | None:
 def _resolve_tool_paths():
     global CLI_DIR, CLI_EXE, AUDIO_MAP_FILE, ANIMEWWISE_DIR, NAP_MAP_FILE, VGMSTREAM_CLI
     cli_cands = []
-    if os.environ.get("ANIMESTUDIO_CLI"):
-        cli_cands.append(Path(os.environ["ANIMESTUDIO_CLI"]))
+    cli_env = env_path("ANIMESTUDIO_CLI")
+    if cli_env is not None:
+        cli_cands.append(cli_env)
     cli_cands.extend([
         TOOLS_DIR / "AnimeStudio" / "AnimeStudio.CLI" / "bin" / "Release" / "net9.0-windows" / "publish" / "AnimeStudio.CLI.exe",
         TOOLS_DIR / "AnimeStudio" / "AnimeStudio.CLI" / "bin" / "Release" / "net9.0-windows" / "AnimeStudio.CLI.exe",
@@ -1274,9 +1445,26 @@ def release_os_memory() -> None:
             pass
 
 
+_WINDOWS_VM_DISPLAY_TOKENS: tuple[str, ...] = (
+    "microsoft basic", "basic display", "basic render", "standard vga", "svga",
+    "vmware", "virtualbox", "vbox", "qxl", "virtio", "parallels", "hyper-v",
+    "hyperv", "bochs", "red hat", "citrix", "remote", "rdp", "llvmpipe",
+    "softpipe", "swiftshader", "qemu", "kvm", "xen", "parsec", "teamviewer",
+    "anydesk", "splashtop", "virtual display", "indirect display",
+)
+
+
+_WINDOWS_HW_GPU_TOKENS: tuple[str, ...] = (
+    "nvidia", "geforce", "rtx", "gtx", "quadro", "tesla",
+    "amd", "radeon", "intel(r)", "intel iris", "intel uhd", "intel hd", "intel arc",
+)
+
+
 def _is_windows_vm_display() -> bool:
     if not is_windows():
         return False
+    saw_vm = False
+    saw_hw_gpu = False
     try:
         class _DISPLAY_DEVICEW(ctypes.Structure):
             _fields_ = [
@@ -1290,35 +1478,36 @@ def _is_windows_vm_display() -> bool:
 
         dd = _DISPLAY_DEVICEW()
         dd.cb = ctypes.sizeof(_DISPLAY_DEVICEW)
-        vm_tokens = (
-            "microsoft basic", "vmware", "virtualbox", "vbox", "qxl",
-            "virtio", "parallels", "hyper-v", "bochs", "red hat",
-            "citrix", "remote", "llvmpipe",
-        )
         i = 0
         while ctypes.windll.user32.EnumDisplayDevicesW(None, i, ctypes.byref(dd), 0):
             if dd.StateFlags & 0x1:  # DISPLAY_DEVICE_ACTIVE
                 ds = str(dd.DeviceString or "").lower()
-                if any(tok in ds for tok in vm_tokens):
-                    return True
+                dn = str(dd.DeviceName or "").lower()
+                is_vm = any(tok in ds or tok in dn for tok in _WINDOWS_VM_DISPLAY_TOKENS)
+                if is_vm:
+                    saw_vm = True
+                elif any(tok in ds for tok in _WINDOWS_HW_GPU_TOKENS):
+                    saw_hw_gpu = True
             i += 1
     except Exception:
         pass
-    return False
+    return bool(saw_vm and not saw_hw_gpu)
 
 
 def should_use_safe_opengl() -> bool:
     """Return True when MSAA / desktop OpenGL should fall back to software/0-sample mode (RDP, VMs, safe flag)."""
-    safe_env = os.environ.get("OPENZENLESS_SAFE_GL", "").strip().lower()
+    safe_env = env_text_any("OPENGACHA_SAFE_GL", "OPENZENLESS_SAFE_GL").lower()
+    if safe_env in ("0", "false", "no", "off"):
+        return False
     if safe_env in ("1", "true", "yes", "on"):
         return True
-    gpu_pref = os.environ.get("OPENZENLESS_GPU", "").strip().lower()
+    gpu_pref = env_text_any("OPENGACHA_GPU", "OPENZENLESS_GPU").lower()
     if gpu_pref in ("cpu", "0", "off", "software"):
         return True
     if os.environ.get("QT_OPENGL", "").strip().lower() == "software":
         return True
     if is_windows():
-        if os.environ.get("SESSIONNAME", "").strip().upper().startswith("RDP-"):
+        if os.environ.get("SESSIONNAME", "").strip().upper().startswith("RDP"):
             return True
         try:
             # SM_REMOTESESSION = 0x1000

@@ -98,6 +98,63 @@ _REQUIRED_GL_FUNCS = (
 )
 
 
+def _parse_gl_version(version: str) -> tuple[int, int]:
+    m = re.match(r"\s*(\d+)\.(\d+)", str(version or ""))
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+def _gl_extension_supported(ext_text: str, *tokens: str) -> bool:
+    ext_set = {tok.upper() for tok in str(ext_text or "").split()}
+    return any(tok.upper() in ext_set for tok in tokens)
+
+
+def _pick_generate_mipmap(version: tuple[int, int], ext_text: str, gl_mod):
+    """Return a usable glGenerateMipmap entry point, or None to keep LINEAR filtering."""
+    if not (
+        version >= (3, 0)
+        or _gl_extension_supported(ext_text, "GL_ARB_framebuffer_object", "GL_EXT_framebuffer_object")
+    ):
+        return None
+    fn = getattr(gl_mod, "glGenerateMipmap", None)
+    return fn if callable(fn) else None
+
+
+def _query_gl_extensions(gl_mod) -> str:
+    """Read GL_EXTENSIONS on compatibility contexts, or GL_EXTENSIONS via glGetStringi on core contexts."""
+    ext_enum = getattr(gl_mod, "GL_EXTENSIONS", 0x1F03)
+    try:
+        raw = gl_mod.glGetString(ext_enum)
+        text = raw.decode("utf-8", errors="ignore") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+        if text.strip():
+            return text
+    except Exception:
+        pass
+    try:
+        count = int(gl_mod.glGetIntegerv(0x821D))  # GL_NUM_EXTENSIONS
+        get_i = getattr(gl_mod, "glGetStringi", None)
+        if callable(get_i) and count > 0:
+            names: list[str] = []
+            for i in range(min(count, 4096)):
+                raw = get_i(ext_enum, i)
+                if isinstance(raw, (bytes, bytearray)):
+                    raw = raw.decode("utf-8", errors="ignore")
+                name = str(raw or "").strip()
+                if name:
+                    names.append(name)
+            return " ".join(names)
+    except Exception:
+        pass
+    return ""
+
+
+def _gl_aniso_supported(version: tuple[int, int], ext_text: str) -> bool:
+    return version >= (4, 6) or _gl_extension_supported(
+        ext_text,
+        "GL_EXT_texture_filter_anisotropic",
+        "GL_ARB_texture_filter_anisotropic",
+    )
+
+
 def check_gl_compatibility() -> tuple[bool, str]:
     """Probe the current OpenGL context for the desktop GL 2.1 / GLSL 1.20 feature set."""
     try:
@@ -2409,6 +2466,10 @@ class GLBViewport(QOpenGLWidget):
             pass
         self._gl_supported: bool | None = None
         self._gl_unavailable_reason: str = ""
+        self._gl_probe_scheduled: bool = False
+        self._gl_probe_timer = None
+        self._mipmap_fn = None
+        self._aniso_supported: bool = False
         self.scene: GLScene | None = None
         self.tex_ids: list[int] = []
         self._tex_max_mip: dict[int, int] = {}
@@ -2534,12 +2595,57 @@ class GLBViewport(QOpenGLWidget):
     def gl_unavailable_reason(self) -> str:
         return self._gl_unavailable_reason
 
+    def _set_gl_unsupported(self, reason: str):
+        self._gl_supported = False
+        self._gl_unavailable_reason = reason or "OpenGL 2.1+ context unavailable"
+        self.gl_capability_changed.emit(False, self._gl_unavailable_reason)
+
     def _probe_gl_capability(self) -> bool:
-        ok, reason = check_gl_compatibility()
-        self._gl_supported = ok
-        self._gl_unavailable_reason = "" if ok else reason
+        try:
+            ok, reason = check_gl_compatibility()
+        except Exception as exc:
+            ok, reason = False, f"OpenGL capability probe failed ({exc})"
+        self._gl_supported = bool(ok)
+        self._gl_unavailable_reason = "" if ok else (reason or "OpenGL 2.1+ context unavailable")
         self.gl_capability_changed.emit(ok, self._gl_unavailable_reason)
-        return ok
+        return bool(ok)
+
+    def _check_gl_context_ready(self):
+        """Surface a compatibility warning when Qt fails to create an OpenGL context at all."""
+        self._gl_probe_scheduled = False
+        if self._gl_supported is not None:
+            return
+        try:
+            ctx = self.context()
+        except Exception:
+            ctx = None
+        if ctx is not None and ctx.isValid():
+            if self.isValid():
+                try:
+                    self.makeCurrent()
+                    try:
+                        self._probe_gl_capability()
+                    finally:
+                        self.doneCurrent()
+                except Exception:
+                    pass
+            else:
+                self.update()
+            return
+        if self._gl_supported is None:
+            self._set_gl_unsupported(
+                "OpenGL context could not be created (no compatible GPU driver or software OpenGL available)"
+            )
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._gl_supported is None and not self._gl_probe_scheduled:
+            self._gl_probe_scheduled = True
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._check_gl_context_ready)
+            self._gl_probe_timer = timer
+            timer.start(1500)
 
     def set_toon_preset(self, name: str):
         """Select a calibrated ZZZ toon lighting preset and repaint."""
@@ -2581,12 +2687,22 @@ class GLBViewport(QOpenGLWidget):
         self._scene_render_settings = None
 
     def set_scene(self, scene: GLScene):
-        if self.isValid() and self._gl_supported is None:
-            self.makeCurrent()
-            try:
-                self._probe_gl_capability()
-            finally:
-                self.doneCurrent()
+        if self._gl_supported is None:
+            if self.isValid():
+                self.makeCurrent()
+                try:
+                    self._probe_gl_capability()
+                finally:
+                    self.doneCurrent()
+            elif self.isVisible():
+                try:
+                    ctx = self.context()
+                except Exception:
+                    ctx = None
+                if ctx is None or not ctx.isValid():
+                    self._set_gl_unsupported(
+                        "OpenGL context could not be created (no compatible GPU driver or software OpenGL available)"
+                    )
         gl_ok = self.isValid() and self._gl_supported is not False
         if gl_ok:
             self.makeCurrent()
@@ -3073,8 +3189,7 @@ class GLBViewport(QOpenGLWidget):
             _flush_skin()
 
             pal = np.repeat(np.eye(4, dtype=np.float32)[None, :, :], self._bone_tex_h, axis=0)
-            while gl.glGetError() != gl.GL_NO_ERROR:
-                pass
+            self._drain_gl_errors()
             gl.glActiveTexture(gl.GL_TEXTURE3)
             tid = int(gl.glGenTextures(1))
             gl.glBindTexture(gl.GL_TEXTURE_2D, tid)
@@ -3244,13 +3359,15 @@ class GLBViewport(QOpenGLWidget):
                     tid = int(gl.glGenTextures(1))
                     gl.glBindTexture(gl.GL_TEXTURE_2D, tid)
                     gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR)
+                    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR)
                     gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_REPEAT)
                     gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_REPEAT)
-                    if self._max_aniso > 1.0:
+                    if self._aniso_supported and self._max_aniso > 1.0:
                         try:
                             gl.glTexParameterf(gl.GL_TEXTURE_2D, 0x84FE, self._max_aniso)
                         except Exception:
-                            pass
+                            self._aniso_supported = False
+                            self._max_aniso = 1.0
                     tw, th = int(sm.tex_w), int(sm.tex_h)
                     rgba_buf = sm.tex_rgba
                     if max(tw, th) > self._max_tex_size:
@@ -3265,15 +3382,25 @@ class GLBViewport(QOpenGLWidget):
                         gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, rgba_buf,
                     )
                     max_mip = int(math.floor(math.log2(max(1, tw, th))))
-                    try:
-                        gl.glGenerateMipmap(gl.GL_TEXTURE_2D)
-                        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR_MIPMAP_LINEAR)
-                        if record_mips:
-                            self._tex_max_mip[tid] = max_mip
-                    except Exception:
-                        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR)
-                        if record_mips:
-                            self._tex_max_mip[tid] = 0
+                    if self._mipmap_fn is not None:
+                        try:
+                            self._drain_gl_errors()
+                            self._mipmap_fn(gl.GL_TEXTURE_2D)
+                            if int(gl.glGetError()) != int(gl.GL_NO_ERROR):
+                                raise RuntimeError("glGenerateMipmap failed")
+                            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR_MIPMAP_LINEAR)
+                            if record_mips:
+                                self._tex_max_mip[tid] = max_mip
+                        except Exception:
+                            self._mipmap_fn = None
+                            try:
+                                gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR)
+                            except Exception:
+                                pass
+                            if record_mips:
+                                self._tex_max_mip[tid] = 0
+                    elif record_mips:
+                        self._tex_max_mip[tid] = 0
                     uploaded[key] = tid
                 out_ids.append(tid)
             else:
@@ -3343,7 +3470,10 @@ class GLBViewport(QOpenGLWidget):
             gl.glBindTexture(gl.GL_TEXTURE_2D, 0)
             return tid
         except Exception:
-            gl.glBindTexture(gl.GL_TEXTURE_2D, 0)
+            try:
+                gl.glBindTexture(gl.GL_TEXTURE_2D, 0)
+            except Exception:
+                pass
             return 0
 
     def _build_skybox_sphere(self):
@@ -3426,6 +3556,85 @@ class GLBViewport(QOpenGLWidget):
             presets_dir / "LowCloudMap_02.png", wrap_s=gl.GL_REPEAT, wrap_t=gl.GL_CLAMP_TO_EDGE
         )
 
+    @staticmethod
+    def _drain_gl_errors():
+        try:
+            for _ in range(8):
+                if gl.glGetError() == gl.GL_NO_ERROR:
+                    break
+        except Exception:
+            pass
+
+    def _make_shader_program(self, vert_src: str, frag_src: str) -> QOpenGLShaderProgram | None:
+        try:
+            prog = QOpenGLShaderProgram(self)
+            if (
+                prog.addShaderFromSourceCode(QOpenGLShader.Vertex, vert_src)
+                and prog.addShaderFromSourceCode(QOpenGLShader.Fragment, frag_src)
+                and prog.link()
+            ):
+                return prog
+        except Exception:
+            pass
+        return None
+
+    def _init_shader_programs(self):
+        """Compile each shader independently so one failure keeps fixed-function fallbacks working."""
+        self._toon_prog = None
+        self._u_locs = {}
+        self._sky_prog = None
+        self._sky_u_locs = {}
+        self._vfx_prog = None
+        self._vfx_u_locs = {}
+        prog = self._make_shader_program(_TOON_VERT, _TOON_FRAG)
+        if prog is not None:
+            try:
+                self._u_locs = {
+                    name: prog.uniformLocation(name)
+                    for name in (
+                        "u_tex", "u_use_tex", "u_color", "u_emissive", "u_emissive_use_base", "u_alpha_mode", "u_alpha_cutoff",
+                        "u_is_sky", "u_is_face", "u_toon_enabled", "u_cam_pos", "u_light_dir",
+                        "u_toon_smooth", "u_toon_spec", "u_rim_glow", "u_rim_color",
+                        "u_shallow_tint", "u_shadow_tint", "u_spec_color",
+                        "u_metallic", "u_roughness",
+                        "u_key_color", "u_key_intensity", "u_preset_shallow", "u_preset_shadow",
+                        "u_term_tint", "u_sky_color", "u_ground_color", "u_preset_rim_color",
+                        "u_preset_rim_strength", "u_cel_threshold", "u_cel_smooth_scale",
+                        "u_sky_tint", "u_ramp_tex", "u_use_ramp", "u_ramp_mix",
+                        "u_lut_tex", "u_use_lut", "u_lut_strength",
+                        "u_bone_tex", "u_bone_tex_h", "u_skin_enabled",
+                        "u_num_lights", "u_light_pos_rng", "u_light_col_int", "u_light_dir_cos",
+                    )
+                }
+                self._toon_prog = prog
+            except Exception:
+                self._u_locs = {}
+        sprog = self._make_shader_program(_SKYBOX_VERT, _SKYBOX_FRAG)
+        if sprog is not None:
+            try:
+                self._sky_u_locs = {
+                    name: sprog.uniformLocation(name)
+                    for name in (
+                        "u_light_dir", "u_sky_zenith", "u_sky_mid", "u_sky_horizon", "u_sky_ground",
+                        "u_sun_color", "u_sun_size", "u_star_strength", "u_cloud_lit", "u_cloud_shadow",
+                        "u_cloud_density", "u_high_cloud_tex", "u_low_cloud_tex",
+                        "u_use_high_cloud", "u_use_low_cloud",
+                    )
+                }
+                self._sky_prog = sprog
+            except Exception:
+                self._sky_u_locs = {}
+        vprog = self._make_shader_program(_VFX_VERT, _VFX_FRAG)
+        if vprog is not None:
+            try:
+                self._vfx_u_locs = {
+                    name: vprog.uniformLocation(name)
+                    for name in ("u_tex", "u_use_tex", "u_tint", "u_uv_offset", "u_additive", "u_is_billboard")
+                }
+                self._vfx_prog = vprog
+            except Exception:
+                self._vfx_u_locs = {}
+
     def initializeGL(self):
         if not self._probe_gl_capability():
             self._gpu_renderer = f"Unsupported OpenGL ({self._gl_unavailable_reason})"
@@ -3441,17 +3650,38 @@ class GLBViewport(QOpenGLWidget):
             self._gpu_skin_supported = int(gl.glGetIntegerv(gl.GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS)) >= 1
         except Exception:
             self._gpu_skin_supported = False
+        ext_text = _query_gl_extensions(gl)
         try:
-            self._max_aniso = min(16.0, float(gl.glGetFloatv(0x84FF)))
+            raw_ver = gl.glGetString(gl.GL_VERSION)
+            ver_text = raw_ver.decode("utf-8", errors="ignore") if isinstance(raw_ver, (bytes, bytearray)) else str(raw_ver or "")
         except Exception:
-            self._max_aniso = 1.0
+            ver_text = ""
+        gl_ver = _parse_gl_version(ver_text)
+        self._mipmap_fn = _pick_generate_mipmap(gl_ver, ext_text, gl)
+        self._aniso_supported = _gl_aniso_supported(gl_ver, ext_text)
+        self._max_aniso = 1.0
+        if self._aniso_supported:
+            try:
+                self._drain_gl_errors()
+                val = float(gl.glGetFloatv(0x84FF))
+                if math.isfinite(val) and val > 1.0:
+                    self._max_aniso = min(16.0, val)
+                if int(gl.glGetError()) != int(gl.GL_NO_ERROR):
+                    self._max_aniso = 1.0
+                    self._aniso_supported = False
+            except Exception:
+                self._max_aniso = 1.0
+                self._aniso_supported = False
         try:
             max_ts = int(gl.glGetIntegerv(gl.GL_MAX_TEXTURE_SIZE))
             self._max_tex_size = max(1024, min(8192, max_ts)) if max_ts > 0 else 4096
         except Exception:
             self._max_tex_size = 4096
         rend_low = self._gpu_renderer.lower()
-        if any(tok in rend_low for tok in ("gdi generic", "llvmpipe", "softpipe", "microsoft basic render")):
+        if any(tok in rend_low for tok in (
+            "gdi generic", "llvmpipe", "softpipe", "microsoft basic render",
+            "swiftshader", "lavapipe",
+        )):
             self._max_tex_size = min(self._max_tex_size, 2048)
             if "gdi generic" in rend_low:
                 self._gpu_skin_supported = False
@@ -3477,46 +3707,14 @@ class GLBViewport(QOpenGLWidget):
         except Exception:
             pass
         try:
-            prog = QOpenGLShaderProgram(self)
-            if prog.addShaderFromSourceCode(QOpenGLShader.Vertex, _TOON_VERT) and prog.addShaderFromSourceCode(QOpenGLShader.Fragment, _TOON_FRAG) and prog.link():
-                self._toon_prog = prog
-                self._u_locs = {
-                    name: prog.uniformLocation(name)
-                    for name in (
-                        "u_tex", "u_use_tex", "u_color", "u_emissive", "u_emissive_use_base", "u_alpha_mode", "u_alpha_cutoff",
-                        "u_is_sky", "u_is_face", "u_toon_enabled", "u_cam_pos", "u_light_dir",
-                        "u_toon_smooth", "u_toon_spec", "u_rim_glow", "u_rim_color",
-                        "u_shallow_tint", "u_shadow_tint", "u_spec_color",
-                        "u_metallic", "u_roughness",
-                        "u_key_color", "u_key_intensity", "u_preset_shallow", "u_preset_shadow",
-                        "u_term_tint", "u_sky_color", "u_ground_color", "u_preset_rim_color",
-                        "u_preset_rim_strength", "u_cel_threshold", "u_cel_smooth_scale",
-                        "u_sky_tint", "u_ramp_tex", "u_use_ramp", "u_ramp_mix",
-                        "u_lut_tex", "u_use_lut", "u_lut_strength",
-                        "u_bone_tex", "u_bone_tex_h", "u_skin_enabled",
-                        "u_num_lights", "u_light_pos_rng", "u_light_col_int", "u_light_dir_cos",
-                    )
-                }
-            sprog = QOpenGLShaderProgram(self)
-            if sprog.addShaderFromSourceCode(QOpenGLShader.Vertex, _SKYBOX_VERT) and sprog.addShaderFromSourceCode(QOpenGLShader.Fragment, _SKYBOX_FRAG) and sprog.link():
-                self._sky_prog = sprog
-                self._sky_u_locs = {
-                    name: sprog.uniformLocation(name)
-                    for name in (
-                        "u_light_dir", "u_sky_zenith", "u_sky_mid", "u_sky_horizon", "u_sky_ground",
-                        "u_sun_color", "u_sun_size", "u_star_strength", "u_cloud_lit", "u_cloud_shadow",
-                        "u_cloud_density", "u_high_cloud_tex", "u_low_cloud_tex",
-                        "u_use_high_cloud", "u_use_low_cloud",
-                    )
-                }
-            vprog = QOpenGLShaderProgram(self)
-            if vprog.addShaderFromSourceCode(QOpenGLShader.Vertex, _VFX_VERT) and vprog.addShaderFromSourceCode(QOpenGLShader.Fragment, _VFX_FRAG) and vprog.link():
-                self._vfx_prog = vprog
-                self._vfx_u_locs = {
-                    name: vprog.uniformLocation(name)
-                    for name in ("u_tex", "u_use_tex", "u_tint", "u_uv_offset", "u_additive", "u_is_billboard")
-                }
+            self._init_shader_programs()
+        except Exception:
+            pass
+        try:
             self._build_skybox_sphere()
+        except Exception:
+            pass
+        try:
             self._load_preset_textures()
         except Exception:
             pass
@@ -3596,7 +3794,8 @@ class GLBViewport(QOpenGLWidget):
         gl.glEnable(gl.GL_DEPTH_TEST)
 
     def _set_projection(self, w: int, h: int) -> np.ndarray:
-        h = max(1, h)
+        w = max(1, int(w))
+        h = max(1, int(h))
         aspect = w / float(h)
         scene_r = self.scene.radius if self.scene else 1.0
         near = max(0.0005, min(self.distance * 0.002, scene_r * 0.001))
@@ -3618,9 +3817,10 @@ class GLBViewport(QOpenGLWidget):
         return proj
 
     def resizeGL(self, w: int, h: int):
-        if self._gl_supported is False:
+        if not self._gl_supported:
             return
-        h = max(1, h)
+        w = max(1, int(w))
+        h = max(1, int(h))
         gl.glViewport(0, 0, w, h)
         self._set_projection(w, h)
         gl.glMatrixMode(gl.GL_MODELVIEW)
@@ -3643,6 +3843,7 @@ class GLBViewport(QOpenGLWidget):
             self._probe_gl_capability()
         if not self._gl_supported:
             return
+        self._drain_gl_errors()
         pr_cfg = self._toon_presets.get(self.toon_preset) or next(iter(self._toon_presets.values()))
         bm = getattr(self, "backdrop_mode", "Default")
         is_default_bg = (bm == "Default")
@@ -3983,7 +4184,13 @@ class GLBViewport(QOpenGLWidget):
         self.update()
 
     def add_overlay_actor(self, actor: _OverlayActor) -> int:
-        if self.isValid() and self._gl_supported is not False and not actor.tex_ids and actor.scene is not None:
+        if self._gl_supported is None and self.isValid():
+            self.makeCurrent()
+            try:
+                self._probe_gl_capability()
+            finally:
+                self.doneCurrent()
+        if self.isValid() and self._gl_supported and not actor.tex_ids and actor.scene is not None:
             self.makeCurrent()
             actor.tex_ids = self._upload_scene_tex_list(actor.scene, record_mips=False)
             self.doneCurrent()
@@ -5477,7 +5684,7 @@ class NativeViewerWidget(QWidget):
         bar = QHBoxLayout()
         bar.setSpacing(5)
         self.status_lbl = QLabel("3D Viewer — Select a model")
-        self.status_lbl.setStyleSheet("color: #94a3b8; font-weight: 600;")
+        self.status_lbl.setStyleSheet("color: #8f8f99; font-weight: 600;")
         # Long status text must never force the window wider than the screen.
         self.status_lbl.setMinimumWidth(0)
         self.status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -5680,8 +5887,8 @@ class NativeViewerWidget(QWidget):
         self.gl_warning_lbl.setTextFormat(Qt.RichText)
         self.gl_warning_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.gl_warning_lbl.setStyleSheet(
-            "QLabel { background: #3b1d0a; color: #fcd34d; border: 1px solid #b45309; "
-            "border-radius: 8px; padding: 18px 22px; font-size: 13px; }"
+            "QLabel { background: #231b0b; color: #fde68a; border: 1px solid #6b4e16; border-left: 3px solid #f5d800; "
+            "border-radius: 0px; padding: 18px 22px; font-size: 13px; }"
         )
         self.gl_warning_lbl.setVisible(False)
         right_lay.addWidget(self.gl_warning_lbl, 1)
@@ -5709,7 +5916,7 @@ class NativeViewerWidget(QWidget):
         anim_bar.addWidget(self.anim_combo)
 
         face_lbl = QLabel("Face:")
-        face_lbl.setStyleSheet("color: #94a3b8;")
+        face_lbl.setStyleSheet("color: #8f8f99;")
         anim_bar.addWidget(face_lbl)
 
         self.face_anim_combo = QComboBox()
@@ -5743,7 +5950,7 @@ class NativeViewerWidget(QWidget):
         anim_bar.addWidget(self.anim_slider, 1)
 
         self.anim_time_lbl = QLabel("0.00 / 0.00s")
-        self.anim_time_lbl.setStyleSheet("color: #94a3b8;")
+        self.anim_time_lbl.setStyleSheet("color: #8f8f99;")
         anim_bar.addWidget(self.anim_time_lbl)
 
         btn_load_anim = QPushButton("Load .anim...")

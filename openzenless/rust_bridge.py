@@ -1,7 +1,7 @@
-"""Optional native Rust (`openzenless-rs`) sidecar accelerator bridge (pure Python stdlib)."""
+"""Optional native Rust (`opengacha-rs` / legacy `openzenless-rs`) sidecar engine bridge (pure Python stdlib)."""
 from __future__ import annotations
 
-import os
+import json
 import re
 import shutil
 import subprocess
@@ -22,11 +22,14 @@ RUST_NATIVE_CONVERT_TYPES = frozenset({
 })
 
 
+_RUST_INFO_CACHE: dict[str, dict | None] = {}
+
+
 def _emit_lines(text: str, log_cb) -> None:
     if text and log_cb is not None:
         for line in text.splitlines():
             if line.strip():
-                log_cb(f"[rust-v2] {line.strip()}")
+                log_cb(f"[rust] {line.strip()}")
 
 
 def _run_rust(args: list[str], *, timeout: int = 120) -> subprocess.CompletedProcess[str] | None:
@@ -48,35 +51,147 @@ def _run_rust(args: list[str], *, timeout: int = 120) -> subprocess.CompletedPro
 
 
 def find_rust_bin() -> Path | None:
-    """Locate bundled or locally built `openzenless-rs` executable, or `None` if absent."""
-    exe = "openzenless-rs.exe" if cfg.is_windows() else "openzenless-rs"
-    env_bin = os.environ.get("OPENZENLESS_RS_BIN", "").strip()
-    if env_bin:
-        p = Path(env_bin).expanduser()
-        if p.is_file():
-            return p
+    """Locate bundled or locally built `opengacha-rs` (or legacy `openzenless-rs`) executable."""
+    og_exe = "opengacha-rs.exe" if cfg.is_windows() else "opengacha-rs"
+    oz_exe = "openzenless-rs.exe" if cfg.is_windows() else "openzenless-rs"
+    env_bin = cfg.env_path_any("OPENGACHA_RS_BIN", "OPENZENLESS_RS_BIN")
+    if env_bin is not None and env_bin.is_file():
+        return env_bin
 
     candidates = [
-        cfg.TOOLS_DIR / "openzenless-rs" / exe,
-        cfg.APP_DIR / "bin" / exe,
-        cfg.APP_DIR / "target" / "release" / exe,
-        cfg.APP_DIR / "target" / "debug" / exe,
+        cfg.TOOLS_DIR / "opengacha-rs" / og_exe,
+        cfg.APP_DIR / "bin" / og_exe,
+        cfg.APP_DIR / "target" / "release" / og_exe,
+        cfg.APP_DIR / "target" / "debug" / og_exe,
+        cfg.TOOLS_DIR / "openzenless-rs" / oz_exe,
+        cfg.APP_DIR / "bin" / oz_exe,
+        cfg.APP_DIR / "target" / "release" / oz_exe,
+        cfg.APP_DIR / "target" / "debug" / oz_exe,
     ]
     for cand in candidates:
         if cand.is_file():
             return cand
 
-    which_hit = shutil.which(exe) or shutil.which("openzenless-rs")
-    if which_hit:
-        p = Path(which_hit)
-        if p.is_file():
-            return p
+    for name in (og_exe, "opengacha-rs", oz_exe, "openzenless-rs"):
+        which_hit = shutil.which(name)
+        if which_hit:
+            p = Path(which_hit)
+            if p.is_file():
+                return p
     return None
 
 
 def is_rust_accelerator_available() -> bool:
-    """Return True when the native `openzenless-rs` accelerator binary is available."""
+    """Return True when the native `opengacha-rs` / `openzenless-rs` binary is available."""
     return find_rust_bin() is not None
+
+
+def get_rust_engine_info(*, use_cache: bool = True) -> dict | None:
+    """Query `opengacha-rs games --json` (or `--version`) and cache result per binary path."""
+    bin_p = find_rust_bin()
+    if bin_p is None:
+        return None
+    cache_key = str(bin_p)
+    if use_cache and cache_key in _RUST_INFO_CACHE:
+        return _RUST_INFO_CACHE[cache_key]
+    info: dict | None = None
+    try:
+        proc = subprocess.run(
+            [str(bin_p), "games", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            **cfg.subprocess_no_window_kwargs(),
+        )
+        if proc.returncode == 0 and proc.stdout.strip().startswith("{"):
+            parsed = json.loads(proc.stdout)
+            if isinstance(parsed, dict):
+                parsed["bin_path"] = cache_key
+                info = parsed
+    except Exception:
+        info = None
+    if info is None:
+        try:
+            proc2 = subprocess.run(
+                [str(bin_p), "--version"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                **cfg.subprocess_no_window_kwargs(),
+            )
+            if proc2.returncode == 0:
+                info = {
+                    "engine": bin_p.stem,
+                    "version": proc2.stdout.strip(),
+                    "capabilities": [],
+                    "games": [],
+                    "bin_path": cache_key,
+                }
+        except Exception:
+            info = None
+    if use_cache:
+        _RUST_INFO_CACHE[cache_key] = info
+    return info
+
+
+def dump_oz_index_fast(
+    blk_paths: list[Path],
+    out_jsonl: Path,
+    *,
+    base_dir: Path | None = None,
+    game: str = "zzz",
+    log_cb=None,
+    timeout: int = 600,
+) -> bool:
+    """Dump OZ v5 index JSONL natively via `opengacha-rs dump-index` (zero Wine / .NET)."""
+    bin_p = find_rust_bin()
+    if bin_p is None or not blk_paths:
+        return False
+    out_p = Path(out_jsonl)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", suffix=".blklist", delete=False, encoding="utf-8") as bf:
+        for bp in blk_paths:
+            bf.write(f"{Path(bp)}\n")
+        blk_list_path = Path(bf.name)
+    try:
+        args = [
+            "dump-index",
+            "--game",
+            str(game or "zzz"),
+            "--blk-list",
+            str(blk_list_path),
+            "--out",
+            str(out_p),
+        ]
+        if base_dir is not None:
+            args.extend(["--base-dir", str(Path(base_dir))])
+        if log_cb is not None:
+            log_cb(f"[rust] Running native OZ indexer: {bin_p.name} dump-index ({len(blk_paths)} bundle(s))")
+        proc = subprocess.run(
+            [str(bin_p), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            **cfg.subprocess_no_window_kwargs(),
+        )
+        _emit_lines(proc.stdout, log_cb)
+        if proc.returncode != 0:
+            if proc.stderr:
+                _emit_lines(proc.stderr, log_cb)
+            return False
+        return out_p.is_file() and out_p.stat().st_size > 0
+    except Exception as exc:
+        if log_cb is not None:
+            log_cb(f"[rust] dump-index fallback ({exc})")
+        return False
+    finally:
+        blk_list_path.unlink(missing_ok=True)
 
 
 def build_audio_map_fast(

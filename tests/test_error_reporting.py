@@ -99,6 +99,49 @@ class TestErrorReporting(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"OPENZENLESS_AUTO_ERROR_REPORT": "0"}):
                     self.assertFalse(cfg.is_auto_error_reporting_enabled())
 
+    def test_report_handled_error_sends_exact_client_message(self):
+        captured: list[dict] = []
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(cfg, "is_telemetry_enabled", return_value=True),
+            mock.patch.object(cfg, "CRASH_REPORTS_DIR", Path(td)),
+            mock.patch("openzenless.telemetry.send_crash_telemetry_async") as mock_async,
+        ):
+            mock_async.side_effect = lambda rep, **_kw: captured.append(rep)
+            rep = error_reporting.report_handled_error(
+                title="Export failed",
+                message="CLI exited 1: Missing shader cache\nsecond line",
+                context="export",
+                details="full export log",
+            )
+            self.assertTrue(rep["auto_submitted"])
+            mock_async.assert_called_once()
+        self.assertEqual(captured[0]["message"], "CLI exited 1: Missing shader cache\nsecond line")
+        self.assertEqual(captured[0]["traceback"], "full export log")
+
+    def test_wait_for_telemetry_sends_synchronously_for_fatal_startup(self):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(cfg, "is_telemetry_enabled", return_value=True),
+            mock.patch.object(cfg, "CRASH_REPORTS_DIR", Path(td)),
+            mock.patch("openzenless.telemetry.send_crash_telemetry", return_value={"status": "ok"}) as mock_sync,
+            mock.patch("openzenless.telemetry.send_crash_telemetry_async") as mock_async,
+        ):
+            try:
+                raise RuntimeError("startup boom")
+            except RuntimeError as exc:
+                rep = error_reporting.capture_error_report(
+                    exc_info=exc,
+                    title="OpenZenless startup failed",
+                    context="startup",
+                    wait_for_telemetry=True,
+                )
+            self.assertTrue(rep["auto_submitted"])
+            mock_sync.assert_called_once()
+            self.assertEqual(mock_sync.call_args.kwargs.get("timeout"), 3.0)
+            mock_async.assert_not_called()
+            self.assertEqual(mock_sync.call_args.args[0]["message"], "startup boom")
+
     def test_install_global_error_hooks_captures_without_recursion(self):
         captured: list[dict] = []
         orig_sys = sys.excepthook

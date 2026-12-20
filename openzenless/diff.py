@@ -1,8 +1,14 @@
 """Patch diff helper: compare ZZZ `Res.dat` manifests and map changed `.blk`s / hashes to catalog entries."""
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import shutil
+import threading
+import time
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 from . import config as cfg
 from . import indexer
@@ -213,3 +219,291 @@ def discover_cached_res_dats() -> list[Path]:
     files = [p for p in man_dir.glob("*.dat") if p.is_file() and p.stat().st_size > 1_000_000]
     files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     return files
+
+
+def patch_diff_dir(state_dir: str | Path | None = None) -> Path:
+    return Path(state_dir) if state_dir else (cfg.CACHE_DIR / "patch_diff")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def find_current_res_dat(
+    game_root: Path | None = None,
+    *,
+    refresh: bool = False,
+    log_cb: Callable[[str], None] | None = None,
+) -> Path | None:
+    """Locate the active build's `Res.dat`, optionally refreshing the local cached copy."""
+    root = Path(game_root or cfg.GAME_ROOT)
+    man_dir = cfg.CACHE_DIR / "cdn_manifests"
+    region = (cfg.get_cdn_region() or "global").strip().lower()
+    is_cdn = cfg.is_cdn_workspace_root(root)
+    candidates: list[Path] = []
+    if is_cdn:
+        candidates = sorted(
+            man_dir.glob(f"nap_res_{region}_*.dat"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if not candidates:
+            candidates = discover_cached_res_dats()
+    else:
+        local = man_dir / "local_res.dat"
+        if local.is_file() and local.stat().st_size > 1_000_000:
+            candidates = [local]
+        else:
+            candidates = discover_cached_res_dats()[:1]
+
+    idx_blk = cfg.resolve_blk_path(root, indexer.NAP_INDEX_BLK_NAME)
+    need_refresh = False
+    if refresh and idx_blk is not None and idx_blk.is_file():
+        if not candidates:
+            need_refresh = True
+        else:
+            try:
+                need_refresh = candidates[0].stat().st_mtime < idx_blk.stat().st_mtime
+            except OSError:
+                need_refresh = True
+    if need_refresh and cfg.can_run_cli():
+        if callable(log_cb):
+            log_cb("[What's New] Refreshing local Res.dat from the current game build...")
+        cache_file = man_dir / "local_res.dat"
+        try:
+            raw = indexer.extract_nap_res_dat(idx_blk, cache_file=cache_file)
+        except Exception:
+            raw = None
+        if raw and cache_file.is_file():
+            candidates = [cache_file]
+    return candidates[0] if candidates else None
+
+
+def _read_baseline_meta(state_dir: Path) -> dict:
+    try:
+        data = json.loads((state_dir / "baseline.json").read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_baseline_meta(state_dir: Path, meta: dict) -> None:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    tmp = state_dir / "baseline.json.tmp"
+    tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    os.replace(tmp, state_dir / "baseline.json")
+
+
+def _copy_baseline(src: Path, state_dir: Path) -> Path:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    dest = state_dir / "baseline.dat"
+    tmp = state_dir / "baseline.dat.tmp"
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dest)
+    return dest
+
+
+def _current_meta(game_root: Path, current_path: Path, digest: str, revision: str, platform: str) -> dict:
+    return {
+        "game_root": str(Path(game_root).expanduser().resolve()),
+        "platform": platform,
+        "revision": revision,
+        "source_file": str(current_path),
+        "sha256": digest,
+        "size": current_path.stat().st_size,
+        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
+def _is_valid_res_dat_file(path: Path) -> bool:
+    try:
+        parsed = indexer.parse_nap_res_dat(path.read_bytes())
+    except Exception:
+        return False
+    return bool(parsed.get("n_blocks") or parsed.get("n_assets") or parsed.get("n_bundles"))
+
+
+def reset_patch_diff_baseline(state_dir: str | Path | None = None) -> None:
+    base = patch_diff_dir(state_dir)
+    for name in ("baseline.dat", "baseline.dat.tmp", "baseline.json", "baseline.json.tmp"):
+        try:
+            (base / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def check_for_patch_diff(
+    game_root: Path | None = None,
+    *,
+    state_dir: str | Path | None = None,
+    current_path: str | Path | None = None,
+    refresh: bool = True,
+    include_mapped: bool = True,
+    log_cb: Callable[[str], None] | None = None,
+) -> dict:
+    """Compare the active `Res.dat` against the previous baseline and persist the new baseline."""
+    root = Path(game_root or cfg.GAME_ROOT).expanduser()
+    try:
+        root_key = str(root.resolve())
+    except OSError:
+        root_key = str(root)
+    base = patch_diff_dir(state_dir)
+    result = {
+        "status": "unavailable",
+        "message": "",
+        "game_root": root_key,
+        "current_path": "",
+        "baseline_path": str(base / "baseline.dat"),
+        "revision": "",
+        "platform": "",
+        "report": {},
+        "mapped": {},
+        "mapped_total": 0,
+        "has_new_assets": False,
+        "added_count": 0,
+    }
+    try:
+        gv = cfg.collect_game_version(root)
+        revision = str(gv.get("res_revision") or "")
+        platform = str(gv.get("platform") or "")
+    except Exception:
+        revision = ""
+        platform = ""
+    result["revision"] = revision
+    result["platform"] = platform
+
+    cur = Path(current_path).expanduser() if current_path else find_current_res_dat(root, refresh=False, log_cb=log_cb)
+    meta = _read_baseline_meta(base)
+    if meta and meta.get("game_root") and meta.get("game_root") != result["game_root"]:
+        reset_patch_diff_baseline(base)
+        meta = {}
+    if cur is None:
+        result["message"] = "No cached Res.dat manifest is available yet. Rebuild the asset index once, then this panel can compare future game updates automatically."
+        return result
+    try:
+        if cur.stat().st_size <= 1_000_000:
+            result["message"] = "The active Res.dat manifest is too small to compare."
+            return result
+    except OSError as exc:
+        result["status"] = "error"
+        result["message"] = f"Could not read Res.dat: {exc}"
+        return result
+
+    if refresh and meta and revision and meta.get("revision") and revision != meta.get("revision"):
+        refreshed = find_current_res_dat(root, refresh=True, log_cb=log_cb)
+        if refreshed is not None:
+            cur = refreshed
+    result["current_path"] = str(cur)
+    try:
+        digest = _sha256_file(cur)
+    except OSError as exc:
+        result["status"] = "error"
+        result["message"] = f"Could not hash Res.dat: {exc}"
+        return result
+
+    baseline = base / "baseline.dat"
+    if not baseline.is_file() or not meta:
+        if not _is_valid_res_dat_file(cur):
+            result["status"] = "error"
+            result["message"] = "The active Res.dat manifest is corrupt or empty; the baseline was not saved."
+            return result
+        try:
+            _copy_baseline(cur, base)
+            _write_baseline_meta(base, _current_meta(root, cur, digest, revision, platform))
+        except OSError as exc:
+            result["status"] = "error"
+            result["message"] = f"Could not save the first patch-diff baseline: {exc}"
+            return result
+        result["status"] = "first_run"
+        result["message"] = "Baseline saved. Future game updates will appear here automatically."
+        return result
+
+    if digest == str(meta.get("sha256") or ""):
+        try:
+            _write_baseline_meta(base, _current_meta(root, cur, digest, revision, platform))
+        except OSError:
+            pass
+        result["status"] = "no_change"
+        result["message"] = "No game asset changes detected since the last check."
+        return result
+
+    try:
+        report = diff_res_dat_files(baseline, cur)
+        mapped = (
+            map_blocks_to_catalog_assets(
+                report.get("added_blocks") or [],
+                added_asset_hashes=report.get("added_asset_hashes"),
+                added_bundle_hashes=report.get("added_bundle_hashes"),
+                shared_blocks_count=report.get("shared_blocks_count"),
+            )
+            if include_mapped
+            else {}
+        )
+    except Exception as exc:
+        result["status"] = "error"
+        result["message"] = f"Could not compare game manifests: {exc}"
+        return result
+
+    try:
+        prev_baseline = base / "previous_baseline.dat"
+        if baseline.is_file():
+            shutil.copy2(baseline, prev_baseline)
+            result["previous_baseline_path"] = str(prev_baseline)
+        _copy_baseline(cur, base)
+        _write_baseline_meta(base, _current_meta(root, cur, digest, revision, platform))
+    except OSError as exc:
+        result["status"] = "error"
+        result["message"] = f"Patch diff found changes but the new baseline could not be saved: {exc}"
+        return result
+
+    mapped_total = sum(
+        len(mapped.get(k) or ())
+        for k in ("characters", "monsters", "npcs", "weapons", "props", "maps", "spine", "ui_sprites")
+    ) if mapped else 0
+    added_count = (
+        len(report.get("added_blocks") or ())
+        + int(report.get("added_asset_hashes_count") or 0)
+        + int(report.get("added_bundle_hashes_count") or 0)
+    )
+    result.update({
+        "status": "update",
+        "message": (
+            f"Game update detected: {mapped_total} new catalog asset(s), "
+            f"+{len(report.get('added_blocks') or ()):,} .blk"
+        ),
+        "report": report,
+        "mapped": mapped,
+        "mapped_total": mapped_total,
+        "added_count": added_count,
+        "has_new_assets": bool(added_count or mapped_total),
+    })
+    return result
+
+
+def check_for_patch_diff_async(
+    on_result: Callable[[dict], None],
+    *,
+    game_root: Path | None = None,
+    state_dir: str | Path | None = None,
+    current_path: str | Path | None = None,
+    refresh: bool = True,
+    include_mapped: bool = True,
+) -> threading.Thread:
+    def _worker():
+        res = check_for_patch_diff(
+            game_root,
+            state_dir=state_dir,
+            current_path=current_path,
+            refresh=refresh,
+            include_mapped=include_mapped,
+        )
+        if callable(on_result):
+            on_result(res)
+
+    th = threading.Thread(target=_worker, name="oz-patch-diff", daemon=True)
+    th.start()
+    return th

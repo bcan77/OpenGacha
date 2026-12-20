@@ -16,6 +16,10 @@ from mathutils import Matrix as _Mat, Quaternion as _Quat, Vector as _Vec
 
 def _load_blender_cfg() -> dict:
     cfg_env = os.environ.get("OPENZENLESS_BLENDER_CFG", "").strip()
+    if len(cfg_env) >= 2 and cfg_env[0] == cfg_env[-1] and cfg_env[0] in ("'", '"'):
+        cfg_env = cfg_env[1:-1].strip()
+    if cfg_env:
+        cfg_env = os.path.expanduser(os.path.expandvars(cfg_env))
     if cfg_env and os.path.isfile(cfg_env):
         with open(cfg_env, "r", encoding="utf-8") as _fh:
             return _json.load(_fh)

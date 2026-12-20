@@ -273,6 +273,41 @@ class UpdaterAndTelemetryTests(unittest.TestCase):
             finally:
                 cfg.CONFIG_FILE = old_cfg
 
+    def test_crash_telemetry_payload_keeps_long_displayed_message_and_traceback(self):
+        posted: list[tuple[str, dict]] = []
+
+        def _fake_open(req, timeout=0):
+            posted.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+            return _FakeHttpResponse({"ok": True})
+
+        long_msg = "Client error detail: " + ("E" * 1900)
+        long_tb = "T" * 11000
+        with (
+            mock.patch.object(cfg, "is_telemetry_enabled", return_value=True),
+            mock.patch.object(cfg, "get_or_create_anonymous_salt", return_value="testsalt"),
+            mock.patch("urllib.request.urlopen", side_effect=_fake_open),
+        ):
+            res = telemetry.send_crash_telemetry(
+                {
+                    "fingerprint": "fp-long",
+                    "context": "export",
+                    "title": "Export failed",
+                    "message": long_msg,
+                    "traceback": long_tb,
+                    "breadcrumbs": [],
+                },
+                app_version="1.5.2",
+                endpoint="https://example.workers.dev",
+            )
+        self.assertEqual(res.get("status"), "ok")
+        payload = posted[0][1]
+        self.assertEqual(payload["message"], long_msg)
+        self.assertEqual(payload["traceback"], long_tb)
+
+        worker_src = (Path(__file__).resolve().parent.parent / "workers" / "dau-counter" / "src" / "index.js").read_text(encoding="utf-8")
+        self.assertIn("normalizeText(body?.message, 2000)", worker_src)
+        self.assertIn("normalizeText(body?.traceback, 12000)", worker_src)
+
     def test_d1_worker_schema_sql_deduplicates_daily_pings(self):
         schema_path = Path(__file__).resolve().parent.parent / "workers" / "dau-counter" / "schema.sql"
         conn = sqlite3.connect(":memory:")

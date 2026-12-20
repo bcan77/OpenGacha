@@ -1,7 +1,7 @@
-"""OpenZenless — OpenIV-style ZZZ proprietary file viewer & batch exporter."""
+"""OpenGacha (Zenless Zone Zero module) — multi-game proprietary asset viewer & batch exporter."""
 from __future__ import annotations
 
-__version__ = "1.5.2"
+__version__ = "2.0.0"
 
 from . import config
 config.configure_gpu_env()

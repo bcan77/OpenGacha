@@ -240,8 +240,13 @@ def capture_error_report(
     details: str = "",
     save: bool = True,
     reports_dir: Path | None = None,
+    wait_for_telemetry: bool = False,
 ) -> dict:
-    """Capture, redact, deduplicate, and optionally persist a structured crash/error report."""
+    """Capture, redact, deduplicate, and optionally persist a structured crash/error report.
+
+    When ``wait_for_telemetry`` is true, auto-submission is sent synchronously so fatal
+    startup errors are not lost when the process exits immediately afterwards.
+    """
     tb_raw = ""
     exc_title = ""
     exc_msg = ""
@@ -311,11 +316,39 @@ def capture_error_report(
         try:
             from . import telemetry
 
-            telemetry.send_crash_telemetry_async(report)
-            report["auto_submitted"] = True
+            if wait_for_telemetry:
+                res = telemetry.send_crash_telemetry(report, timeout=3.0)
+                report["auto_submitted"] = str(res.get("status") or "") == "ok"
+            else:
+                telemetry.send_crash_telemetry_async(report)
+                report["auto_submitted"] = True
         except Exception:
             pass
     return report
+
+
+def report_handled_error(
+    *,
+    title: str,
+    message: str,
+    context: str = "runtime",
+    details: str = "",
+    exc_info=None,
+    wait_for_telemetry: bool = False,
+) -> dict:
+    """Capture and auto-submit an error that was caught and displayed to the user.
+
+    Handled error dialogs bypass the uncaught-exception hooks, so callers must route
+    the exact user-visible message here for telemetry/crash-log parity.
+    """
+    return capture_error_report(
+        exc_info=exc_info,
+        title=title,
+        message=message,
+        context=context,
+        details=details or ("" if exc_info is not None else message),
+        wait_for_telemetry=wait_for_telemetry,
+    )
 
 
 def list_crash_reports(limit: int = 20, reports_dir: Path | None = None) -> list[dict]:

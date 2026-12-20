@@ -334,6 +334,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Saved ZZZ files to: {out}")
             return 0
         except Exception as ex:
+            rep = error_reporting.report_handled_error(
+                exc_info=ex,
+                title="Phone import failed",
+                message=str(ex),
+                context="cli:phone",
+                wait_for_telemetry=True,
+            )
+            _cli_print_report(rep)
             print(f"Error: {ex}", file=sys.stderr)
             return 1
 
@@ -426,6 +434,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Saved official ZZZ PC build to: {out}")
             return 0
         except Exception as ex:
+            rep = error_reporting.report_handled_error(
+                exc_info=ex,
+                title=f"CLI {cmd} failed",
+                message=str(ex),
+                context=f"cli:{cmd}",
+                wait_for_telemetry=True,
+            )
+            _cli_print_report(rep)
             print(f"Error: {ex}", file=sys.stderr)
             return 1
 

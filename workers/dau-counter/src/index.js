@@ -176,7 +176,7 @@ async function handleExportTelemetry(request, env) {
   const status = ALLOWED_STATUS.has(rawStatus) ? rawStatus : "done";
   const durationMs = Math.max(0, Math.min(86_400_000, Math.floor(Number(body?.duration_ms) || 0)));
   const itemCount = Math.max(1, Math.min(10_000, Math.floor(Number(body?.item_count) || 1)));
-  const errorCode = normalizeText(body?.error_code, 120);
+  const errorCode = normalizeText(body?.error_code, 500);
   const nowEpoch = Math.floor(Date.now() / 1000);
 
   await recordDailySession(env, day, clientHash, osName, appVersion, nowEpoch);
@@ -209,8 +209,8 @@ async function handleCrashTelemetry(request, env) {
   if (!allowed) return jsonResponse({ ok: false, error: "Rate limited" }, 429);
 
   const title = normalizeText(body?.title || "Unexpected Error", 180);
-  const message = normalizeText(body?.message, 500);
-  const traceback = normalizeText(body?.traceback, 6000);
+  const message = normalizeText(body?.message, 2000);
+  const traceback = normalizeText(body?.traceback, 12000);
   const context = normalizeText(body?.context || "runtime", 48);
   const fp = normalizeText(body?.fingerprint, 32) || (await sha256Hex(`${context}:${title}`)).slice(0, 16);
   const breadcrumbs = Array.isArray(body?.breadcrumbs)

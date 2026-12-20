@@ -1,0 +1,18 @@
+[workspace]
+members = [
+    "crates/og-acl",
+    "crates/og-core",
+    "crates/og-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/bcan77/OpenGacha"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

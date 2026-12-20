@@ -1,0 +1,219 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 2.0.0)"
+        required: true
+        default: "2.0.0"
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            V="${{ github.event.inputs.version }}"
+          else
+            V="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build opengacha-rs (Linux)
+        run: cargo build --release -p og-cli
+
+      - name: Install AppImage build deps & Pillow
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y desktop-file-utils python3-pil
+
+      - name: Build AppImage
+        run: bash packaging/build_appimage.sh "${{ steps.ver.outputs.version }}"
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opengacha-linux
+          path: dist/OpenGacha-*.AppImage
+
+  build-windows:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      artifact-id: ${{ steps.upload_win.outputs.artifact-id }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            V="${{ github.event.inputs.version }}"
+          else
+            V="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Install MinGW-w64 & build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64 gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 osslsigncode python3-pil
+
+      - name: Install Rust toolchain (x86_64-pc-windows-gnu)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Build opengacha-rs.exe (Windows)
+        run: cargo build --release --target x86_64-pc-windows-gnu -p og-cli
+
+      - name: Build Windows launcher executable (Authenticode-safe RCDATA)
+        run: bash packaging/build_windows_exe.sh "${{ steps.ver.outputs.version }}"
+
+      - name: Upload unsigned Windows artifact
+        id: upload_win
+        uses: actions/upload-artifact@v4
+        with:
+          name: opengacha-windows-unsigned
+          path: dist/OpenGacha-*-x86_64.exe
+
+  sign-windows:
+    needs: build-windows
+    runs-on: windows-latest
+    env:
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+      WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
+      WINDOWS_SIGN_PASS: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download unsigned Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: opengacha-windows-unsigned
+          path: unsigned
+
+      - name: Sign via SignPath Foundation (Free OSS — preferred)
+        id: sign_signpath
+        if: ${{ env.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'opengacha' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ needs.build-windows.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: Azure Login (OIDC for Azure Trusted Signing)
+        if: ${{ steps.sign_signpath.outcome == 'skipped' && vars.AZURE_TRUSTED_SIGNING_ENDPOINT != '' }}
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign via Azure Trusted Signing
+        id: sign_azure
+        if: ${{ steps.sign_signpath.outcome == 'skipped' && vars.AZURE_TRUSTED_SIGNING_ENDPOINT != '' }}
+        uses: azure/trusted-signing-action@v0.5.0
+        with:
+          azure-trusted-signing-account-endpoint: ${{ vars.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          certificate-profile-name: ${{ vars.AZURE_CERT_PROFILE_NAME }}
+          files-folder: unsigned
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Sign via PFX Secret (signtool.exe)
+        id: sign_pfx
+        if: ${{ steps.sign_signpath.outcome == 'skipped' && steps.sign_azure.outcome == 'skipped' && env.WINDOWS_CERT_PFX_B64 != '' }}
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_B64))
+          $st = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Filter signtool.exe -Recurse | Where-Object FullName -like "*x64*" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          New-Item -ItemType Directory -Force -Path signed | Out-Null
+          Get-ChildItem unsigned -Filter "*.exe" | ForEach-Object {
+            $dst = Join-Path "signed" $_.Name
+            Copy-Item $_.FullName $dst -Force
+            if ($env:WINDOWS_SIGN_PASS) {
+              & $st sign /f $pfx /p $env:WINDOWS_SIGN_PASS /fd SHA256 /d "OpenGacha" /du "https://github.com/bcan77/OpenGacha" /tr "http://timestamp.digicert.com" /td SHA256 $dst
+            } else {
+              & $st sign /f $pfx /fd SHA256 /d "OpenGacha" /du "https://github.com/bcan77/OpenGacha" /tr "http://timestamp.digicert.com" /td SHA256 $dst
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $st verify /pa $dst
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+
+      - name: Stage final Windows executable
+        shell: bash
+        run: |
+          mkdir -p dist-signed
+          if [ -d signed ] && ls signed/*.exe >/dev/null 2>&1; then
+            cp signed/*.exe dist-signed/
+          elif [ "${{ steps.sign_azure.outcome }}" = "success" ]; then
+            cp unsigned/*.exe dist-signed/
+          else
+            cp unsigned/*.exe dist-signed/
+            echo "WARNING: No Windows code-signing secret configured; releasing unsigned binary." >> "$GITHUB_STEP_SUMMARY"
+            echo "See docs/WINDOWS_CODE_SIGNING.md to enable free SignPath Foundation or Azure Trusted Signing." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload final Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opengacha-windows
+          path: dist-signed/OpenGacha-*.exe
+
+  publish-release:
+    needs: [build-linux, build-windows, sign-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Linux AppImage artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: opengacha-linux
+          path: release_assets/linux
+
+      - name: Download final Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: opengacha-windows
+          path: release_assets/windows
+
+      - name: Keep final assets only & generate SHA256SUMS.txt
+        run: |
+          mkdir -p final
+          cp release_assets/linux/OpenGacha-*.AppImage final/
+          cp release_assets/windows/OpenGacha-*.exe final/
+          (cd final && sha256sum OpenGacha-* > SHA256SUMS.txt)
+          ls -lh final/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: final/*
+          generate_release_notes: true

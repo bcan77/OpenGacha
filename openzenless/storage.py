@@ -9,6 +9,7 @@ from . import config as cfg
 
 
 _COMPONENT_SPECS: tuple[tuple[str, str, str, bool], ...] = (
+    ("opengacha_rs", "OpenGacha Native Rust Engine (opengacha-rs)", "opengacha-rs", True),
     ("blender", "Blender Portable (4.2 LTS)", "blender", True),
     ("wine", "Wine WoW64 Runtime", "wine", True),
     ("dotnet", ".NET 9 SDK Runtime", "dotnet", True),
@@ -16,7 +17,7 @@ _COMPONENT_SPECS: tuple[tuple[str, str, str, bool], ...] = (
     ("vgmstream", "vgmstream-cli Audio Decoder", "vgmstream", True),
     ("adb", "Android Platform-Tools (adb)", "platform-tools", True),
     ("animewwise", "Legacy AnimeWwise Data", "AnimeWwise", False),
-    ("openzenless_rs", "openzenless-rs Native Accelerator", "openzenless-rs", False),
+    ("openzenless_rs", "Legacy openzenless-rs Binary", "openzenless-rs", False),
 )
 
 
@@ -61,6 +62,22 @@ def scan_storage_components(game_root: Path | None = None) -> dict:
             "can_remove": exists,
             "can_reinstall": reinstallable,
         })
+
+    if cfg.GAMES_DIR.is_dir():
+        for gdir in sorted(cfg.GAMES_DIR.iterdir()):
+            if not gdir.is_dir():
+                continue
+            sz = dir_size_bytes(gdir)
+            tools_total += sz
+            components.append({
+                "id": f"game:{gdir.name}",
+                "name": f"Game Module: {gdir.name}",
+                "path": str(gdir),
+                "installed": True,
+                "size_bytes": sz,
+                "can_remove": True,
+                "can_reinstall": False,
+            })
 
     cache_specs: list[tuple[str, str, Path, bool, str]] = [
         ("audio_preview", "Audio Preview WAV Cache", cfg.CACHE_DIR / "audio_preview", True, "Temporary decoded .wav audio previews"),
@@ -108,7 +125,19 @@ def scan_storage_components(game_root: Path | None = None) -> dict:
 
 
 def remove_component(comp_id: str) -> tuple[bool, str]:
-    """Delete an installed portable tool folder strictly inside `cfg.TOOLS_DIR`."""
+    """Delete an installed portable tool folder or game module strictly inside `cfg.TOOLS_DIR` / `cfg.GAMES_DIR`."""
+    if comp_id.startswith("game:"):
+        gid = comp_id.split(":", 1)[1].strip()
+        if not gid or "/" in gid or "\\" in gid or gid in (".", ".."):
+            return False, f"Invalid game module ID: {comp_id}"
+        target = (cfg.GAMES_DIR / gid).resolve()
+        games_root = cfg.GAMES_DIR.resolve()
+        if games_root not in target.parents:
+            return False, "Refused: game module path resolves outside games directory"
+        if not target.exists():
+            return True, f"Game module {gid} is not installed."
+        shutil.rmtree(target, ignore_errors=False)
+        return True, f"Removed game module {gid}"
     match = next((s for s in _COMPONENT_SPECS if s[0] == comp_id), None)
     if match is None:
         return False, f"Unknown component: {comp_id}"

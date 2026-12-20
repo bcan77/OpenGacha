@@ -18,7 +18,7 @@ class RunBatStaticTests(unittest.TestCase):
     def test_run_bat_uses_sys32_tar_launch_log_and_safe_expansion(self):
         bat = Path(__file__).resolve().parent.parent / "run.bat"
         txt = bat.read_text(encoding="utf-8", errors="replace")
-        self.assertIn(r'%SYS32%\tar.exe', txt)
+        self.assertIn(r'!SYS32!\tar.exe', txt)
         self.assertIn("LAUNCH_LOG", txt)
         self.assertIn(":fail_setup", txt)
         self.assertIn(":check_py", txt)
@@ -30,6 +30,54 @@ class RunBatStaticTests(unittest.TestCase):
         # Verify no variable assigned inside `if (...)` is referenced via %VAR% inside that same block
         self.assertNotIn("%UV_DL_OK%", txt)
         self.assertNotIn("%UV_EXT_OK%", txt)
+        # Requirements changes must trigger a pip update instead of reusing a stale shared venv
+        self.assertIn("REQ_HASH_FILE", txt)
+        self.assertIn(":req_hash_matches", txt)
+        self.assertIn(":write_req_hash", txt)
+        self.assertIn(":install_reqs", txt)
+        self.assertLess(txt.index(":req_hash_matches"), txt.index(":ready_venv"))
+        # VC++ redist checks must cover ARM64 as well as x64 and normalize WOW64 architecture
+        self.assertLess(txt.index('set "WIN_ARCH=%PROCESSOR_ARCHITECTURE%"'), txt.index(":parse_args"))
+        self.assertIn("vc_redist.arm64.exe", txt)
+        self.assertIn(":ensure_vcredist", txt)
+        self.assertIn("Microsoft.VCRedist.2015+.arm64", txt)
+        self.assertLess(txt.index(":ensure_vcredist"), txt.index(":fail_setup"))
+
+
+class WindowsLauncherStaticTests(unittest.TestCase):
+    def test_launcher_forwards_repair_and_writes_crash_reports(self):
+        src = (Path(__file__).resolve().parent.parent / "packaging" / "win_launcher.cpp").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("WriteLauncherCrashReportW", src)
+        self.assertIn('flag_repair ? L" --repair" : L""', src)
+        self.assertIn("crash_reports", src)
+
+    def test_launcher_and_config_share_extended_vm_display_tokens(self):
+        from openzenless import config as cfg
+        launcher = (Path(__file__).resolve().parent.parent / "packaging" / "win_launcher.cpp").read_text(encoding="utf-8", errors="replace")
+        for tok in ("standard vga", "basic display", "svga", "qemu", "parsec", "teamviewer", "virtual display"):
+            self.assertIn(tok, cfg._WINDOWS_VM_DISPLAY_TOKENS)
+            self.assertIn(f'L"{tok}"', launcher)
+
+    def test_handled_error_paths_capture_user_visible_messages(self):
+        gui_src = (Path(__file__).resolve().parent.parent / "openzenless" / "gui.py").read_text(encoding="utf-8", errors="replace")
+        for token in (
+            "Export failed (",
+            "Asset map failed",
+            "Tool installation failed",
+            "CDN info query failed",
+            "CDN download failed",
+            "ADB install failed",
+            "Wireless ADB failed",
+            "ADB import failed",
+            "3D viewer dependency install failed",
+            "OpenGacha startup failed",
+        ):
+            self.assertIn(token, gui_src)
+        panels_src = (Path(__file__).resolve().parent.parent / "openzenless" / "ui_panels.py").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("report_handled_error", panels_src)
+        cli_src = (Path(__file__).resolve().parent.parent / "openzenless" / "cli.py").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("Phone import failed", cli_src)
+        self.assertIn("CLI {cmd} failed", cli_src)
 
 
 class PcGameDetectionTests(unittest.TestCase):

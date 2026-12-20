@@ -1,0 +1,80 @@
+{
+  "id": "zzz",
+  "name": "Zenless Zone Zero",
+  "version": "2.0.0",
+  "short_code": "ZZZ // NAP",
+  "subtitle": "Agents, Bangboo, Enemies, Maps, Wwise Audio, TextMap & Native 3D Studio",
+  "engine_tag": "UNITY // MHY1 // WWISE",
+  "branch": "ZenlessZoneZero",
+  "status": "available",
+  "accent_color": "#f5d800",
+  "python_package": "openzenless",
+  "entrypoint": "openzenless.gui:open_zzz_explorer",
+  "rust_adapter": "crates/og-core/src/games/zzz",
+  "icon_path": "assets/games/zzz_icon.png",
+  "logo_path": "assets/games/zzz_logo.png",
+  "hyp_biz": "nap_global",
+  "assets": [
+    "assets/games/zzz_icon.png",
+    "assets/games/zzz_logo.png",
+    "assets/prebuilt_index.zip",
+    "assets/toon_presets",
+    "texture_sections_index.json"
+  ],
+  "components": [
+    {
+      "id": "zzz_module",
+      "name": "ZZZ Explorer Module & OZ v5 Index",
+      "description": "Curated UI explorer, OZ v5 prebuilt index snapshot, toon shader presets & texture section map.",
+      "required": true,
+      "category": "module",
+      "size_hint": "~18 MB",
+      "install_kind": "game_module"
+    },
+    {
+      "id": "opengacha_rs",
+      "name": "OpenGacha Native Rust Engine (opengacha-rs)",
+      "description": "Zero-dependency Unity/mhy1/UnityFS/ACL v2/WEM/GLB & parallel indexer binary.",
+      "required": true,
+      "category": "engine",
+      "size_hint": "~5 MB",
+      "install_kind": "rust_engine"
+    },
+    {
+      "id": "extractor_legacy",
+      "name": "Legacy AnimeStudio.CLI + Runtime",
+      "description": "Optional .NET 9 (plus portable Wine on Linux) fallback for FBX rigs & raw shader exports.",
+      "required": false,
+      "category": "tool",
+      "size_hint": "~180 MB",
+      "install_kind": "tool_extractor"
+    },
+    {
+      "id": "vgmstream",
+      "name": "vgmstream-cli Audio Fallback",
+      "description": "Optional Wwise .wem decoder fallback for edge-case soundbank codecs.",
+      "required": false,
+      "category": "tool",
+      "size_hint": "~4 MB",
+      "install_kind": "tool_vgmstream"
+    },
+    {
+      "id": "blender",
+      "name": "Blender 4.2 LTS Portable",
+      "description": "Optional headless FBX-to-GLB/rigged .blend conversion with ZZZ Toon Shader setup.",
+      "required": false,
+      "category": "tool",
+      "size_hint": "~310 MB",
+      "install_kind": "tool_blender"
+    },
+    {
+      "id": "adb",
+      "name": "Android Platform-Tools (ADB)",
+      "description": "Optional USB/Wi-Fi importer for pulling game files directly from Android devices.",
+      "required": false,
+      "category": "tool",
+      "size_hint": "~12 MB",
+      "install_kind": "tool_adb"
+    }
+  ]
+}

@@ -1,0 +1,2235 @@
+//! Native zero-runtime-dependency Phase 4 multi-game CLI for OpenGacha (`opengacha-rs`).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use og_core::anim::{build_workspace_tos, export_anim_yaml, UnityAnimationClip};
+use og_core::audio_decode::{decode_wem_files_parallel, decode_wem_to_wav};
+use og_core::audio_map::{
+    build_audio_map_from_game_root, build_audio_map_from_records, harvest_event_names, load_ozam,
+    parse_voicedata_text, scan_audio_pcks, AudioMap,
+};
+use og_core::containers::{
+    detect_magic, extract_bnk_wems, extract_pck_entries, format_hex_dump, human_size, parse_akpk,
+    parse_bnk, AkpkEntryKind,
+};
+use og_core::hash::FastU64Set;
+use og_core::bundle::parse_any_bundle;
+use og_core::game::GameProfile;
+use og_core::indexer::{dump_oz_index_jsonl, scan_blocks_dir_for};
+use og_core::lighting::extract_scene_lights;
+use og_core::mesh::{export_mesh_glb, export_mesh_obj, export_scene_glb, UnityMesh};
+use og_core::res_dat::NapResDat;
+use og_core::sophon::decode_sophon_manifest;
+use og_core::textmap::parse_zzz_flatbuffer_textmap;
+use og_core::texture::{
+    crop_sprite_rgba, decode_texture_rgba_in_cab, texture_format_name, write_png_rgba, UnitySprite,
+    UnityTexture2D,
+};
+use og_core::unity::{
+    cab_basename_lower, class_id_from_name, class_id_name, SerializedFile, UnityAssetBundle,
+    UnityFont, UnityGameObject, UnityMaterial, UnityTransform, UnityWorkspace,
+};
+use og_core::{resolve_files_root, OzError, Result};
+use rayon::prelude::*;
+use regex::RegexBuilder;
+use serde_json::json;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn print_help() {
+    println!(
+        "\
+opengacha-rs {VERSION} (Phase 4 — multi-game UnityFS + mhy0/mhy1 + native OZ indexer + ACL v2 + WEM->WAV)
+
+USAGE:
+    opengacha-rs [--game <auto|zzz|genshin|hsr|hi3|unity>] <COMMAND> [OPTIONS]
+
+COMMANDS:
+    games [--json]
+        List supported game profiles and native engine capabilities.
+    inspect <file> [--hex <bytes>]
+        Detect container magic, size, container summary, and optional hex dump.
+    bundle-list, blk-list <file> [--objects] [--limit <N>]
+        Decrypt UnityFS or mhy0/mhy1 .blk bundles and list CAB entries (and Unity objects with --objects).
+    bundle-unpack, blk-unpack <file> --out <dir> [--text-assets-only]
+        Decrypt and unpack raw CAB files or TextAssets from a bundle file.
+    dump-index [<blk_or_dir>...] [--blk-list <file>] [--base-dir <dir>] --out <file.jsonl>
+        Pure-Rust parallel Rayon drop-in replacement for AnimeStudio AS_DUMP_OZ_INDEX JSONL dumping.
+    export <blk_or_dir>... --out <dir> [OPTIONS]
+        Drop-in pure-Rust AnimeStudio.CLI replacement (no Wine / .NET).
+        Options: --blk-list <file> --types <csv> --mode convert|raw|json --filter <substr>
+                 --filter-regex <rx> --container-hash-file <file> --cab-filter <substr>
+                 --group-assets bytype|bysource --format glb|obj --scene [--scene-out <glb>]
+    extract-lights --map-name <name> --out <scene_lights.json> [--max-lights 512] [--target <blk[::cab]>]... [--targets-file <tsv>]
+        Extract Unity Light + RenderSettings scene lighting JSON cleanly without AnimeStudio.CLI.
+    scan-blks <blocks_dir> [--out <map.json>] [--types <csv>] [--filter <substr>] [--limit <N>]
+        Parallel Rayon scan across all bundle files (.blk/.asb/.unity3d/.bundle) in a directory.
+    pck-list <file.pck> [--map <ozam>] [--limit <N>]
+        List AKPK entry counts and sample/all entries (with optional .ozam path mapping).
+    pck-extract <file.pck> --out <dir> [--map <ozam>] [--ext-only] [--extract-bnk] [--wav]
+        Extract .bnk/.wem payloads from a Wwise .pck organized by .ozam paths (with parallel WAV decode).
+    wem-decode <in.wem_or_dir>... [--out <out.wav_or_dir>] [--jobs <tsv>] [--delete-wem]
+        Decode Wwise .wem (Vorbis 0xFFFF / PCM / ADPCM) to PCM16 .wav without vgmstream-cli.
+    audio-map stats --map <ozam> [--root <game_root>]
+        Inspect an .ozam map and optionally measure live .pck EXT coverage.
+    audio-map lookup --map <ozam> <key...>
+        Resolve one or more 16-hex EXT hashes or 32-bit WEM IDs.
+    audio-map build --out <ozam> [--root <game_root>] [--voicedata <file_or_dir>...]
+        Build an .ozam map directly from a game install (--root) or extracted VoiceData files.
+    res-dat <file.dat> [--resolve-path <u64>]... [--resolve-bundle <u64>]... [--no-deps]
+        Parse ZZZ Res.dat (v3.3 44B / v3.4+ 36B) and resolve .blk dependency closures.
+    textmap <file.bin_or_blk> [--search <query>] [--limit <N>] [--out <file.json|.srt>]
+        Decode a ZZZ FlatBuffer localization TextMap TextAsset (raw binary or inside a .blk).
+    sophon <manifest.pb> [--filter <substr>] [--limit <N>]
+        Decode a raw Sophon protobuf manifest and summarize assets/chunks/bytes.
+    --version, -V
+        Print version information.
+    --help, -h
+        Print this help text."
+    );
+}
+
+fn require_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| OzError::InvalidFormat(format!("Missing value after {flag}")))
+}
+
+fn parse_u64_id(s: &str) -> Result<u64> {
+    let trimmed = s.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16)
+            .map_err(|e| OzError::InvalidFormat(format!("Invalid hex u64 '{s}': {e}")))
+    } else {
+        trimmed
+            .parse::<u64>()
+            .map_err(|e| OzError::InvalidFormat(format!("Invalid u64 '{s}': {e}")))
+    }
+}
+
+fn cmd_inspect(args: &[String]) -> Result<()> {
+    let mut file: Option<PathBuf> = None;
+    let mut hex_bytes: usize = 0;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--hex" => {
+                hex_bytes = require_arg(args, &mut i, "--hex")?
+                    .parse::<usize>()
+                    .map_err(|e| OzError::InvalidFormat(format!("Invalid --hex count: {e}")))?;
+            }
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => {
+                if file.is_some() {
+                    return Err(OzError::InvalidFormat(format!(
+                        "Unexpected argument: {pos}"
+                    )));
+                }
+                file = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+
+    let path = file.ok_or_else(|| OzError::InvalidFormat("inspect requires <file>".into()))?;
+    let meta = fs::metadata(&path)?;
+    let (magic, head) = detect_magic(&path);
+    println!("File: {}", path.display());
+    println!("Size: {} bytes ({})", meta.len(), human_size(meta.len()));
+    println!("Type: {magic}");
+
+    if head.starts_with(b"AKPK") {
+        let ak = parse_akpk(&path)?;
+        let n_bnk = ak
+            .entries
+            .iter()
+            .filter(|e| e.kind == AkpkEntryKind::Bnk)
+            .count();
+        let n_wem = ak
+            .entries
+            .iter()
+            .filter(|e| e.kind == AkpkEntryKind::Wem)
+            .count();
+        let n_ext = ak
+            .entries
+            .iter()
+            .filter(|e| e.kind == AkpkEntryKind::Ext)
+            .count();
+        println!(
+            "AKPK: version={} header={}B entries={} (BNK={}, WEM={}, EXT={})",
+            ak.version,
+            ak.header_size,
+            ak.entries.len(),
+            n_bnk,
+            n_wem,
+            n_ext
+        );
+    } else if head.starts_with(b"BKHD") {
+        let raw = fs::read(&path)?;
+        let bnk = parse_bnk(&raw)?;
+        println!(
+            "BNK: version={} bank_id={} chunks={:?} wems={}",
+            bnk.version,
+            bnk.bank_id,
+            bnk.chunks,
+            bnk.entries.len()
+        );
+    } else if head.starts_with(og_core::audio_map::OZAM_MAGIC) {
+        let amap = load_ozam(&path)?;
+        println!(
+            "OZAM: paths={} ext_keys={} wem_keys={} languages={:?}",
+            amap.paths.len(),
+            amap.ext_keys.len(),
+            amap.wem_keys.len(),
+            amap.languages
+        );
+    }
+
+    if hex_bytes > 0 {
+        let mut fh = BufReader::new(File::open(&path)?);
+        let mut buf = vec![0u8; hex_bytes];
+        let n = fh.read(&mut buf)?;
+        buf.truncate(n);
+        println!("\n{}", format_hex_dump(&buf, 0));
+    }
+    Ok(())
+}
+
+fn cmd_pck_list(args: &[String]) -> Result<()> {
+    let mut file: Option<PathBuf> = None;
+    let mut map_path: Option<PathBuf> = None;
+    let mut limit: usize = 25;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--map" => map_path = Some(PathBuf::from(require_arg(args, &mut i, "--map")?)),
+            "--limit" => {
+                limit = require_arg(args, &mut i, "--limit")?
+                    .parse::<usize>()
+                    .map_err(|e| OzError::InvalidFormat(format!("Invalid --limit: {e}")))?;
+            }
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => {
+                if file.is_some() {
+                    return Err(OzError::InvalidFormat(format!(
+                        "Unexpected argument: {pos}"
+                    )));
+                }
+                file = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+
+    let pck_path =
+        file.ok_or_else(|| OzError::InvalidFormat("pck-list requires <file.pck>".into()))?;
+    let amap = match &map_path {
+        Some(mp) => Some(load_ozam(mp)?),
+        None => None,
+    };
+
+    let t0 = Instant::now();
+    let ak = parse_akpk(&pck_path)?;
+    let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut n_bnk = 0usize;
+    let mut n_wem = 0usize;
+    let mut n_ext = 0usize;
+    for e in &ak.entries {
+        match e.kind {
+            AkpkEntryKind::Bnk => n_bnk += 1,
+            AkpkEntryKind::Wem => n_wem += 1,
+            AkpkEntryKind::Ext => n_ext += 1,
+        }
+    }
+    println!(
+        "PCK {}: entries={} (BNK={}, WEM={}, EXT={}) parsed in {dt_ms:.2} ms",
+        pck_path.display(),
+        ak.entries.len(),
+        n_bnk,
+        n_wem,
+        n_ext
+    );
+
+    let show = if limit == 0 {
+        ak.entries.len()
+    } else {
+        limit.min(ak.entries.len())
+    };
+    for e in &ak.entries[..show] {
+        let mapped = amap.as_ref().and_then(|m| {
+            let k = if e.kind == AkpkEntryKind::Ext {
+                format!("{:016x}", e.id)
+            } else {
+                e.id.to_string()
+            };
+            m.get_key(&k)
+        });
+        match mapped {
+            Some((rel, lang)) if !lang.is_empty() => println!(
+                "  [{}] {} ({}, off=0x{:x}) -> {}/{}",
+                e.kind.as_type_str(),
+                e.name,
+                human_size(u64::from(e.size)),
+                e.offset,
+                lang,
+                rel
+            ),
+            Some((rel, _)) => println!(
+                "  [{}] {} ({}, off=0x{:x}) -> {}",
+                e.kind.as_type_str(),
+                e.name,
+                human_size(u64::from(e.size)),
+                e.offset,
+                rel
+            ),
+            None => println!(
+                "  [{}] {} ({}, off=0x{:x})",
+                e.kind.as_type_str(),
+                e.name,
+                human_size(u64::from(e.size)),
+                e.offset
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn collect_files_with_ext(path: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+    if path.is_file() {
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+        {
+            out.push(path.to_path_buf());
+        }
+        return;
+    }
+    if let Ok(rd) = fs::read_dir(path) {
+        let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|d| d.path())).collect();
+        entries.sort();
+        for p in entries {
+            collect_files_with_ext(&p, ext, out);
+        }
+    }
+}
+
+fn cmd_pck_extract(args: &[String]) -> Result<()> {
+    let mut file: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut map_path: Option<PathBuf> = None;
+    let mut ext_only = false;
+    let mut decode_wav = false;
+    let mut extract_bnk = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => out_dir = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            "--map" => map_path = Some(PathBuf::from(require_arg(args, &mut i, "--map")?)),
+            "--ext-only" => ext_only = true,
+            "--wav" => decode_wav = true,
+            "--extract-bnk" => extract_bnk = true,
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => {
+                if file.is_some() {
+                    return Err(OzError::InvalidFormat(format!(
+                        "Unexpected argument: {pos}"
+                    )));
+                }
+                file = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+
+    let pck_path =
+        file.ok_or_else(|| OzError::InvalidFormat("pck-extract requires <file.pck>".into()))?;
+    let out =
+        out_dir.ok_or_else(|| OzError::InvalidFormat("pck-extract requires --out <dir>".into()))?;
+    let amap: Option<AudioMap> = match &map_path {
+        Some(mp) => Some(load_ozam(mp)?),
+        None => None,
+    };
+
+    let t0 = Instant::now();
+    let stats = extract_pck_entries(&pck_path, &out, amap.as_ref(), ext_only)?;
+
+    let mut bnk_wems = 0usize;
+    if extract_bnk {
+        let mut bnks = Vec::new();
+        collect_files_with_ext(&out, "bnk", &mut bnks);
+        for bnk_p in bnks {
+            let Ok(raw_bnk) = fs::read(&bnk_p) else {
+                continue;
+            };
+            let Ok(wems) = extract_bnk_wems(&raw_bnk) else {
+                continue;
+            };
+            if wems.is_empty() {
+                continue;
+            }
+            let stem = bnk_p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("SoundBank");
+            let sub_dir = bnk_p.parent().unwrap_or(&out).join(stem);
+            fs::create_dir_all(&sub_dir)?;
+            for (wid, wbytes) in wems {
+                fs::write(sub_dir.join(format!("{wid}.wem")), wbytes)?;
+                bnk_wems += 1;
+            }
+        }
+    }
+
+    let mut wav_msg = String::new();
+    if decode_wav {
+        let mut wems = Vec::new();
+        collect_files_with_ext(&out, "wem", &mut wems);
+        if !wems.is_empty() {
+            let jobs: Vec<(PathBuf, PathBuf)> = wems
+                .into_iter()
+                .map(|p| {
+                    let dst = p.with_extension("wav");
+                    (p, dst)
+                })
+                .collect();
+            let ws = decode_wem_files_parallel(&jobs, true);
+            wav_msg = format!(
+                ", wav_decoded={} failed={} ({:.2} ms)",
+                ws.decoded, ws.failed, ws.elapsed_ms
+            );
+        }
+    }
+
+    let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "Extracted {} files ({} mapped, {} unmapped, bnk_wems={bnk_wems}, {}{wav_msg}) to {} in {dt_ms:.2} ms",
+        stats.extracted,
+        stats.mapped,
+        stats.unmapped,
+        human_size(stats.bytes_written),
+        out.display()
+    );
+    Ok(())
+}
+
+fn cmd_wem_decode(args: &[String]) -> Result<()> {
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut out_path: Option<PathBuf> = None;
+    let mut jobs_tsv: Option<PathBuf> = None;
+    let mut delete_wem = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => out_path = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            "--jobs" => jobs_tsv = Some(PathBuf::from(require_arg(args, &mut i, "--jobs")?)),
+            "--delete-wem" => delete_wem = true,
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => inputs.push(PathBuf::from(pos)),
+        }
+        i += 1;
+    }
+
+    if let Some(tsv) = jobs_tsv {
+        let raw = fs::read_to_string(&tsv)?;
+        let mut jobs: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut parts = trimmed.splitn(2, '\t');
+            let src = parts.next().unwrap_or("").trim();
+            let dst = parts.next().unwrap_or("").trim();
+            if src.is_empty() {
+                continue;
+            }
+            let src_p = PathBuf::from(src);
+            let dst_p = if dst.is_empty() {
+                src_p.with_extension("wav")
+            } else {
+                PathBuf::from(dst)
+            };
+            jobs.push((src_p, dst_p));
+        }
+        let stats = decode_wem_files_parallel(&jobs, delete_wem);
+        println!(
+            "Decoded {} WEM -> WAV (failed={}) in {:.2} ms",
+            stats.decoded, stats.failed, stats.elapsed_ms
+        );
+        if stats.decoded == 0 && stats.failed > 0 {
+            return Err(OzError::InvalidFormat(format!(
+                "All {} WEM decode job(s) failed",
+                stats.failed
+            )));
+        }
+        return Ok(());
+    }
+
+    if inputs.is_empty() {
+        return Err(OzError::InvalidFormat(
+            "wem-decode requires <in.wem_or_dir>... or --jobs <tsv>".into(),
+        ));
+    }
+
+    if inputs.len() == 1 && inputs[0].is_file() {
+        let src = &inputs[0];
+        let dst = match out_path {
+            Some(ref p)
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wav")) =>
+            {
+                p.clone()
+            }
+            Some(ref dir) => {
+                fs::create_dir_all(dir)?;
+                dir.join(
+                    src.file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("decoded"),
+                )
+                .with_extension("wav")
+            }
+            None => src.with_extension("wav"),
+        };
+        let t0 = Instant::now();
+        let raw = fs::read(src)?;
+        let wav = decode_wem_to_wav(&raw)?;
+        if let Some(par) = dst.parent() {
+            fs::create_dir_all(par)?;
+        }
+        fs::write(&dst, &wav)?;
+        if delete_wem && dst != *src {
+            let _ = fs::remove_file(src);
+        }
+        println!(
+            "Decoded {} -> {} ({}) in {:.2} ms",
+            src.display(),
+            dst.display(),
+            human_size(wav.len() as u64),
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        return Ok(());
+    }
+
+    let mut wems: Vec<PathBuf> = Vec::new();
+    for inp in &inputs {
+        collect_files_with_ext(inp, "wem", &mut wems);
+    }
+    if wems.is_empty() {
+        return Err(OzError::InvalidFormat(
+            "No .wem files found in inputs".into(),
+        ));
+    }
+    if let Some(ref dir) = out_path {
+        fs::create_dir_all(dir)?;
+    }
+    let jobs: Vec<(PathBuf, PathBuf)> = wems
+        .into_iter()
+        .map(|src| {
+            let dst = match out_path {
+                Some(ref dir) => dir
+                    .join(
+                        src.file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("decoded"),
+                    )
+                    .with_extension("wav"),
+                None => src.with_extension("wav"),
+            };
+            (src, dst)
+        })
+        .collect();
+    let stats = decode_wem_files_parallel(&jobs, delete_wem);
+    println!(
+        "Decoded {} WEM -> WAV (failed={}) in {:.2} ms",
+        stats.decoded, stats.failed, stats.elapsed_ms
+    );
+    if stats.decoded == 0 && stats.failed > 0 {
+        return Err(OzError::InvalidFormat(format!(
+            "All {} WEM decode job(s) failed",
+            stats.failed
+        )));
+    }
+    Ok(())
+}
+
+fn collect_voicedata_files(path: &Path, out: &mut Vec<PathBuf>) {
+    if path.is_file() {
+        out.push(path.to_path_buf());
+        return;
+    }
+    if let Ok(rd) = fs::read_dir(path) {
+        let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|d| d.path())).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                collect_voicedata_files(&p, out);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn cmd_audio_map(args: &[String]) -> Result<()> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(OzError::InvalidFormat(
+            "audio-map requires subcommand: stats | lookup | build".into(),
+        ));
+    };
+    let rest = &args[1..];
+
+    match sub {
+        "stats" => {
+            let mut map_path: Option<PathBuf> = None;
+            let mut root_path: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--map" => map_path = Some(PathBuf::from(require_arg(rest, &mut i, "--map")?)),
+                    "--root" => {
+                        root_path = Some(PathBuf::from(require_arg(rest, &mut i, "--root")?))
+                    }
+                    other => {
+                        return Err(OzError::InvalidFormat(format!(
+                            "Unknown option for audio-map stats: {other}"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let mp = map_path.ok_or_else(|| {
+                OzError::InvalidFormat("audio-map stats requires --map <ozam>".into())
+            })?;
+            let t0 = Instant::now();
+            let amap = load_ozam(&mp)?;
+            let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "OZAM {}: paths={} ext_keys={} wem_keys={} (loaded in {load_ms:.2} ms)",
+                mp.display(),
+                amap.paths.len(),
+                amap.ext_keys.len(),
+                amap.wem_keys.len()
+            );
+
+            if let Some(root) = root_path {
+                let t1 = Instant::now();
+                let scan = scan_audio_pcks(&root);
+                let scan_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                let matched_ext = scan
+                    .ext_hashes
+                    .iter()
+                    .filter(|h| amap.ext_keys.contains_key(h))
+                    .count();
+                let matched_wem = scan
+                    .wem_ids
+                    .iter()
+                    .filter(|w| amap.wem_keys.contains_key(&w.to_string()))
+                    .count();
+                let pct = if !scan.ext_hashes.is_empty() {
+                    matched_ext as f64 * 100.0 / scan.ext_hashes.len() as f64
+                } else {
+                    0.0
+                };
+                println!(
+                    "PCK scan ({} .pck files in {scan_ms:.2} ms): scan_ext={} matched={} ({pct:.2}%) | scan_wem={} wem_mapped={} | sb_pcks={}",
+                    scan.pck_count,
+                    scan.ext_hashes.len(),
+                    matched_ext,
+                    scan.wem_ids.len(),
+                    matched_wem,
+                    scan.soundbank_pcks.len()
+                );
+            }
+            Ok(())
+        }
+        "lookup" => {
+            let mut map_path: Option<PathBuf> = None;
+            let mut keys: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--map" => map_path = Some(PathBuf::from(require_arg(rest, &mut i, "--map")?)),
+                    s if s.starts_with('-') => {
+                        return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+                    }
+                    pos => keys.push(pos.to_string()),
+                }
+                i += 1;
+            }
+            let mp = map_path.ok_or_else(|| {
+                OzError::InvalidFormat("audio-map lookup requires --map <ozam>".into())
+            })?;
+            if keys.is_empty() {
+                return Err(OzError::InvalidFormat(
+                    "audio-map lookup requires at least one key".into(),
+                ));
+            }
+            let amap = load_ozam(&mp)?;
+            for k in &keys {
+                match amap.get_key(k) {
+                    Some((rel, lang)) => println!("{k} -> [{lang}] {rel}"),
+                    None => println!("{k} -> (not found)"),
+                }
+            }
+            Ok(())
+        }
+        "build" => {
+            let mut sources: Vec<PathBuf> = Vec::new();
+            let mut out_path: Option<PathBuf> = None;
+            let mut root_path: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--voicedata" => {
+                        sources.push(PathBuf::from(require_arg(rest, &mut i, "--voicedata")?))
+                    }
+                    "--out" => out_path = Some(PathBuf::from(require_arg(rest, &mut i, "--out")?)),
+                    "--root" => {
+                        root_path = Some(PathBuf::from(require_arg(rest, &mut i, "--root")?))
+                    }
+                    other => {
+                        return Err(OzError::InvalidFormat(format!(
+                            "Unknown option for audio-map build: {other}"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            if sources.is_empty() && root_path.is_none() {
+                return Err(OzError::InvalidFormat(
+                    "audio-map build requires --root <game_root> or --voicedata <file_or_dir>"
+                        .into(),
+                ));
+            }
+            let out = out_path.ok_or_else(|| {
+                OzError::InvalidFormat("audio-map build requires --out <ozam>".into())
+            })?;
+
+            let t0 = Instant::now();
+            let amap = if sources.is_empty() {
+                let root = root_path.as_ref().unwrap();
+                build_audio_map_from_game_root(root)?
+            } else {
+                let mut files = Vec::new();
+                for s in &sources {
+                    collect_voicedata_files(s, &mut files);
+                }
+                let mut all_entries = Vec::new();
+                let mut all_events = Vec::new();
+                for f in &files {
+                    let raw = fs::read(f)?;
+                    let vd = parse_voicedata_text(&raw);
+                    all_entries.extend(vd.entries);
+                    all_events.extend(vd.all_external_events);
+                }
+
+                let (local_ext, local_wem, sb_pcks, ev_map) = if let Some(root) = &root_path {
+                    let scan = scan_audio_pcks(root);
+                    let ev = harvest_event_names(&resolve_files_root(root), &all_events);
+                    (scan.ext_hashes, scan.wem_ids, scan.soundbank_pcks, Some(ev))
+                } else {
+                    (FastU64Set::default(), HashSet::new(), Vec::new(), None)
+                };
+
+                build_audio_map_from_records(
+                    &all_entries,
+                    &all_events,
+                    &local_ext,
+                    &local_wem,
+                    &sb_pcks,
+                    ev_map.as_ref(),
+                )
+            };
+            amap.save_ozam(&out)?;
+            let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "Built {} in {dt_ms:.2} ms: paths={} ext_keys={} wem_keys={} meta={}",
+                out.display(),
+                amap.paths.len(),
+                amap.ext_keys.len(),
+                amap.wem_keys.len(),
+                serde_json::Value::Object(amap.meta)
+            );
+            Ok(())
+        }
+        other => Err(OzError::InvalidFormat(format!(
+            "Unknown audio-map subcommand: {other}"
+        ))),
+    }
+}
+
+fn cmd_res_dat(args: &[String]) -> Result<()> {
+    let mut file: Option<PathBuf> = None;
+    let mut resolve_paths: Vec<u64> = Vec::new();
+    let mut resolve_bundles: Vec<u64> = Vec::new();
+    let mut include_deps = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--resolve-path" => {
+                resolve_paths.push(parse_u64_id(require_arg(args, &mut i, "--resolve-path")?)?)
+            }
+            "--resolve-bundle" => resolve_bundles.push(parse_u64_id(require_arg(
+                args,
+                &mut i,
+                "--resolve-bundle",
+            )?)?),
+            "--no-deps" => include_deps = false,
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => {
+                if file.is_some() {
+                    return Err(OzError::InvalidFormat(format!(
+                        "Unexpected argument: {pos}"
+                    )));
+                }
+                file = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+
+    let path = file.ok_or_else(|| OzError::InvalidFormat("res-dat requires <file.dat>".into()))?;
+    let raw = fs::read(&path)?;
+    let t0 = Instant::now();
+    let res = NapResDat::parse(&raw)?;
+    let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "Res.dat {}: stride={} assets={} bundles={} blocks={} children={} (parsed in {parse_ms:.2} ms)",
+        path.display(),
+        res.bundle_stride,
+        res.n_assets,
+        res.n_bundles,
+        res.n_blocks,
+        res.n_children
+    );
+
+    if !resolve_paths.is_empty() || !resolve_bundles.is_empty() {
+        let t1 = Instant::now();
+        let blks = res.resolve_blks(&resolve_paths, &resolve_bundles, include_deps);
+        let res_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "Resolved {} .blk file(s) (include_deps={include_deps}) in {res_ms:.3} ms:",
+            blks.len()
+        );
+        for b in blks {
+            println!("  {b}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_textmap(args: &[String], profile: GameProfile) -> Result<()> {
+    let mut file: Option<PathBuf> = None;
+    let mut search: Option<String> = None;
+    let mut limit: usize = 25;
+    let mut out_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--search" => {
+                search = Some(require_arg(args, &mut i, "--search")?.to_ascii_lowercase())
+            }
+            "--limit" => {
+                limit = require_arg(args, &mut i, "--limit")?
+                    .parse::<usize>()
+                    .map_err(|e| OzError::InvalidFormat(format!("Invalid --limit: {e}")))?;
+            }
+            "--out" => out_path = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => {
+                if file.is_some() {
+                    return Err(OzError::InvalidFormat(format!(
+                        "Unexpected argument: {pos}"
+                    )));
+                }
+                file = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+
+    let path = file.ok_or_else(|| OzError::InvalidFormat("textmap requires <file.bin_or_blk>".into()))?;
+    let raw = fs::read(&path)?;
+    let t0 = Instant::now();
+    let entries = if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("blk") || e.eq_ignore_ascii_case("bundle") || e.eq_ignore_ascii_case("unity3d"))
+    {
+        let mut best: Vec<(String, String)> = Vec::new();
+        for b in parse_any_bundle(&raw, profile)? {
+            for f in &b.files {
+                if f.path.ends_with(".resS") || f.path.ends_with(".resource") {
+                    continue;
+                }
+                let Ok(sf) = SerializedFile::parse(&f.data) else {
+                    continue;
+                };
+                for ta in sf.extract_text_assets(&f.data) {
+                    let cand = parse_zzz_flatbuffer_textmap(&ta.data, 0);
+                    if cand.len() > best.len() {
+                        best = cand;
+                    }
+                }
+            }
+        }
+        best
+    } else {
+        parse_zzz_flatbuffer_textmap(&raw, 0)
+    };
+    let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut map: HashMap<&str, &str> = HashMap::with_capacity(entries.len());
+    for (k, v) in &entries {
+        map.insert(k.as_str(), v.as_str());
+    }
+    println!(
+        "TextMap {}: {} rows ({} unique keys) decoded in {dt_ms:.2} ms",
+        path.display(),
+        entries.len(),
+        map.len()
+    );
+
+    let mut matched: Vec<(&str, &str)> = Vec::new();
+    for (k, v) in &entries {
+        if let Some(q) = &search {
+            if !k.to_ascii_lowercase().contains(q) && !v.to_ascii_lowercase().contains(q) {
+                continue;
+            }
+        }
+        matched.push((k.as_str(), v.as_str()));
+    }
+    if let Some(out) = &out_path {
+        if let Some(par) = out.parent() {
+            if !par.as_os_str().is_empty() {
+                fs::create_dir_all(par)?;
+            }
+        }
+        let is_srt = out
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("srt"));
+        let slice = if limit > 0 {
+            &matched[..limit.min(matched.len())]
+        } else {
+            &matched[..]
+        };
+        if is_srt {
+            let mut body = String::new();
+            for (idx, (k, v)) in slice.iter().enumerate() {
+                body.push_str(&format!("{}\n00:00:00,000 --> 00:00:05,000\n[{k}] {v}\n\n", idx + 1));
+            }
+            fs::write(out, body)?;
+        } else {
+            let rows: Vec<_> = slice.iter().map(|(k, v)| json!({"id": k, "text": v})).collect();
+            fs::write(out, serde_json::to_string_pretty(&rows)?)?;
+        }
+        println!("Wrote {} row(s) -> {}", slice.len(), out.display());
+        return Ok(());
+    }
+
+    let n_show = if limit == 0 {
+        matched.len()
+    } else {
+        limit.min(matched.len())
+    };
+    for (k, v) in &matched[..n_show] {
+        println!("  {k} = {v}");
+    }
+    Ok(())
+}
+
+fn cmd_sophon(args: &[String]) -> Result<()> {
+    let mut file: Option<PathBuf> = None;
+    let mut filter: Option<String> = None;
+    let mut limit: usize = 20;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--filter" => {
+                filter = Some(require_arg(args, &mut i, "--filter")?.to_ascii_lowercase())
+            }
+            "--limit" => {
+                limit = require_arg(args, &mut i, "--limit")?
+                    .parse::<usize>()
+                    .map_err(|e| OzError::InvalidFormat(format!("Invalid --limit: {e}")))?;
+            }
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => {
+                if file.is_some() {
+                    return Err(OzError::InvalidFormat(format!(
+                        "Unexpected argument: {pos}"
+                    )));
+                }
+                file = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+
+    let path =
+        file.ok_or_else(|| OzError::InvalidFormat("sophon requires <manifest.pb>".into()))?;
+    let raw = fs::read(&path)?;
+    let t0 = Instant::now();
+    let assets = decode_sophon_manifest(&raw)?;
+    let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let n_chunks: usize = assets.iter().map(|a| a.chunks.len()).sum();
+    let total_bytes: u64 = assets.iter().map(|a| a.size).sum();
+    println!(
+        "Sophon {}: assets={} chunks={} total_bytes={} ({}) decoded in {dt_ms:.2} ms",
+        path.display(),
+        assets.len(),
+        n_chunks,
+        total_bytes,
+        human_size(total_bytes)
+    );
+
+    let mut printed = 0usize;
+    for a in &assets {
+        if let Some(q) = &filter {
+            if !a.name.to_ascii_lowercase().contains(q) {
+                continue;
+            }
+        }
+        println!(
+            "  {} ({}, {} chunks)",
+            a.name,
+            human_size(a.size),
+            a.chunks.len()
+        );
+        printed += 1;
+        if limit > 0 && printed >= limit {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_blk_rel(rel: &str) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in Path::new(&rel.replace('\\', "/")).components() {
+        if let std::path::Component::Normal(seg) = comp {
+            out.push(seg);
+        }
+    }
+    out
+}
+
+fn cmd_blk_list(args: &[String], profile: GameProfile) -> Result<()> {
+    let mut file: Option<PathBuf> = None;
+    let mut show_objects = false;
+    let mut limit: usize = 25;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--objects" => show_objects = true,
+            "--limit" => {
+                limit = require_arg(args, &mut i, "--limit")?
+                    .parse::<usize>()
+                    .map_err(|e| OzError::InvalidFormat(format!("Invalid --limit: {e}")))?;
+            }
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => {
+                if file.is_some() {
+                    return Err(OzError::InvalidFormat(format!(
+                        "Unexpected argument: {pos}"
+                    )));
+                }
+                file = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+
+    let path = file.ok_or_else(|| OzError::InvalidFormat("blk-list requires <file.blk>".into()))?;
+    let raw = fs::read(&path)?;
+    let t0 = Instant::now();
+    let bundles = parse_any_bundle(&raw, profile)?;
+    let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let total_entries: usize = bundles.iter().map(|b| b.files.len()).sum();
+    println!(
+        "BLK {}: {} bundle(s), {} CAB/resource file(s) decrypted in {dt_ms:.2} ms",
+        path.display(),
+        bundles.len(),
+        total_entries
+    );
+
+    for (bi, b) in bundles.iter().enumerate() {
+        println!(
+            "  Bundle #{bi} [{} @ 0x{:x}, codec={}]: {} file(s)",
+            b.signature,
+            b.offset,
+            if b.is_oodle { "Oodle" } else { "LZ4" },
+            b.files.len()
+        );
+        for f in &b.files {
+            println!("    - {} ({})", f.path, human_size(f.data.len() as u64));
+            if show_objects && !f.path.ends_with(".resS") && !f.path.ends_with(".resource") {
+                match SerializedFile::parse(&f.data) {
+                    Ok(sf) => {
+                        println!(
+                            "      SerializedFile v{} ({}, {} objects, {} externals)",
+                            sf.version,
+                            sf.unity_version.replace('\n', " "),
+                            sf.objects.len(),
+                            sf.externals.len()
+                        );
+                        let n_show = if limit == 0 {
+                            sf.objects.len()
+                        } else {
+                            limit.min(sf.objects.len())
+                        };
+                        for obj in &sf.objects[..n_show] {
+                            let cname = class_id_name(obj.class_id);
+                            let oname = sf.read_object_name(&f.data, obj);
+                            match oname {
+                                Some(nm) => println!(
+                                    "        [{cname} #{}] {} ({})",
+                                    obj.path_id,
+                                    nm,
+                                    human_size(u64::from(obj.byte_size))
+                                ),
+                                None => println!(
+                                    "        [{cname} #{}] ({})",
+                                    obj.path_id,
+                                    human_size(u64::from(obj.byte_size))
+                                ),
+                            }
+                        }
+                    }
+                    Err(e) => println!("      (SerializedFile skipped: {e})"),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_blk_unpack(args: &[String], profile: GameProfile) -> Result<()> {
+    let mut file: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut text_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => out_dir = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            "--text-assets-only" => text_only = true,
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => {
+                if file.is_some() {
+                    return Err(OzError::InvalidFormat(format!(
+                        "Unexpected argument: {pos}"
+                    )));
+                }
+                file = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+
+    let path =
+        file.ok_or_else(|| OzError::InvalidFormat("blk-unpack requires <file.blk>".into()))?;
+    let out =
+        out_dir.ok_or_else(|| OzError::InvalidFormat("blk-unpack requires --out <dir>".into()))?;
+
+    let t0 = Instant::now();
+    let raw = fs::read(&path)?;
+    let bundles = parse_any_bundle(&raw, profile)?;
+    fs::create_dir_all(&out)?;
+
+    let mut written = 0usize;
+    let mut total_bytes = 0u64;
+    for b in &bundles {
+        for f in &b.files {
+            if text_only {
+                if f.path.ends_with(".resS") || f.path.ends_with(".resource") {
+                    continue;
+                }
+                let Ok(sf) = SerializedFile::parse(&f.data) else {
+                    continue;
+                };
+                for ta in sf.extract_text_assets(&f.data) {
+                    let fname = if ta.name.is_empty() {
+                        format!("{}.bytes", ta.path_id)
+                    } else {
+                        ta.name.clone()
+                    };
+                    let mut rel = sanitize_blk_rel(&fname);
+                    if rel.as_os_str().is_empty() {
+                        rel = PathBuf::from(format!("{}.bytes", ta.path_id));
+                    }
+                    let dest = out.join(rel);
+                    if let Some(par) = dest.parent() {
+                        fs::create_dir_all(par)?;
+                    }
+                    fs::write(&dest, &ta.data)?;
+                    written += 1;
+                    total_bytes += ta.data.len() as u64;
+                }
+            } else {
+                let mut rel = sanitize_blk_rel(&f.path);
+                if rel.as_os_str().is_empty() {
+                    rel = PathBuf::from(format!("bundle_{}.bin", b.offset));
+                }
+                let dest = out.join(rel);
+                if let Some(par) = dest.parent() {
+                    fs::create_dir_all(par)?;
+                }
+                fs::write(&dest, &f.data)?;
+                written += 1;
+                total_bytes += f.data.len() as u64;
+            }
+        }
+    }
+    let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "Unpacked {written} file(s) ({}) to {} in {dt_ms:.2} ms",
+        human_size(total_bytes),
+        out.display()
+    );
+    Ok(())
+}
+
+fn sanitize_asset_filename(name: &str, fallback: &str) -> String {
+    let mut cleaned = String::with_capacity(name.len().max(fallback.len()));
+    for ch in name.chars() {
+        if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control() {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn collect_input_blks(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for p in inputs {
+        if p.is_file() {
+            out.push(p.clone());
+        } else if p.is_dir() {
+            let mut found = Vec::new();
+            collect_voicedata_files(p, &mut found);
+            for fp in found {
+                if fp
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("blk"))
+                {
+                    out.push(fp);
+                }
+            }
+        } else {
+            return Err(OzError::InvalidFormat(format!(
+                "Input path not found: {}",
+                p.display()
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_class_filter_csv(csv: &str) -> Result<HashSet<i32>> {
+    let mut set = HashSet::new();
+    for part in csv.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some(cid) = class_id_from_name(p) {
+            set.insert(cid);
+        } else if let Ok(cid) = p.parse::<i32>() {
+            set.insert(cid);
+        } else {
+            return Err(OzError::InvalidFormat(format!("Unknown Unity type: {p}")));
+        }
+    }
+    Ok(set)
+}
+
+fn alloc_unique_path(
+    dir: &Path,
+    base: &str,
+    path_id: i64,
+    ext: &str,
+    used: &mut HashSet<String>,
+) -> PathBuf {
+    let cand = if ext.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}.{ext}")
+    };
+    let key = format!("{}/{cand}", dir.display());
+    if used.insert(key) {
+        return dir.join(cand);
+    }
+    let with_id = if ext.is_empty() {
+        format!("{base}_{path_id}")
+    } else {
+        format!("{base}_{path_id}.{ext}")
+    };
+    used.insert(format!("{}/{with_id}", dir.display()));
+    dir.join(with_id)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportMode {
+    Convert,
+    Raw,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupAssets {
+    ByType,
+    BySource,
+}
+
+struct ExportJob {
+    cab_idx: usize,
+    obj_idx: usize,
+    dest: PathBuf,
+}
+
+fn export_object_json_doc(
+    ws: &UnityWorkspace,
+    cab_idx: usize,
+    obj: &og_core::unity::UnityObjectInfo,
+    oname: &str,
+    cpath: Option<&str>,
+) -> serde_json::Value {
+    let cab = &ws.files[cab_idx];
+    let cname = class_id_name(obj.class_id);
+    if obj.class_id == 21 {
+        if let Ok(mat) = UnityMaterial::parse(&cab.sf, &cab.raw, obj) {
+            let mut doc = mat.to_unity_json(Some(ws), cab_idx);
+            if let Some(m) = doc.as_object_mut() {
+                m.insert("class_id".into(), json!(obj.class_id));
+                m.insert("type".into(), json!(cname));
+                m.insert("path_id".into(), json!(obj.path_id));
+                m.insert("blk".into(), json!(cab.blk_name));
+                m.insert("cab".into(), json!(cab.name));
+                if let Some(cp) = cpath {
+                    m.insert("container_path".into(), json!(cp));
+                }
+            }
+            return doc;
+        }
+    }
+
+    let mut doc = json!({
+        "m_Name": oname,
+        "type": cname,
+        "class_id": obj.class_id,
+        "path_id": obj.path_id,
+        "blk": cab.blk_name,
+        "cab": cab.name,
+        "byte_size": obj.byte_size,
+        "container_path": cpath,
+    });
+    if let Some(map) = doc.as_object_mut() {
+        match obj.class_id {
+            28 => {
+                if let Ok(t) = UnityTexture2D::parse(&cab.sf, &cab.raw, obj) {
+                    map.insert("width".into(), json!(t.width));
+                    map.insert("height".into(), json!(t.height));
+                    map.insert(
+                        "texture_format".into(),
+                        json!(texture_format_name(t.texture_format)),
+                    );
+                    map.insert("mip_count".into(), json!(t.mip_count));
+                }
+            }
+            213 => {
+                if let Ok(sp) = UnitySprite::parse(&cab.sf, &cab.raw, obj) {
+                    map.insert("rect".into(), json!(sp.rect));
+                }
+            }
+            43 => {
+                if let Ok(m) =
+                    UnityMesh::parse_in_cab(&cab.sf, &cab.raw, obj, Some(ws), Some(cab_idx))
+                {
+                    map.insert("vertex_count".into(), json!(m.vertices.len()));
+                    map.insert("triangle_count".into(), json!(m.indices.len() / 3));
+                    map.insert("submesh_count".into(), json!(m.sub_meshes.len()));
+                }
+            }
+            1 => {
+                if let Ok(go) = UnityGameObject::parse(&cab.sf, &cab.raw, obj) {
+                    map.insert("layer".into(), json!(go.layer));
+                    map.insert("is_active".into(), json!(go.is_active));
+                    map.insert("component_count".into(), json!(go.components.len()));
+                }
+            }
+            4 => {
+                if let Ok(tr) = UnityTransform::parse(&cab.sf, &cab.raw, obj) {
+                    map.insert("local_position".into(), json!(tr.local_position));
+                    map.insert("local_rotation".into(), json!(tr.local_rotation));
+                    map.insert("local_scale".into(), json!(tr.local_scale));
+                    map.insert("children_count".into(), json!(tr.children.len()));
+                }
+            }
+            49 => {
+                for ta in cab.sf.extract_text_assets(&cab.raw) {
+                    if ta.path_id == obj.path_id {
+                        map.insert("text_bytes".into(), json!(ta.data.len()));
+                        if let Ok(s) = std::str::from_utf8(&ta.data) {
+                            let preview: String = s.chars().take(4096).collect();
+                            map.insert("m_Script_preview".into(), json!(preview));
+                        }
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    doc
+}
+
+fn cmd_export(args: &[String]) -> Result<()> {
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut out_dir: Option<PathBuf> = None;
+    let mut types_csv = "Texture2D,Mesh,Sprite,Material,TextAsset,AnimationClip".to_string();
+    let mut filter = String::new();
+    let mut filter_regex_str = String::new();
+    let mut container_hash_file: Option<PathBuf> = None;
+    let mut cab_filter = String::new();
+    let mut format = "glb".to_string();
+    let mut mode = ExportMode::Convert;
+    let mut group_assets = GroupAssets::ByType;
+    let mut wants_scene = false;
+    let mut scene_out: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => out_dir = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            "--blk-list" => {
+                let list_p = PathBuf::from(require_arg(args, &mut i, "--blk-list")?);
+                let txt = fs::read_to_string(&list_p)?;
+                for ln in txt.lines() {
+                    let tr = ln.trim();
+                    if !tr.is_empty() {
+                        inputs.push(PathBuf::from(tr));
+                    }
+                }
+            }
+            "--types" => types_csv = require_arg(args, &mut i, "--types")?.to_string(),
+            "--mode" => {
+                let m = require_arg(args, &mut i, "--mode")?.to_ascii_lowercase();
+                mode = match m.as_str() {
+                    "convert" => ExportMode::Convert,
+                    "raw" => ExportMode::Raw,
+                    "json" => ExportMode::Json,
+                    other => {
+                        return Err(OzError::InvalidFormat(format!(
+                            "Unsupported --mode '{other}' (expected convert, raw, or json)"
+                        )));
+                    }
+                };
+            }
+            "--filter" => filter = require_arg(args, &mut i, "--filter")?.to_string(),
+            "--filter-regex" => {
+                filter_regex_str = require_arg(args, &mut i, "--filter-regex")?.to_string()
+            }
+            "--container-hash-file" => {
+                container_hash_file = Some(PathBuf::from(require_arg(
+                    args,
+                    &mut i,
+                    "--container-hash-file",
+                )?))
+            }
+            "--cab-filter" => cab_filter = require_arg(args, &mut i, "--cab-filter")?.to_string(),
+            "--group-assets" => {
+                let g = require_arg(args, &mut i, "--group-assets")?.to_ascii_lowercase();
+                group_assets = match g.as_str() {
+                    "bytype" => GroupAssets::ByType,
+                    "bysource" => GroupAssets::BySource,
+                    other => {
+                        return Err(OzError::InvalidFormat(format!(
+                            "Unsupported --group-assets '{other}' (expected bytype or bysource)"
+                        )));
+                    }
+                };
+            }
+            "--format" => format = require_arg(args, &mut i, "--format")?.to_ascii_lowercase(),
+            "--scene" => wants_scene = true,
+            "--scene-out" => {
+                wants_scene = true;
+                scene_out = Some(PathBuf::from(require_arg(args, &mut i, "--scene-out")?));
+            }
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => inputs.push(PathBuf::from(pos)),
+        }
+        i += 1;
+    }
+
+    if inputs.is_empty() {
+        return Err(OzError::InvalidFormat(
+            "export requires at least one <blk_or_dir> or --blk-list <file>".into(),
+        ));
+    }
+    let out =
+        out_dir.ok_or_else(|| OzError::InvalidFormat("export requires --out <dir>".into()))?;
+    if !matches!(format.as_str(), "glb" | "obj") {
+        return Err(OzError::InvalidFormat(format!(
+            "Unsupported --format '{format}' (expected glb or obj)"
+        )));
+    }
+    let type_set = parse_class_filter_csv(&types_csv)?;
+    let filter_lc = filter.trim().to_ascii_lowercase();
+    let cab_tokens: Vec<String> = cab_filter
+        .split([',', ';'])
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let regex_filter = if filter_regex_str.trim().is_empty() {
+        None
+    } else {
+        Some(
+            RegexBuilder::new(filter_regex_str.trim())
+                .case_insensitive(true)
+                .build()
+                .map_err(|e| OzError::InvalidFormat(format!("Invalid --filter-regex: {e}")))?,
+        )
+    };
+    let hash_filter: Option<HashSet<String>> = match &container_hash_file {
+        Some(hp) => {
+            let txt = fs::read_to_string(hp)?;
+            let mut set = HashSet::new();
+            for ln in txt.lines() {
+                let s = ln.trim().to_ascii_lowercase();
+                if !s.is_empty() {
+                    set.insert(s);
+                }
+            }
+            (!set.is_empty()).then_some(set)
+        }
+        None => None,
+    };
+
+    let t0 = Instant::now();
+    let blks = collect_input_blks(&inputs)?;
+    if blks.is_empty() {
+        return Err(OzError::InvalidFormat(
+            "No .blk files found in inputs".into(),
+        ));
+    }
+    let ws = UnityWorkspace::load_blk_paths(&blks)?;
+    fs::create_dir_all(&out)?;
+    let anim_tos = (mode == ExportMode::Convert && type_set.contains(&74))
+        .then(|| build_workspace_tos(&ws, true));
+
+    let mut used_names: HashSet<String> = HashSet::new();
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut jobs: Vec<ExportJob> = Vec::new();
+    let mut exported_counts: BTreeMap<&'static str, AtomicUsize> = BTreeMap::new();
+
+    for (ci, cab) in ws.files.iter().enumerate() {
+        if !cab_tokens.is_empty() && !cab_tokens.iter().any(|tok| cab.name_lower.contains(tok)) {
+            continue;
+        }
+        let mut ab_bundle_hashes: HashSet<String> = HashSet::new();
+        let mut ab_paths: HashMap<i64, Vec<String>> = HashMap::new();
+        for obj in &cab.sf.objects {
+            if obj.class_id == 142 {
+                if let Ok(ab) = UnityAssetBundle::parse(&cab.sf, &cab.raw, obj) {
+                    let bhash = ab
+                        .name
+                        .trim_end_matches(".bundle")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if !bhash.is_empty() {
+                        ab_bundle_hashes.insert(bhash);
+                    }
+                    for (k, pptr) in ab.container {
+                        if pptr.file_id == 0 && !pptr.is_null() {
+                            ab_paths.entry(pptr.path_id).or_default().push(k);
+                        }
+                    }
+                }
+            }
+        }
+        let cab_bundle_matched = hash_filter
+            .as_ref()
+            .is_some_and(|hs| ab_bundle_hashes.iter().any(|bh| hs.contains(bh)));
+
+        let cab_base_dir = match group_assets {
+            GroupAssets::ByType => out.clone(),
+            GroupAssets::BySource => {
+                let cab_seg = sanitize_asset_filename(&cab_basename_lower(&cab.name), "CAB");
+                out.join(cab_seg)
+            }
+        };
+
+        for (oi, obj) in cab.sf.objects.iter().enumerate() {
+            if !type_set.contains(&obj.class_id) {
+                continue;
+            }
+            let ckeys = ab_paths.get(&obj.path_id);
+            if let Some(ref hs) = hash_filter {
+                if !cab_bundle_matched {
+                    let hit_obj = ckeys
+                        .is_some_and(|ks| ks.iter().any(|k| hs.contains(&k.to_ascii_lowercase())));
+                    if !hit_obj {
+                        continue;
+                    }
+                }
+            }
+            let oname = cab.sf.read_object_name(&cab.raw, obj).unwrap_or_default();
+            if !filter_lc.is_empty() {
+                let hit_name = oname.to_ascii_lowercase().contains(&filter_lc);
+                let hit_path = ckeys.is_some_and(|ks| {
+                    ks.iter()
+                        .any(|k| k.to_ascii_lowercase().contains(&filter_lc))
+                });
+                if !hit_name && !hit_path {
+                    continue;
+                }
+            }
+            if let Some(ref rx) = regex_filter {
+                let hit_name = !oname.is_empty() && rx.is_match(&oname);
+                let hit_path = ckeys.is_some_and(|ks| ks.iter().any(|k| rx.is_match(k)));
+                if !hit_name && !hit_path {
+                    continue;
+                }
+            }
+
+            let cname = class_id_name(obj.class_id);
+            exported_counts
+                .entry(cname)
+                .or_insert_with(|| AtomicUsize::new(0));
+            let fb = format!("{}_{}", cname, obj.path_id);
+            let mut base = sanitize_asset_filename(&oname, &fb);
+            let type_dir = cab_base_dir.join(cname);
+
+            let ext: String = match mode {
+                ExportMode::Raw => {
+                    base = format!(
+                        "{} #{}",
+                        sanitize_asset_filename(&oname, cname),
+                        obj.path_id
+                    );
+                    "dat".to_string()
+                }
+                ExportMode::Json => "json".to_string(),
+                ExportMode::Convert => match obj.class_id {
+                    28 | 213 => "png".to_string(),
+                    43 => if format == "obj" { "obj" } else { "glb" }.to_string(),
+                    21 => "json".to_string(),
+                    49 => String::new(),
+                    74 => "anim".to_string(),
+                    128 => {
+                        let Ok(font) = UnityFont::parse(&cab.sf, &cab.raw, obj) else {
+                            continue;
+                        };
+                        if font.data.is_empty() {
+                            continue;
+                        }
+                        font.extension().to_string()
+                    }
+                    _ => continue,
+                },
+            };
+
+            if created_dirs.insert(type_dir.clone()) {
+                fs::create_dir_all(&type_dir)?;
+            }
+            let dest = alloc_unique_path(&type_dir, &base, obj.path_id, &ext, &mut used_names);
+            jobs.push(ExportJob {
+                cab_idx: ci,
+                obj_idx: oi,
+                dest,
+            });
+        }
+    }
+
+    let warnings = AtomicUsize::new(0);
+    jobs.par_iter().for_each(|job| {
+        let cab = &ws.files[job.cab_idx];
+        let obj = &cab.sf.objects[job.obj_idx];
+        let cname = class_id_name(obj.class_id);
+        let cpath = cab
+            .sf
+            .objects
+            .iter()
+            .find(|o| o.class_id == 142)
+            .and_then(|ab_obj| UnityAssetBundle::parse(&cab.sf, &cab.raw, ab_obj).ok())
+            .and_then(|ab| {
+                ab.container
+                    .into_iter()
+                    .find(|(_, p)| p.file_id == 0 && p.path_id == obj.path_id)
+                    .map(|(k, _)| k)
+            });
+
+        let ok = match mode {
+            ExportMode::Raw => cab
+                .sf
+                .object_slice(&cab.raw, obj)
+                .map(|raw_bytes| fs::write(&job.dest, raw_bytes).is_ok())
+                .unwrap_or(false),
+            ExportMode::Json => {
+                let oname = cab.sf.read_object_name(&cab.raw, obj).unwrap_or_default();
+                let doc = export_object_json_doc(&ws, job.cab_idx, obj, &oname, cpath.as_deref());
+                serde_json::to_vec_pretty(&doc)
+                    .ok()
+                    .and_then(|b| fs::write(&job.dest, b).ok())
+                    .is_some()
+            }
+            ExportMode::Convert => match obj.class_id {
+                28 => UnityTexture2D::parse(&cab.sf, &cab.raw, obj)
+                    .and_then(|t| decode_texture_rgba_in_cab(&t, Some(&ws), Some(job.cab_idx)))
+                    .and_then(|img| write_png_rgba(&img, &job.dest))
+                    .is_ok(),
+                213 => UnitySprite::parse(&cab.sf, &cab.raw, obj)
+                    .and_then(|sp| {
+                        let (tci, tobj) =
+                            ws.resolve_pptr(job.cab_idx, sp.texture).ok_or_else(|| {
+                                OzError::InvalidFormat("Sprite texture PPtr unresolved".into())
+                            })?;
+                        let tcab = &ws.files[tci];
+                        let utex = UnityTexture2D::parse(&tcab.sf, &tcab.raw, tobj)?;
+                        let img = decode_texture_rgba_in_cab(&utex, Some(&ws), Some(tci))?;
+                        let cropped = crop_sprite_rgba(&img, sp.rect);
+                        write_png_rgba(&cropped, &job.dest)
+                    })
+                    .is_ok(),
+                43 => match UnityMesh::parse_in_cab(
+                    &cab.sf,
+                    &cab.raw,
+                    obj,
+                    Some(&ws),
+                    Some(job.cab_idx),
+                ) {
+                    Ok(mesh) if !mesh.vertices.is_empty() && !mesh.indices.is_empty() => {
+                        if format == "obj" {
+                            fs::write(&job.dest, export_mesh_obj(&mesh)).is_ok()
+                        } else {
+                            export_mesh_glb(&mesh, &[])
+                                .ok()
+                                .and_then(|b| fs::write(&job.dest, b).ok())
+                                .is_some()
+                        }
+                    }
+                    _ => false,
+                },
+                21 => UnityMaterial::parse(&cab.sf, &cab.raw, obj)
+                    .ok()
+                    .and_then(|mat| {
+                        serde_json::to_vec_pretty(&mat.to_unity_json(Some(&ws), job.cab_idx)).ok()
+                    })
+                    .and_then(|b| fs::write(&job.dest, b).ok())
+                    .is_some(),
+                49 => cab
+                    .sf
+                    .extract_text_assets(&cab.raw)
+                    .into_iter()
+                    .find(|ta| ta.path_id == obj.path_id)
+                    .and_then(|ta| fs::write(&job.dest, &ta.data).ok())
+                    .is_some(),
+                74 => {
+                    let tos = anim_tos
+                        .as_ref()
+                        .expect("anim_tos built when class 74 active");
+                    UnityAnimationClip::parse_in_cab(
+                        &cab.sf,
+                        &cab.raw,
+                        obj,
+                        Some(&ws),
+                        Some(job.cab_idx),
+                        tos,
+                    )
+                    .ok()
+                    .filter(|clip| clip.has_curves() || clip.duration > 0.0)
+                    .and_then(|clip| fs::write(&job.dest, export_anim_yaml(&clip)).ok())
+                    .is_some()
+                }
+                128 => UnityFont::parse(&cab.sf, &cab.raw, obj)
+                    .ok()
+                    .filter(|f| !f.data.is_empty())
+                    .and_then(|f| fs::write(&job.dest, &f.data).ok())
+                    .is_some(),
+                _ => false,
+            },
+        };
+
+        if ok {
+            if let Some(cnt) = exported_counts.get(cname) {
+                cnt.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            let prev = warnings.fetch_add(1, Ordering::Relaxed);
+            if prev < 5 {
+                let oname = cab.sf.read_object_name(&cab.raw, obj).unwrap_or_default();
+                eprintln!(
+                    "warn: {} '{}' (#{}) skipped/failed",
+                    cname, oname, obj.path_id
+                );
+            }
+        }
+    });
+
+    if wants_scene {
+        let scene_res = export_scene_glb(&ws, &filter)?;
+        let scene_p = scene_out.unwrap_or_else(|| out.join("scene.glb"));
+        if let Some(par) = scene_p.parent() {
+            fs::create_dir_all(par)?;
+        }
+        fs::write(&scene_p, &scene_res.glb)?;
+        println!(
+            "Scene GLB -> {} ({}, meshes={}, textures={}, nodes={}, joints={}, animations={})",
+            scene_p.display(),
+            human_size(scene_res.glb.len() as u64),
+            scene_res.mesh_count,
+            scene_res.texture_count,
+            scene_res.node_count,
+            scene_res.joint_count,
+            scene_res.animation_count
+        );
+    }
+
+    let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let warn_cnt = warnings.load(Ordering::Relaxed);
+    let summary_map: BTreeMap<&'static str, usize> = exported_counts
+        .into_iter()
+        .map(|(k, v)| (k, v.load(Ordering::Relaxed)))
+        .filter(|(_, v)| *v > 0)
+        .collect();
+    let total_exp: usize = summary_map.values().sum();
+    println!(
+        "Exported {total_exp} asset(s) from {} .blk ({} CABs, {} .resS) -> {} in {dt_ms:.2} ms (skipped/warnings={warn_cnt})",
+        blks.len(),
+        ws.files.len(),
+        ws.resource_count(),
+        out.display()
+    );
+    for (k, v) in summary_map {
+        println!("  {k:12}: {v}");
+    }
+    Ok(())
+}
+
+fn parse_target_spec(spec: &str) -> (PathBuf, String) {
+    if let Some((blk_s, cab_s)) = spec.split_once("::") {
+        (PathBuf::from(blk_s.trim()), cab_s.trim().to_string())
+    } else {
+        (PathBuf::from(spec.trim()), String::new())
+    }
+}
+
+fn cmd_extract_lights(args: &[String]) -> Result<()> {
+    let mut map_name = String::new();
+    let mut out_json: Option<PathBuf> = None;
+    let mut max_lights: usize = 512;
+    let mut targets: Vec<(PathBuf, String)> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--map-name" => map_name = require_arg(args, &mut i, "--map-name")?.to_string(),
+            "--out" => out_json = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            "--max-lights" => {
+                max_lights = require_arg(args, &mut i, "--max-lights")?
+                    .parse::<usize>()
+                    .map_err(|e| OzError::InvalidFormat(format!("Invalid --max-lights: {e}")))?;
+            }
+            "--target" => {
+                targets.push(parse_target_spec(require_arg(args, &mut i, "--target")?));
+            }
+            "--targets-file" => {
+                let tp = PathBuf::from(require_arg(args, &mut i, "--targets-file")?);
+                let raw = fs::read_to_string(&tp)?;
+                for ln in raw.lines() {
+                    let tr = ln.trim();
+                    if tr.is_empty() {
+                        continue;
+                    }
+                    let mut sp = tr.splitn(2, '\t');
+                    let blk_s = sp.next().unwrap_or("").trim();
+                    let cab_s = sp.next().unwrap_or("").trim();
+                    if !blk_s.is_empty() {
+                        targets.push((PathBuf::from(blk_s), cab_s.to_string()));
+                    }
+                }
+            }
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => targets.push(parse_target_spec(pos)),
+        }
+        i += 1;
+    }
+
+    if map_name.trim().is_empty() {
+        return Err(OzError::InvalidFormat(
+            "extract-lights requires --map-name <name>".into(),
+        ));
+    }
+    let out_p = out_json
+        .ok_or_else(|| OzError::InvalidFormat("extract-lights requires --out <json>".into()))?;
+    if targets.is_empty() {
+        return Err(OzError::InvalidFormat(
+            "extract-lights requires at least one --target <blk[::cab]> or --targets-file".into(),
+        ));
+    }
+
+    let t0 = Instant::now();
+    let blk_paths: Vec<PathBuf> = targets.iter().map(|(p, _)| p.clone()).collect();
+    let any_unfiltered = targets.iter().any(|(_, c)| c.trim().is_empty());
+    let cab_filters: Vec<String> = if any_unfiltered {
+        Vec::new()
+    } else {
+        targets
+            .into_iter()
+            .map(|(_, c)| c)
+            .filter(|c| !c.is_empty())
+            .collect()
+    };
+
+    let ws = UnityWorkspace::load_blk_paths(&blk_paths)?;
+    let doc = extract_scene_lights(&map_name, &ws, &cab_filters, max_lights)?;
+    if let Some(par) = out_p.parent() {
+        fs::create_dir_all(par)?;
+    }
+    fs::write(&out_p, serde_json::to_vec_pretty(&doc)?)?;
+    let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "Extracted scene lights -> {} ({} directional, {} local lights) in {dt_ms:.2} ms",
+        out_p.display(),
+        doc.directional.len(),
+        doc.lights.len()
+    );
+    Ok(())
+}
+
+fn cmd_games(args: &[String]) -> Result<()> {
+    let as_json = args.iter().any(|a| a == "--json");
+    let caps = vec![
+        "UnityFS",
+        "mhy0/mhy1",
+        "Native OZ Indexer (dump-index)",
+        "ACL v2 Animation",
+        "WEM->WAV Audio",
+        "GLB/OBJ/Scene Export",
+        "Lighting JSON",
+        "Sophon Protobuf",
+    ];
+    let profiles: Vec<_> = GameProfile::all_concrete()
+        .iter()
+        .map(|g| g.metadata())
+        .collect();
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "engine": "opengacha-rs",
+                "version": VERSION,
+                "capabilities": caps,
+                "games": profiles,
+            }))?
+        );
+        return Ok(());
+    }
+    println!("opengacha-rs {VERSION}");
+    println!("Capabilities: {}", caps.join(", "));
+    println!("Supported game profiles:");
+    for p in profiles {
+        println!(
+            "  - {:8}  {:20}  [{}]  branch={}  containers={}",
+            p.id,
+            p.name,
+            p.status,
+            p.branch,
+            p.containers.join(",")
+        );
+    }
+    Ok(())
+}
+
+fn cmd_dump_index(args: &[String], profile: GameProfile) -> Result<()> {
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut blk_list: Option<PathBuf> = None;
+    let mut base_dir: Option<PathBuf> = None;
+    let mut out_jsonl: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--blk-list" => blk_list = Some(PathBuf::from(require_arg(args, &mut i, "--blk-list")?)),
+            "--base-dir" => base_dir = Some(PathBuf::from(require_arg(args, &mut i, "--base-dir")?)),
+            "--out" => out_jsonl = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => inputs.push(PathBuf::from(pos)),
+        }
+        i += 1;
+    }
+    if let Some(list_path) = blk_list {
+        let content = fs::read_to_string(&list_path)?;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                inputs.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    if inputs.is_empty() {
+        return Err(OzError::InvalidFormat(
+            "dump-index requires <blk_or_dir>... or --blk-list <file>".into(),
+        ));
+    }
+    let out_p = out_jsonl
+        .ok_or_else(|| OzError::InvalidFormat("dump-index requires --out <file.jsonl>".into()))?;
+    let stats = dump_oz_index_jsonl(&inputs, base_dir.as_deref(), &out_p, profile)?;
+    let blks_per_s = if stats.elapsed_ms > 0.0 {
+        stats.blk_count as f64 * 1000.0 / stats.elapsed_ms
+    } else {
+        0.0
+    };
+    println!(
+        "Dumped OZ index: blks={} failed={} cabs={} records={} elapsed_ms={:.2} ({blks_per_s:.1} blks/s) -> {}",
+        stats.blk_count,
+        stats.failed_count,
+        stats.cab_count,
+        stats.record_count,
+        stats.elapsed_ms,
+        out_p.display()
+    );
+    Ok(())
+}
+
+fn cmd_scan_blks(args: &[String], profile: GameProfile) -> Result<()> {
+    let mut blocks_dir: Option<PathBuf> = None;
+    let mut out_json: Option<PathBuf> = None;
+    let mut types_csv = String::new();
+    let mut filter = String::new();
+    let mut limit: usize = 25;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => out_json = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            "--types" => types_csv = require_arg(args, &mut i, "--types")?.to_string(),
+            "--filter" => filter = require_arg(args, &mut i, "--filter")?.to_string(),
+            "--limit" => {
+                limit = require_arg(args, &mut i, "--limit")?
+                    .parse::<usize>()
+                    .map_err(|e| OzError::InvalidFormat(format!("Invalid --limit: {e}")))?;
+            }
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => {
+                if blocks_dir.is_some() {
+                    return Err(OzError::InvalidFormat(format!(
+                        "Unexpected argument: {pos}"
+                    )));
+                }
+                blocks_dir = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+
+    let dir = blocks_dir
+        .ok_or_else(|| OzError::InvalidFormat("scan-blks requires <blocks_dir>".into()))?;
+    let class_filter = if types_csv.trim().is_empty() {
+        None
+    } else {
+        Some(parse_class_filter_csv(&types_csv)?)
+    };
+
+    let summary = scan_blocks_dir_for(&dir, profile, class_filter.as_ref(), &filter)?;
+    let blks_per_s = if summary.elapsed_ms > 0.0 {
+        summary.blk_count as f64 * 1000.0 / summary.elapsed_ms
+    } else {
+        0.0
+    };
+    println!(
+        "Scanned {} .blk ({} CABs, {} objects) in {:.2} ms ({blks_per_s:.1} blks/s) — matched {} asset(s)",
+        summary.blk_count,
+        summary.cab_count,
+        summary.object_count,
+        summary.elapsed_ms,
+        summary.assets.len()
+    );
+    let mut counts_sorted: Vec<_> = summary.class_counts.iter().collect();
+    counts_sorted.sort_by(|a, b| b.1.cmp(a.1));
+    if !counts_sorted.is_empty() {
+        let top_str: Vec<String> = counts_sorted
+            .iter()
+            .take(10)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        println!("Top classes: {}", top_str.join(", "));
+    }
+
+    if let Some(out_p) = out_json {
+        if let Some(par) = out_p.parent() {
+            fs::create_dir_all(par)?;
+        }
+        fs::write(&out_p, serde_json::to_vec_pretty(&summary)?)?;
+        println!("Wrote index JSON -> {}", out_p.display());
+    }
+
+    let n_show = if limit == 0 {
+        summary.assets.len()
+    } else {
+        limit.min(summary.assets.len())
+    };
+    for a in &summary.assets[..n_show] {
+        match &a.container_path {
+            Some(cp) => println!("  [{}] {} ({}) <- {cp}", a.class_name, a.name, a.blk),
+            None => println!("  [{}] {} ({} #{})", a.class_name, a.name, a.blk, a.path_id),
+        }
+    }
+    Ok(())
+}
+
+fn extract_global_game_flag(args: &[String]) -> Result<(GameProfile, Vec<String>)> {
+    let mut profile = GameProfile::Auto;
+    let mut filtered = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--game" {
+            let val = require_arg(args, &mut i, "--game")?;
+            profile = GameProfile::parse_id(val)
+                .ok_or_else(|| OzError::InvalidFormat(format!("Unknown --game profile: {val}")))?;
+        } else if let Some(val) = args[i].strip_prefix("--game=") {
+            profile = GameProfile::parse_id(val)
+                .ok_or_else(|| OzError::InvalidFormat(format!("Unknown --game profile: {val}")))?;
+        } else {
+            filtered.push(args[i].clone());
+        }
+        i += 1;
+    }
+    Ok((profile, filtered))
+}
+
+fn run(args: &[String]) -> Result<()> {
+    let (profile, clean_args) = extract_global_game_flag(args)?;
+    let Some(cmd) = clean_args.first().map(String::as_str) else {
+        print_help();
+        return Ok(());
+    };
+    let rest = &clean_args[1..];
+    match cmd {
+        "--version" | "-V" => {
+            println!("opengacha-rs {VERSION}");
+            Ok(())
+        }
+        "--help" | "-h" | "help" => {
+            print_help();
+            Ok(())
+        }
+        "games" => cmd_games(rest),
+        "inspect" => cmd_inspect(rest),
+        "blk-list" | "bundle-list" => cmd_blk_list(rest, profile),
+        "blk-unpack" | "bundle-unpack" => cmd_blk_unpack(rest, profile),
+        "dump-index" => cmd_dump_index(rest, profile),
+        "export" => cmd_export(rest),
+        "extract-lights" => cmd_extract_lights(rest),
+        "scan-blks" => cmd_scan_blks(rest, profile),
+        "pck-list" => cmd_pck_list(rest),
+        "pck-extract" => cmd_pck_extract(rest),
+        "wem-decode" => cmd_wem_decode(rest),
+        "audio-map" => cmd_audio_map(rest),
+        "res-dat" => cmd_res_dat(rest),
+        "textmap" => cmd_textmap(rest, profile),
+        "sophon" => cmd_sophon(rest),
+        other => Err(OzError::InvalidFormat(format!("Unknown command: {other}"))),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_decimal_and_hex_u64_ids() {
+        assert_eq!(
+            parse_u64_id("16785335068205920427").unwrap(),
+            16785335068205920427
+        );
+        assert_eq!(parse_u64_id("0xff").unwrap(), 255);
+        assert!(parse_u64_id("not_a_num").is_err());
+    }
+
+    #[test]
+    fn cli_version_and_help_succeed() {
+        run(&["--version".to_string()]).unwrap();
+        run(&["--help".to_string()]).unwrap();
+    }
+
+    #[test]
+    fn phase3_arg_validation_and_sanitization() {
+        assert_eq!(sanitize_asset_filename("a/b:c*?", "fb"), "a_b_c__");
+        assert_eq!(sanitize_asset_filename("...", "fallback"), "fallback");
+        let parsed =
+            parse_class_filter_csv("Texture2D,Mesh,Sprite,AnimationClip,Font,Light,RenderSettings")
+                .unwrap();
+        assert!(parsed.contains(&74));
+        assert!(parsed.contains(&128));
+        assert!(parsed.contains(&108));
+        assert!(parsed.contains(&104));
+        assert!(parse_class_filter_csv("NotAClass").is_err());
+        assert!(run(&["export".to_string()]).is_err());
+        assert!(run(&["scan-blks".to_string()]).is_err());
+        assert!(run(&["wem-decode".to_string()]).is_err());
+        assert!(run(&["extract-lights".to_string()]).is_err());
+    }
+}

@@ -1,22 +1,19 @@
 <div align="center">
-  <img src="assets/OpenZenless_Header.png" alt="OpenZenless Logo" width="520" />
+  <img src="assets/brand/OpenGacha_RevisedBanner.png" alt="OpenGacha Banner" width="760" />
 
-  <h3>Asset viewer, exporter and organiser all-in-one for Zenless Zone Zero.</h3>
+  <h3>OpenIV-style multi-game asset launcher, explorer, audio organizer &amp; native 3D studio.</h3>
 
   <p>
-    Browse <code>.blk</code>, <code>.pck</code>, and <code>.bnk</code> archives locally or pull individual Agents, W-Engines, Maps, and English Subtitles on demand directly from HoYoverse CDN — zero 75 GB full install required!
+    Built on a lightweight <strong>Arknights: Endfield</strong> industrial-tactical UI, modular per-game component deployment, and a shared multi-game zero-dependency Rust engine (<code>opengacha-rs</code>). <strong>Zenless Zone Zero</strong> ships active today with parallel branches ready for additional HoYoverse &amp; gacha titles.
   </p>
 
   <p>
-    <a href="https://github.com/bcan77/OpenZenless/releases">
-      <img src="https://img.shields.io/github/v/release/bcan77/OpenZenless?include_prereleases&style=for-the-badge&color=F59E0B&label=Latest%20Build" alt="Latest Build" />
+    <a href="https://github.com/bcan77/OpenGacha/releases">
+      <img src="https://img.shields.io/badge/Version-v2.0.0-F5D800?style=for-the-badge&labelColor=0B0C0F" alt="Version v2.0.0" />
     </a>
-    <a href="https://github.com/bcan77/OpenZenless/releases">
-      <img src="https://img.shields.io/github/downloads/bcan77/OpenZenless/total?style=for-the-badge&color=10B981&label=Downloads" alt="Downloads" />
-    </a>
-    <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows-1E293B?style=for-the-badge" alt="Platforms Linux and Windows" />
-    <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+" />
-    <img src="https://img.shields.io/badge/PySide6%20%2B%20OpenGL%204.6-41CD52?style=for-the-badge&logo=qt&logoColor=white" alt="PySide6 + OpenGL 4.6" />
+    <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows-111318?style=for-the-badge" alt="Platforms Linux and Windows" />
+    <img src="https://img.shields.io/badge/Rust%20Engine-Phase%204%20(UnityFS%20%2B%20mhy1)-DEA584?style=for-the-badge&logo=rust&logoColor=white" alt="Rust Phase 4" />
+    <img src="https://img.shields.io/badge/Python-3.10%2B%20%7C%20PySide6-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+ PySide6" />
     <img src="https://img.shields.io/badge/Blender-.blend%20%2F%20.glb-EA7600?style=for-the-badge&logo=blender&logoColor=white" alt="Blender Export" />
     <a href="LICENSE">
       <img src="https://img.shields.io/badge/License-Apache%202.0-8B5CF6?style=for-the-badge" alt="Apache 2.0 License" />
@@ -25,295 +22,107 @@
 
   <p>
     <a href="#-highlights">Highlights</a> •
-    <a href="#-asset-coverage">Asset Coverage</a> •
-    <a href="#-workspaces--3d-viewer">Workspaces &amp; 3D Viewer</a> •
-    <a href="#-architecture">Architecture</a> •
-    <a href="#-screenshots">Screenshots</a> •
-    <a href="#-quick-start">Quick Start</a> •
-    <a href="#-data-sources">Data Sources</a> •
-    <a href="#-cli-examples">CLI</a> •
-    <a href="#-updates--opt-in-telemetry">Updates &amp; Telemetry</a> •
-    <a href="#-docs">Docs</a>
+    <a href="#-branch-split-architecture">Architecture</a> •
+    <a href="#-opengacha-rs-phase-4">Rust Engine</a> •
+    <a href="#-zenless-zone-zero-module">ZZZ Module</a> •
+    <a href="#-quick-start--cli">Quick Start</a> •
+    <a href="#-updates--diagnostics">Updates &amp; Diagnostics</a> •
+    <a href="PATCH_NOTES_v2.0.0.md">Patch Notes</a> •
+    <a href="SWITCHOVER_GUIDE.md">Switchover Guide</a>
   </p>
 </div>
 
 ---
 
-> [!WARNING]
-> **Note on Windows:** As of 16.12.2026(DD/MM/YYYY), the Windows version of this project has been marked as UNSTABLE and some feaaures WILL NOT work on your Windows PC (or it will idk feel free to try it out). Following versions (v1.5.X) will slowly fix the underlying issues with the Windows build, thank you for your understanding.
+## Highlights
+
+- **OpenIV-Style Multi-Game MainLauncher**: Opens directly into a crisp game selector (`01 // TARGET GAME REGISTRY`). Select **Zenless Zone Zero** today; future HoYoverse & gacha game branches auto-register via `game_module.json`.
+- **Modular Installer-First Deployment**: Game studios stay locked until their required components (game module + `opengacha-rs` native engine) are deployed through the launcher UI (`02 // COMPONENT DEPLOYMENT`). Optional tools (`AnimeStudio.CLI`, `vgmstream-cli`, `Blender 4.2 LTS`, `ADB`) install on demand.
+- **Arknights: Endfield Aesthetic (Low-RAM)**: High-contrast obsidian/graphite surfaces (`#0b0c0f` / `#111318`), crisp 1px structural borders, electric yellow (`#f5d800`) tactical accents, zero WebEngine bloat, 24 MiB `QPixmapCache` cap, 256-item LRU `BoundedPixmapCache`, trimmed/downscaled UI bitmaps, and **lazy 3D Viewer initialization**.
+- **Direct Multi-Game Rust Phase 4 (`opengacha-rs`)**: Folded directly into `crates/` (`og-acl`, `og-core`, `og-cli`) — supports `UnityFS`, `mhy0`/`mhy1`, ACL v2 animation, WEM->WAV audio, GLB/OBJ/Scene export, lighting extraction, Sophon protobuf, and a **pure-Rust parallel OZ JSONL indexer** (`dump-index`).
+- **In-App Self-Updater & Diagnostics Center**: SHA-256 verified update downloads with rollback, live offscreen OpenGL 2.1 shader probing, Safe Mode / Normal restart controls, automatic What's New `Res.dat` patch diffing, and opt-in telemetry.
 
 ---
 
-## <img src="https://raw.githubusercontent.com/bcan77/OpenZenless-assets/main/stickers/08.gif" width="48" align="absmiddle" alt="" /> Highlights
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <h4> Supporting all types of assets from characters, to literal bangboo!</h4>
-      Ships with the prebuilt <strong>OZ v5 Index Snapshot</strong> (<code>assets/prebuilt_index.zip</code>) and automatic <code>Res.dat</code> bundle-hash mapping. Export a single Agent, W-Engine, Boss, or Curated Map directly from the game, ready to export!
-    </td>
-    <td width="50%" valign="top">
-      <h4> Built-in <code>asset</code> viewer on the UI</h4>
-      Allows the user to view their exported assets to verify their quality and take a look at them without needing software like Blender.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h4>Automatic Sorting and Categorisation</h4>
-      Built on the <code>OpenZenless v5 Viewer/Indexer</code>, the UI allows the user to easily export any asset needed without searching for specific blocks, and makes for a seamless import-to-result experience. The exported files are also categorised like mass audio exports auto-sorting to their respective characters!
-    </td>
-    <td width="50%" valign="top">
-      <h4> FlatBuffer TextMap, Subtitles &amp; Native Wwise Audio (<code>.ozam</code> + <code>openzenless-rs</code>)</h4>
-      Built-in ZZZ FlatBuffer English TextMap decoder (<strong>439K+</strong> strings) with a searchable Subtitles &amp; TextMap Browser (<code>.json</code> / <code>.txt</code> / <code>.srt</code>), <strong>108+ named S/A/B-Rank W-Engines</strong> with signature owners, plus OpenZenless's native <code>.ozam</code> audio mapper, full Voice/BGM/<code>.bnk</code> preview player, and optional <code>openzenless-rs</code> native Rust acceleration.
-    </td>
-  </tr>
-</table>
-
----
-
-## <img src="https://raw.githubusercontent.com/bcan77/OpenZenless-assets/main/stickers/04.gif" width="42" align="absmiddle" alt="" /> Asset Coverage
-
-Powered by the **OZ v5 Indexer** (`AnimeStudio.CLI`, `openzenless/indexer.py`, `openzenless/catalog.py`) — accelerated by the bundled [`openzenless-rs`](https://github.com/bcan77/OpenZenless/tree/rust-v2) native Rust sidecar where available — and the prebuilt snapshot, OpenZenless supports both **PC (Windows / HoYoverse CDN)** and **Android** (including split APKs) across **grouped Basic Mode sections**:
-
-| Group | Category | Organization & Export Highlights |
-| :--- | :--- | :--- |
-| **3D Models** | **Characters** | 65+ playable families grouping base Agents, skins, alt forms (*Soldier 0 - Anby*, *SP Billy*, *Aria Robot*), companions, attachment counts (`wpn/part`) & signature W-Engine matching → `.fbx`, rigged `.blend` (optional ZZZ Toon Shader), `.glb`, **Animations Only**, or **Export Family** |
-| **3D Models** | **Bangboo** | Playable & full Bangboo rigs paired with normalized animation clips → `.fbx` / `.glb` & animations |
-| **3D Models** | **Enemies & Bosses** | Sorted into **Bosses**, **Elites**, and **Regular Enemies** with animation filters → `.fbx` / `.glb` & combat animations |
-| **3D Models** | **NPCs** | Categorized into **Named NPCs**, **Bangboo NPCs**, **Combat / Soldier NPCs**, **Interactables & Markers**, and **Numeric / Crowd NPCs** → `.fbx` / `.glb` & `NPC_*_Ani_*` animations |
-| **3D Models** | **Weapons & W-Engines** | **108+ official named W-Engines** grouped by **S-Rank / A-Rank / B-Rank** with signature owners, character weapons, and Belle/Wise Accessories → 3D `.fbx` / `.glb` & textures |
-| **3D Models** | **Props & World Objects** | Items, Devices & Interactables, Destructibles, and categorized Game Props → 3D `.fbx` / `.glb` & textures |
-| **Worlds & Effects** | **Maps & Stages** | Filtered playable/overworld maps with streaming `extra_scenes`, `BaseScene`, and **Export Map Lights** separated from internal test stages → multi-worker pipeline & combined `.glb` |
-| **Worlds & Effects** | **VFX & Particles** | Character combat VFX, trails/slashes, loop/ambient effects & story effects → 3D Viewer VFX preview & `vfx_bundle.json` exports |
-| **2D & Audio** | **UI & Sprites** | Collapsible folder tree covering **15 curated UI Sprite Packs** and cleaned `Texture2D` sections with in-app **2D Preview Gallery** (`RGBA` / `RGB` / `Alpha` channels, zoom & lightbox) |
-| **2D & Audio** | **Spine 2D Rigs** | Skeleton assets & textures → `.skel` + `.atlas` Spine bundles & PNGs |
-| **2D & Audio** | **Audio & Voices** | Wwise `AKPK` `.pck` archives, `.wem` tracks & RIFF `.bnk` (`BKHD`/`DIDX`/`DATA`) SoundBanks → native `.ozam` mapping, in-app Voices (`EN`/`JP`/`CN`/`KR`) + BGM/SFX + `.bnk` player (volume & loop), and parallel `.wav` decode |
-| **Text & Data** | **Subtitles & TextMap** | Interactive **Subtitles & TextMap Browser** searching 439K+ FlatBuffer strings with instant `.json`, `.txt` & `.srt` export |
-| **Text & Data** | **Fonts, Shaders & Configs** | `.ttf`/`.otf` Fonts, Unity Shaders (`.shader`), Subtitle/TextMap Data Packs, `.cloth`, `.human`, Dialogue Graphs & Level/Combat Configs |
-
----
-
-## 🎮 Workspaces & 3D Viewer
-
-### 1. Basic Mode — Curated Asset Studio
-- **Intuitive Grouped Sidebar, Crisp Vector Icons & `✓` Exported Checkmarks**: Organized into `3D MODELS`, `WORLDS & EFFECTS`, `2D & AUDIO`, and `TEXT & DATA` with custom vector category/item icons (Maps, Bangboo, Enemies, NPCs, Weapons/W-Engines, Props, VFX, 2D Sprites, Spine, Audio & TextMap), live search, **Agent ↔ Signature W-Engine** matching, favorites (`★`), and green `✓` checkmarks + `"✓ Exported Only"` filters for ready assets.
-- **Streamlined Detail Actions, Queue Drawer & Smart Open-or-Overwrite**: Clean 2-button action row with a collapsible **More ▾** drawer, click-to-toggle background **Queue** drawer, vectorized Blender map export (`_img_alpha_stats` fast path), and instant **Open in 3D Viewer / Open Folder / Overwrite** prompts on exported items.
-- **Global Quick Jump (`Ctrl+K`)**: Jump immediately to any Character, Bangboo, Enemy, NPC, Weapon, Map, Spine rig, Sprite Pack, Voice Line, BGM/SoundBank, or search Subtitles & TextMap directly from one bar.
-- **Built-In Media Previews**: **2D Sprite Gallery** (`RGBA` / `RGB` / `Alpha` channel switcher, zoom presets & resizable **Full View** lightbox), **Full Audio Player** (Voices `EN`/`JP`/`CN`/`KR`, Music/SFX `.wem`, and embedded `.bnk` streams with volume slider & `Loop`), and **Subtitles & TextMap Browser** with `.json` / `.txt` / `.srt` export.
-- **Storage & Export History Manager** (`☰ → Storage & Components`): View disk usage across portable tools and safe caches, remove or reinstall individual components, browse past exports, open folders, and **Re-Queue** completed/failed tasks.
-- **Game File Fetcher Voice Selector & Data Sources**: Choose voice language packs (`en-us`, `ja-jp`, `ko-kr`, `zh-cn`) when fetching from HoYoverse CDN alongside local folders, On-Demand CDN, and Android ADB.
-
-### 2. Advanced Mode — Archive & Hex Inspector
-- OpenIV-style explorer over `Blocks/`, `Audio/`, `il2cpp/Metadata/`, `Video/`, extracted split APKs, and virtual Stage/Character bookmarks.
-- Inspect **Wwise `.pck` (`AKPK`)** packages and **`.bnk` SoundBanks**, dump Unity asset JSONs via `AnimeStudio.CLI.exe`, preview PNG/JPG/WebP textures, or read binaries in a **4 KB paged Hex + ASCII viewer** with `0x...` offset jumps.
-- Live **Build & Environment Check** pill showing `psoversioncode`, `base` / `res` / `data` / `audio` revisions, container counts, and tool health.
-
-### 3. Native GPU 3D Viewer
-- Pure native **`QOpenGLWidget` (OpenGL 4.6 CompatibilityProfile)** with `4x` MSAA, `16x` anisotropic filtering, automatic discrete GPU PRIME offload (NVIDIA / AMD / Intel), `GL_MAX_TEXTURE_SIZE` downscaling, Wayland/XWayland GLX alignment, and automatic/manual `--safe-gl` software fallback.
-- **Attached Weapons Enabled by Default**: Character weapons (`sm.is_weapon`) render automatically on model load with a live **Weapons** toolbar toggle to inspect with or without gear.
-- **Accurate Toon Hair, Eyes & Materials**: Reads companion Unity `Material` JSON properties (`_AlphaClip`, `_Cutoff`, `_Blend`, `_Cull`, shader variants) so ZZZ diffuse textures packing shader masks in alpha stay crisp and opaque rather than hollow or translucent.
-- **GPU Vertex-Shader Bone Skinning** (`GL_RGBA32F` bone palette) with real-time Unity `AnimationClip` playback, timeline scrubbing, and VBO software fallback on older drivers.
-- **7 Game-Calibrated ZZZ Toon Shader Presets** (`assets/toon_presets/`): `Outdoors (Day)` • `Sunrise (Dawn)` • `Sunset (Dusk)` • `In-Building (Indoor)` • `Night (Neon City)` • `Overcast / Rainy` • `Studio (Agent UI)` — paired with an **Atmospheric Skybox Dome Shader**.
-- **WASD Fly & Orbit Camera**:
-  - `WASD` / Arrows — Move • `Q` / `C` — Down • `E` / `Space` — Up • `Shift` — Fast • `Ctrl` — Slow
-  - `F` — Toggle Fly / Orbit • `R` / `Home` — Reset Camera • Toolbar toggles for **Weapons**, **Wireframe**, **Textures**, **Skybox**, **Fly Cam**, **Toon Shader**, **Culling**, and **Zoom LOD**
-
----
-
-## 🔧 Architecture
+## Branch-Split Architecture
 
 ```mermaid
-flowchart LR
-    A["Data Sources<br/>(Local PC / Android ADB / On-Demand CDN + Voice Langs)"] --> B["OZ v5 Indexer &amp; TextMap<br/>(indexer.py + FlatBuffer + openzenless-rs)"]
-    B --> C["OpenZenless Core<br/>(PySide6 GUI + CLI + Storage Manager)"]
-    C --> D["Basic Mode<br/>(Grouped Sidebar + Quick Jump + 2D/Audio Preview)"]
-    C --> E["Advanced Mode<br/>(AKPK / BNK / JSON / Hex)"]
-    C --> F["Native 3D Viewer<br/>(OpenGL 4.6 + GPU Skinning + Toon + Weapons)"]
-    C --> G["Exporters &amp; Auto-Rigger<br/>(openzenless-rs + AnimeStudio.CLI + Blender + vgmstream)"]
-    G --> H["Outputs<br/>(.blend/.glb + .srt Subtitles + Audio WAV + Maps + 2D)"]
-    H --> F
+flowchart TB
+    L["MainLauncher Branch<br/>(opengacha/ + Endfield UI + Installer + Packaging)"] --> R["Shared Multi-Game Rust Engine<br/>(crates/og-acl, og-core, og-cli -> opengacha-rs)"]
+    L --> Z["ZenlessZoneZero Branch<br/>(game_module.json + openzenless/ + games/zzz)"]
+    L -.-> G["Future Branches<br/>(GenshinImpact / HonkaiStarRail / HonkaiImpact3)"]
+    R --> Z
+    R -.-> G
 ```
 
----
-
-## 📸 Screenshots
-
-<details open>
-  <summary><strong>GUI Previews (Basic Mode • Native 3D Viewer • Advanced Mode • Batch Export • Game Sources)</strong></summary>
-
-  ### Basic Mode (Curated Asset Browser, Enka Portraits & Inspector)
-  ![OpenZenless Basic Mode](docs/screenshots/basic_mode.png)
-
-  ### Native 3D Viewer (OpenGL 4.6, Toon Shaders & Weapons)
-  ![OpenZenless Native 3D Viewer](docs/screenshots/viewer_3d.png)
-
-  ### Advanced Mode (OpenIV-Style Container & Hex Inspector)
-  ![OpenZenless Advanced Mode](docs/screenshots/advanced_mode.png)
-
-  ### Batch & Pipeline Export Wizard
-  ![OpenZenless Batch Export](docs/screenshots/batch_export.png)
-
-  ### Game Sources (On-Demand CDN, Local Builds, Bulk CDN & ADB)
-  ![OpenZenless Game Sources](docs/screenshots/game_sources.png)
-</details>
+See [branch_manifest.json](branch_manifest.json) for full file ownership and [SWITCHOVER_GUIDE.md](SWITCHOVER_GUIDE.md) for the switchover commands.
 
 ---
 
-## <img src="https://raw.githubusercontent.com/bcan77/OpenZenless-assets/main/stickers/10.gif" width="42" align="absmiddle" alt="" /> Quick Start
+## `opengacha-rs` Phase 4 (Multi-Game Rust Engine)
 
-Download the latest Nightly or Stable release from [**GitHub Releases**](https://github.com/bcan77/OpenZenless/releases).
-
-### Option A — Windows x64 Portable Launcher (`.exe`)
-Download `OpenZenless-*-x86_64.exe` and double-click to launch:
-- Self-extracting native Win32 launcher that auto-provisions an isolated Python virtual environment, installs dependencies (`PySide6`, `PyOpenGL`, `Pillow`, `zstandard`), and runs `AnimeStudio.CLI.exe` **natively without Wine**.
-- Built-in launcher flags (from Command Prompt / PowerShell):
-  - `--safe-gl` — Force software OpenGL rendering if your GPU driver fails to initialize GL contexts
-  - `--repair` — Re-extract the application payload and rebuild the local virtual environment
-  - `--setup-only` — Provision environment & exit
-  - `--console` — Attach a live diagnostic console window
-
-### Option B — Linux x86_64 AppImage (`.AppImage`)
-```bash
-chmod +x OpenZenless-*-x86_64.AppImage
-
-# Launch GUI (auto-bootstraps user-space venv under ~/.local/share/openzenless/venv on first run)
-./OpenZenless-*-x86_64.AppImage
-
-# Or run CLI commands directly
-./OpenZenless-*-x86_64.AppImage setup-tools --check
-./OpenZenless-*-x86_64.AppImage version
-```
-> Tested across **Ubuntu / Debian** (even without `python3-venv` or `pip`), **Fedora**, **Arch / CachyOS**, **SteamOS / Steam Deck**, and **Wayland / X11** (auto-selects `xcb` + `PYOPENGL_PLATFORM=glx` when XWayland is available).
-
-### Option C — Run from Source (Linux, Windows, macOS)
-```bash
-# Linux / macOS
-./run.sh
-
-# Windows (auto-discovers Python, filters WindowsApps stubs, bootstraps uv/venv + VC++ runtime check)
-run.bat
-```
-
-<details>
-  <summary><strong>Portable Toolchain &amp; Automatic Provisioning</strong></summary>
-
-  OpenZenless automatically provisions required extractors on demand (or interactively via the **Tools &amp; Dependencies** dialog / `./run.sh setup-tools --all`) into `~/.local/share/openzenless/tools/` (`%LOCALAPPDATA%\OpenZenless\tools\` on Windows):
-
-  | Tool | Auto-Installed? | Used For |
-  | :--- | :--- | :--- |
-  | `openzenless-rs` *(rust-v2 sidecar)* | Bundled *(x86_64 `.AppImage` / `.exe`, Phase 2c `2.0.0-alpha.3` + Python fallback)* | Native 29x faster `.ozam` audio map builds, `Res.dat` stats, 2D texture previews & TextAsset unpack |
-  | `AnimeStudio.CLI.exe` | Yes *(self-contained `win-x64`, patched `SeparateMesh` &amp; `bonePathHash` support)* | `.blk` indexing, meshes, animations &amp; shaders |
-  | `Wine WoW64` / Native | Yes *(Linux x86_64)* / Native on Windows | Running `AnimeStudio.CLI.exe` cleanly on Linux |
-  | `.NET 9 SDK` (`dotnet`) | Yes *(official `dotnet-install`)* | Optional source builds of `AnimeStudio.CLI` |
-  | Native `.ozam` Audio Map | Built-in *(replaces legacy `AnimeWwise` `nap.map`)* | Auto-naming &amp; grouping extracted Wwise voice/music/SFX (read-only legacy `.map` compat retained) |
-  | `vgmstream-cli` | Yes *(official GitHub release)* | Parallel `.wem → .wav` audio decoding |
-  | `adb` (Platform-Tools) | Yes *(official Google zip)* | Pulling ZZZ builds over USB or Wireless ADB |
-  | `blender` *(optional)* | Yes *(portable Blender LTS on x64)* | Generating rigged `.blend` &amp; animated `.glb` exports |
-  | `x86_64-w64-mingw32-g++` *(optional)* | System package | Compiling native `AnimeStudio.ACL.ZZZV2.dll` for ACL animations |
-</details>
+| Capability | Status | Details |
+| :--- | :--- | :--- |
+| **`UnityFS` + `mhy0`/`mhy1`** | Active | Unified `BundleContainer` in `crates/og-core/src/bundle.rs` (head/tail `blocksInfo`, None & LZ4/LZ4HC parallel decompression) |
+| **Native OZ Indexer (`dump-index`)** | Active | Drop-in parallel Rayon replacement for `AS_DUMP_OZ_INDEX` (`23.5 blks/s` on 25 real ZZZ `.blk` / 3,163 CABs / 7,683 records in `1.06s`, 0 failures, zero Wine/.NET) |
+| **Game Profiles (`--game`)** | Active | `zzz` (active), `unity` (active), plus engine-ready layouts for `genshin`, `hsr`, and `hi3` |
+| **ACL v2 Animation & GLB/OBJ** | Active | Statically linked HoYo ACL v2 decompression (`og-acl`) + glTF 2.0 animations, morph targets & lighting JSON |
+| **WEM->WAV Audio** | Active | Parallel pure-Rust Wwise Vorbis/PCM/ADPCM decoder |
+| **Windows Zero-DLL Build** | Active | `crates/og-acl/build.rs` statically links `libstdc++.a` & `libwinpthread.a` on `x86_64-pc-windows-gnu` |
 
 ---
 
-## 📂 Data Sources
+## Zenless Zone Zero Module
 
-Open **Manage Data Sources** on first launch (or click the top-bar source pill anytime) to choose how OpenZenless feeds your exports:
-
-1. **Targeted On-Demand CDN (Zero Full Install Required)** — Uses the bundled **OZ v5 Prebuilt Index** and fetches only the exact `.blk` / `.pck` dependencies needed when you export a Character, W-Engine, Map, Subtitle pack, or Audio bank.
-2. **Pull from Android Phone (USB or Wireless ADB)** — Auto-installs `adb` if needed, detects `com.HoYoverse.Nap` / `com.miHoYo.Nap`, streams files with live speed/ETA progress, pulls split APKs, and unpacks base `.blk` containers from `split_UnityDataAssetPack.apk`. *(See the [Mobile Extraction Guide](docs/MOBILE_EXTRACTION.md) for Shizuku/Android 13–15 steps.)*
-3. **Download PC Build from HoYoverse CDN** — Queries live **Global** (`nap_global`) or **CN** (`nap_cn`) Sophon manifests with selectable profiles (`assets`, `blocks`, `full`), optional voice languages (`en-us`, `ja-jp`, `zh-cn`, `ko-kr`), MD5 chunk verification, and resume checkpoints.
-4. **Use an Existing Local Android or PC Install** — Point directly to `com.HoYoverse.Nap/files/`, `ZenlessZoneZero Game/`, or `StreamingAssets/` *(see [PC Copy Guide](docs/PC_GUIDE.md))*, with incremental `.blk` state tracking and automatic `validate_and_repair_indexes()` recovery.
+Powered by the **OZ v5 Index Snapshot** (`assets/prebuilt_index.zip`) and `opengacha-rs`, the ZZZ Studio covers:
+- **3D Models**: 65+ playable Character families, Bangboo, Bosses/Elites/Enemies, NPCs, 108+ named W-Engines, and Props -> `.fbx`, rigged `.blend` (with ZZZ Toon Shader), `.glb`, and Animations Only.
+- **Worlds & Effects**: Playable/overworld Maps with streaming layers & `Export Map Lights`, plus combat/loop VFX (`vfx_bundle.json`).
+- **2D & Audio**: 15 curated UI Sprite Packs (in-app RGBA/RGB/Alpha gallery & lightbox), Spine 2D rigs, and Wwise `.pck`/`.bnk`/`.wem` audio with native `.ozam` mapping & built-in preview player.
+- **Text & Data**: 439K+ FlatBuffer TextMap & Subtitles browser (`.json`/`.txt`/`.srt`), Fonts, Shaders, and configs.
+- **Data Sources**: Local PC/Android folders, On-Demand HoYoverse CDN streaming (with voice pack selector), Bulk CDN, and Android ADB.
+- **Native GPU 3D Viewer**: Lazy-loaded `QOpenGLWidget` with GPU bone skinning, 7 ZZZ toon presets, skybox dome, attached weapons toggle, and hardened driver/VM compatibility.
 
 ---
 
-## 💻 CLI Examples
+## Quick Start & CLI
 
 ```bash
-# Check OS, display backend, Python deps & external tools — or install all portable tools
-./run.sh setup-tools --check
-./run.sh setup-tools --all
+# Launch the OpenIV-style OpenGacha MainLauncher
+python3 opengacha.py
 
-# Inspect ZZZ build revisions, container counts & validate/repair OZ indexes without rescanning
-./run.sh version
-./run.sh index --validate
+# List registered games & component readiness
+python3 opengacha.py games --json
 
-# Check GitHub Releases for app updates or inspect/toggle opt-in telemetry
-./run.sh check-update
-./run.sh telemetry --status
+# Install ZZZ required components headlessly (module + opengacha-rs)
+python3 opengacha.py install-game zzz
 
-# Scan tool & cache disk usage or search cached FlatBuffer TextMap & subtitles
-./run.sh storage --scan --json
-./run.sh textmap-search "Ellen" --mode subtitles --json
+# Open ZZZ CLI commands transparently through opengacha.py
+python3 opengacha.py version --root /path/to/ZZZ
+python3 opengacha.py textmap-search "Hollow" --mode subtitles
 
-# Query live HoYoverse CDN sizes or pull only the blocks needed for one character/map
-./run.sh download-pc --info
-./run.sh download-pc --target Avatar_Female_Size03_Sunbringer --dest ~/OpenZenless_ZZZ_CDN
-
-# Pull from an Android device over ADB
-./run.sh pull-phone --dest ~/OpenZenless_ZZZ_Android
-
-# Export pre-rigged character / animations / W-Engine / boss / curated map (.fbx + Blender .glb + .blend)
-./run.sh export character --name Avatar_Female_Size03_Sunbringer --glb --out-dir ./Exports
-./run.sh export animations --name Avatar_Female_Size03_Sunbringer --out-dir ./Exports
-./run.sh export weapon --name Weapon_S_1191 --glb --out-dir ./Exports
-./run.sh export monster --name Monster_NotoriousPompey --glb --out-dir ./Exports
-./run.sh export map --name FortuneHIA --workers 4 --out-dir ./Exports
-
-# Export English Cutscene/Dialogue Subtitles, full TextMap EN JSON, UI Sprites, Spine 2D & Wwise Audio
-./run.sh export data --name subtitles --out-dir ./Exports
-./run.sh export data --name textmap_en --out-dir ./Exports
-./run.sh export spine --name SpineRigName --out-dir ./Exports
-./run.sh export sprites --name portraits --out-dir ./Exports
-./run.sh export fonts --out-dir ./Exports
-./run.sh export audio --wav --out-dir ./Exports
+# Run native Rust Phase 4 CLI directly
+./target/release/opengacha-rs games --json
+./target/release/opengacha-rs dump-index --game zzz /path/to/Blocks --out index.jsonl
 ```
 
-<details>
-  <summary><strong>Environment Variables</strong></summary>
+### Build from Source
+```bash
+# Rust engine (Linux + Windows GNU cross-compile)
+cargo test --workspace
+cargo build --release
+cargo build --release --target x86_64-pc-windows-gnu
 
-  | Variable | Default | Description |
-  | :--- | :--- | :--- |
-  | `ZZZ_GAME_ROOT` | Saved config (`~/.config/openzenless` / `%APPDATA%\OpenZenless`) | Override ZZZ PC or Android build root path |
-  | `ZZZ_FINAL_OUTPUT` | `~/OpenZenless_Output` | Default destination folder for exports & 3D Viewer scanning |
-  | `ZZZ_BLK_EXPLORER_CACHE` | `~/.local/share/openzenless/cache` | Cache directory for OZ v5 asset maps, TextMap names & previews |
-  | `OPENZENLESS_RS_BIN` | Auto-detected (`bin/openzenless-rs` or `TOOLS_DIR`) | Explicit path override for the `openzenless-rs` native Rust accelerator |
-  | `ANIMESTUDIO_CLI` | Auto-detected in portable `tools/` | Explicit path override for `AnimeStudio.CLI.exe` |
-  | `OPENZENLESS_AUTO_CDN_PULL` | `1` | Set to `0` to disable automatic on-demand HoYoverse CDN block pulls |
-  | `OPENZENLESS_CDN_REGION` | `global` | HoYoverse CDN region (`global` or `cn`) |
-  | `OPENZENLESS_GPU` | Auto discrete GPU PRIME offload | Set to `igpu`, `cpu`, `0`, or `off` to disable discrete GPU offload |
-  | `OPENZENLESS_SAFE_GL` | `0` | Set to `1` to force software OpenGL rendering (`QT_OPENGL=software`) |
-  | `OPENZENLESS_WAYLAND` | Auto XWayland (`xcb`) when X11 is active | Set to `1` to force native Wayland Qt backend |
-  | `OPENZENLESS_WORKERS` | Auto | Override concurrent indexer/exporter worker count |
-  | `OPENZENLESS_MAX_TEX_DIM` | Auto | Clamp maximum texture dimension uploaded to the 3D Viewer |
-  | `OPENZENLESS_MAX_BAKED_ANIMS` | `16` | Maximum animation Actions baked per Blender character export |
-  | `OPENZENLESS_NO_AUTO_INSTALL` | `0` | Set to `1` to skip automatic venv package provisioning on startup |
-  | `OPENZENLESS_AUTO_UPDATE_CHECK` | `1` | Set to `0` to disable automatic GitHub Releases update checks on startup |
-  | `OPENZENLESS_TELEMETRY` | Opt-in (`0` unless consented) | Set to `1` or `0` to override opt-in anonymous telemetry |
-  | `OPENZENLESS_DAU_ENDPOINT` | Default Cloudflare Worker URL | Override the Cloudflare Worker endpoint for private opt-in telemetry |
-  | `DO_NOT_TRACK` | Unset | Set to `1` to disable all anonymous telemetry |
-</details>
+# Packaging
+./packaging/build_appimage.sh 2.0.0
+./packaging/build_windows_exe.sh 2.0.0
+```
 
 ---
 
-## 🔔 Updates & Opt-In Telemetry
+## Updates & Diagnostics
 
-- **GitHub Releases Update Checker**: Automatically checks `bcan77/OpenZenless` GitHub Releases in the background on GUI launch (at most once every 6 hours) or manually via **☰ → Check for Updates...** and `./run.sh check-update`. Shows release notes, picks your OS package (`.exe` / `.AppImage`), and supports **Skip This Version**.
-- **Explicit Opt-In Diagnostics & Auto Crash Reporting**: OpenZenless asks once before sending anything. When you opt in, it submits anonymous daily activity, export duration/success timings by category, and sanitized error/crash reports automatically without needing manual GitHub issues (zero usernames, local paths redacted, no game files or IPs stored).
-- **Private Owner Dashboard & Opt-Out**: Telemetry results are visible only on a password-protected Cloudflare Worker + D1 admin page ([workers/dau-counter/README.md](workers/dau-counter/README.md)) — there are no public counters or badges. Change your mind anytime via **☰ → Telemetry & Privacy...**, `./run.sh telemetry --disable`, `OPENZENLESS_TELEMETRY=0`, or `DO_NOT_TRACK=1`.
+- **In-App Updater**: Checks GitHub Releases (`bcan77/OpenGacha`), verifies SHA-256 checksums, stages atomic swaps via `relaunch.py`, and retains `<target>.previous` for one-click rollback.
+- **Diagnostics & Repair Center**: Live OpenGL 2.1 probe, pre-populated app/setup log tails, Safe Mode / Normal restart (`--safe-gl` / `--no-safe-gl`), and automatic Windows launcher crash reports.
+- **Opt-In Telemetry**: Disabled until explicitly chosen; `DO_NOT_TRACK=1` disables everything unconditionally.
 
----
-
-## 📚 Docs
-
-- **[GUI Guide](docs/GUI.md)** — Walkthrough of Basic Mode, Advanced Mode, 3D Viewer, Batch Export & shortcuts (`Ctrl+F`, `Ctrl+E`, `F5`)
-- **[CLI Reference](docs/CLI.md)** — Full command reference for `gui`, `version`, `inspect`, `unpack-pck`, `scan-blk`, `pull-phone`, `download-pc`, `setup-tools`, `index` & `export`
-- **[Mobile (Android) Extraction Guide](docs/MOBILE_EXTRACTION.md)** — Pulling `com.HoYoverse.Nap` via built-in ADB, manual ADB, or Shizuku
-- **[PC Copy Guide](docs/PC_GUIDE.md)** — Using OpenZenless directly with a Windows PC installation of ZZZ
-- **[Brand Assets](assets/README.md)** — Logos and header image specifications
-
----
-
-## 🙏 Credits & Legal
-
-- Powered by community tooling including **AnimeStudio**, **vgmstream**, **Blender**, and **PySide6 / PyOpenGL**.
-- **License:** Distributed under the [Apache License 2.0](LICENSE).
-- **Disclaimer:** OpenZenless is an independent, fan-made tool for viewing and exporting assets from your own copy of *Zenless Zone Zero*. It is not affiliated with, endorsed by, or associated with HoYoverse / miHoYo. All game assets remain the property of their respective copyright holders.
+Legacy `openzenless.py` and `~/.config/openzenless` / `%LOCALAPPDATA%\OpenZenless` directories remain supported automatically. See [PATCH_NOTES_v2.0.0.md](PATCH_NOTES_v2.0.0.md) for the complete v2.0.0 changelog.

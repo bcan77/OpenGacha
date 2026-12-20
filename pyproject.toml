@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "openzenless"
-version = "1.5.2"
-description = "OpenIV-style proprietary file viewer, audio organizer, native 3D studio & batch exporter for Zenless Zone Zero"
+name = "opengacha"
+version = "2.0.0"
+description = "OpenIV-style multi-game proprietary asset launcher, viewer, audio organizer & native 3D studio (Zenless Zone Zero module included)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
@@ -20,7 +20,8 @@ dependencies = [
 ]
 
 [project.scripts]
+opengacha = "opengacha.cli:main"
 openzenless = "openzenless.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["openzenless*"]
+include = ["opengacha*", "openzenless*"]

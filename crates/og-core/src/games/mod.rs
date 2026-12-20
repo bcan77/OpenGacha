@@ -1,0 +1,3 @@
+//! Game-specific binary adapters isolated cleanly per supported title.
+
+pub mod zzz;
