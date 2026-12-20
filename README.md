@@ -1,5 +1,9 @@
 <div align="center">
-  <img src="assets/brand/OpenGacha_RevisedBanner.png" alt="OpenGacha Banner" width="760" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/OpenGacha_W.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/OpenGacha_B.png" />
+    <img src="assets/brand/OpenGacha_W.png" alt="OpenGacha — Multi-Purpose Asset Explorer &amp; Exporter" width="640" />
+  </picture>
 
   <h3>OpenIV-style multi-game asset launcher, explorer, audio organizer &amp; native 3D studio.</h3>
 

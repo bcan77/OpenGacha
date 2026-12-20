@@ -26,7 +26,7 @@ Before committing, review/remove these untracked scratch files (left untouched i
 ### Branding Asset QA Notes (`OpenZenless-Dev/`)
 Originals in `/home/bcan77/Documents/GitHub/OpenZenless-Dev/` were copied into `assets/brand/`:
 1. **Wide wordmarks fixed**: `assets/brand/OpenGacha_B.png`, `assets/brand/OpenGacha_W.png` (from `OpenGacha_B (1).png` / `OpenGacha_W (1).png`), and the regenerated `assets/OpenGacha_Header.png` now have the corrected **`"Explorer"`** spelling.
-2. **`OpenGacha_RevisedBanner.png` still pending re-export**: The banner PNG in `OpenZenless-Dev/` was unchanged, so it still carries the `"Exporer"` typo and faint slanted **`"PREV"`** watermark behind `"OpenGacha"`. Because of this, the in-app launcher uses the clean `OpenGacha_Header.png` + `OpenGacha_S_W.png`, while `OpenGacha_RevisedBanner.png` is only referenced in `README.md`. Overwrite `assets/brand/OpenGacha_RevisedBanner.png` whenever you re-export it.
+2. **`OpenGacha_RevisedBanner.png` reserved for GitHub social preview banner**: The banner PNG in `OpenZenless-Dev/` is unchanged (`"Exporer"` + faint slanted **`"PREV"`** watermark behind `"OpenGacha"`), and is reserved for the GitHub repository social preview banner. `README.md` uses the fixed extended wide wordmarks (`OpenGacha_W.png` / `OpenGacha_B.png` via dark/light `<picture>`), and the in-app launcher uses `OpenGacha_Header.png` + `assets/games/`. Overwrite `assets/brand/OpenGacha_RevisedBanner.png` whenever you re-export it.
 
 ---
 

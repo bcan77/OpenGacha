@@ -1,6 +1,7 @@
 """Tests for OpenGacha v2.0.0: MainLauncher registry/installer, Endfield theme, audit fixes, Phase 4 Rust, and offscreen Qt RSS."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -234,6 +235,7 @@ class RustPhase4BridgeTests(unittest.TestCase):
 
 
 class OffscreenQtLauncherAndMemoryTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("PySide6") is not None, "PySide6 not installed")
     def test_launcher_gating_lazy_viewer_and_rss_budget(self):
         script = r"""
 import os, sys, tempfile
