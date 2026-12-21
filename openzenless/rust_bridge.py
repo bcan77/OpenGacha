@@ -414,9 +414,10 @@ def scan_blk_json_fast(
     out_dir: Path,
     *,
     types: list[str] | None = None,
+    game: str = "zzz",
     log_cb=None,
 ) -> tuple[bool, str]:
-    """Dump Unity JSON summaries from a `.blk` natively via `openzenless-rs export --mode json`."""
+    """Dump Unity JSON summaries from a `.blk`/`.block` natively via `opengacha-rs export --mode json`."""
     src = Path(blk_path)
     if not src.is_file() or find_rust_bin() is None:
         return False, ""
@@ -433,21 +434,22 @@ def scan_blk_json_fast(
         "Sprite",
         "AudioClip",
     ]
-    proc = _run_rust(
-        [
-            "export",
-            str(src),
-            "--out",
-            str(out_p),
-            "--mode",
-            "json",
-            "--types",
-            ",".join(use_types),
-            "--group-assets",
-            "bytype",
-        ],
-        timeout=300,
-    )
+    args = []
+    if game and game.lower() != "zzz":
+        args.extend(["--game", game.lower()])
+    args.extend([
+        "export",
+        str(src),
+        "--out",
+        str(out_p),
+        "--mode",
+        "json",
+        "--types",
+        ",".join(use_types),
+        "--group-assets",
+        "bytype",
+    ])
+    proc = _run_rust(args, timeout=300)
     if proc is None:
         return False, ""
     log_text = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
@@ -466,6 +468,7 @@ def export_blks_fast(
     cab_filter: str = "",
     group_assets: str = "ByType",
     mesh_format: str = "glb",
+    game: str = "zzz",
     log_cb=None,
     timeout: int = 300,
 ) -> int | None:
@@ -489,7 +492,10 @@ def export_blks_fast(
 
     blk_list_path: Path | None = None
     try:
-        args: list[str] = ["export"]
+        args: list[str] = []
+        if game and game.lower() != "zzz":
+            args.extend(["--game", game.lower()])
+        args.append("export")
         if len(blk_paths) == 1:
             args.append(str(Path(blk_paths[0])))
         else:

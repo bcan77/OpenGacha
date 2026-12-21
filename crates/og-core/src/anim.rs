@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use og_acl::decompress_zzz_acl;
+use og_acl::{decompress_sr_acl, decompress_zzz_acl};
 
 use crate::mesh::UnityMesh;
 use crate::unity::{
@@ -1153,20 +1153,38 @@ impl UnityAnimationClip {
                 //   f32[] m_ConstantClip;
                 // Vanilla Unity 2019.4 (no ACL) starts directly with m_ConstantClip.
                 let save = r.pos;
-                let has_sr_acl = if r.remaining() >= 16 {
+                let sr_acl_kind = if r.remaining() >= 16 {
                     let peek = r.read_bytes(16)?;
-                    let n_u32 = u32::from_le_bytes(peek[0..4].try_into().unwrap());
+                    let w0 = u32::from_le_bytes(peek[0..4].try_into().unwrap());
+                    let w1 = u32::from_le_bytes(peek[4..8].try_into().unwrap());
+                    let w2 = u32::from_le_bytes(peek[8..12].try_into().unwrap());
+                    let w3 = u32::from_le_bytes(peek[12..16].try_into().unwrap());
                     let magic_ok = &peek[12..16] == b"\x10\xac\x10\xac";
                     r.pos = save;
-                    n_u32 >= 8
-                        && (n_u32 as usize).saturating_mul(4) <= r.remaining() - 4
+                    if w0 >= 8
+                        && (w0 as usize).saturating_mul(4) <= r.remaining() - 4
                         && magic_ok
+                    {
+                        1u8 // non-empty HSR ACLClip
+                    } else if w0 == 0 && w1 == 0 && w2 == 0 && (w3 as usize).saturating_mul(4) <= r.remaining().saturating_sub(16) {
+                        2u8 // empty HSR ACLClip (n_u32=0, curve_count=0, const_count=0)
+                    } else {
+                        0u8
+                    }
                 } else {
-                    false
+                    0u8
                 };
-                if has_sr_acl {
+                if sr_acl_kind == 1 {
                     let n_u32 = r.read_i32()? as usize;
                     acl_clip_data = r.read_bytes(n_u32 * 4)?.to_vec();
+                    acl_curve_count = r.read_u32()?;
+                    let _acl_const_count = r.read_u32()?;
+                    if ver_ge(ver, 4, 3) {
+                        const_data = r.read_f32_array()?;
+                    }
+                    has_sr_acl_clip = true;
+                } else if sr_acl_kind == 2 {
+                    let _n_u32 = r.read_u32()?;
                     acl_curve_count = r.read_u32()?;
                     let _acl_const_count = r.read_u32()?;
                     if ver_ge(ver, 4, 3) {
@@ -1334,8 +1352,22 @@ impl UnityAnimationClip {
         };
         let mut last_frame = last_dense.max(last_streamed);
 
-        // Pass 1: ZZZ ACL v2 tracks
-        if !acl_clip_data.is_empty() {
+        // ZZZ puts ACL curves before Streamed/Dense; HSR (`has_sr_acl_clip`) puts
+        // Streamed -> Dense -> SR ACL -> Constant (matching AnimeStudio ModelConverter.cs).
+        let stream_global_off = if has_sr_acl_clip {
+            0usize
+        } else {
+            acl_curve_count as usize
+        };
+        let dense_global_off = if has_sr_acl_clip {
+            stream_curve_count as usize
+        } else {
+            acl_curve_count as usize + stream_curve_count as usize
+        };
+        let sr_acl_global_off = stream_curve_count as usize + dense_curve_count as usize;
+
+        // Pass 1: ZZZ ACL v2 tracks (before Streamed/Dense)
+        if !acl_clip_data.is_empty() && !has_sr_acl_clip {
             clip.has_acl = true;
             let (t_blob, s_blob) = split_zzz_acl_clip(&acl_clip_data)?;
             let decoded = decompress_zzz_acl(t_blob, s_blob, &acl_db_data, bulk_data)
@@ -1382,7 +1414,7 @@ impl UnityAnimationClip {
                         ki += 1;
                         continue;
                     }
-                    let global_idx = raw_idx as usize + acl_curve_count as usize;
+                    let global_idx = raw_idx as usize + stream_global_off;
                     if let Some(binding) = find_binding(&clip.bindings, &ranges, global_idx) {
                         if binding.type_id == 4 {
                             let dim = binding.dimension();
@@ -1422,7 +1454,7 @@ impl UnityAnimationClip {
             } else {
                 30.0
             };
-            let global_off = acl_curve_count as usize + stream_curve_count as usize;
+            let global_off = dense_global_off;
             for fi in 0..dense_frame_count as usize {
                 let time = fi as f32 / sr;
                 let frame_off = fi * dense_cc;
@@ -1441,6 +1473,38 @@ impl UnityAnimationClip {
                         &dense_samples[frame_off + ci..frame_off + dense_cc],
                     );
                     ci += step.max(1);
+                }
+            }
+        }
+
+        // Pass 3b: HSR ACL v1.x tracks (after Streamed + Dense, before Constant)
+        if !acl_clip_data.is_empty() && has_sr_acl_clip {
+            clip.has_acl = true;
+            let decoded = decompress_sr_acl(&acl_clip_data).map_err(OzError::InvalidFormat)?;
+            let stride = decoded.frame_stride;
+            if stride > 0 {
+                let active_curves = (acl_curve_count as usize).min(stride);
+                for (frame_idx, &time) in decoded.times.iter().enumerate() {
+                    let frame_base = frame_idx * stride;
+                    if frame_base + stride > decoded.values.len() {
+                        break;
+                    }
+                    let mut ci = 0usize;
+                    while ci < active_curves {
+                        let step = decode_slice_at(
+                            &mut acc,
+                            tos,
+                            &clip.bindings,
+                            &ranges,
+                            sr_acl_global_off + ci,
+                            time,
+                            &decoded.values[frame_base + ci..frame_base + stride],
+                        );
+                        ci += step.max(1);
+                    }
+                    if time.is_finite() {
+                        last_frame = last_frame.max(time);
+                    }
                 }
             }
         }
@@ -1515,6 +1579,19 @@ fn yaml_scalar_str(s: &str) -> String {
     }
 }
 
+#[inline]
+fn approx_slice_eq(a: &[f32], b: &[f32], eps: f32) -> bool {
+    a.iter().zip(b.iter()).all(|(&x, &y)| (x - y).abs() <= eps)
+}
+
+#[inline]
+fn keep_key<const N: usize>(vals: &[[f32; N]], i: usize, eps: f32) -> bool {
+    i == 0
+        || i + 1 == vals.len()
+        || !approx_slice_eq(&vals[i], &vals[i - 1], eps)
+        || !approx_slice_eq(&vals[i], &vals[i + 1], eps)
+}
+
 fn write_vec3_curves_yaml(out: &mut String, field: &str, curves: &[Vec3Curve], fallback_xyz: f32) {
     if curves.is_empty() {
         let _ = writeln!(out, "  {field}: []");
@@ -1525,7 +1602,14 @@ fn write_vec3_curves_yaml(out: &mut String, field: &str, curves: &[Vec3Curve], f
         let _ = writeln!(out, "  - curve:");
         let _ = writeln!(out, "      serializedVersion: 2");
         let _ = writeln!(out, "      m_Curve:");
-        for (&t, &[x, y, z]) in c.times.iter().zip(c.values.iter()) {
+        let n = c.times.len().min(c.values.len());
+        let vs = &c.values[..n];
+        for i in 0..n {
+            if !keep_key(vs, i, 1e-6) {
+                continue;
+            }
+            let t = c.times[i];
+            let [x, y, z] = vs[i];
             let _ = writeln!(out, "      - serializedVersion: 3");
             let _ = writeln!(out, "        time: {}", s_f32(t, 0.0));
             let _ = writeln!(
@@ -1602,7 +1686,14 @@ pub fn export_anim_yaml(clip: &UnityAnimationClip) -> String {
             let _ = writeln!(out, "  - curve:");
             let _ = writeln!(out, "      serializedVersion: 2");
             let _ = writeln!(out, "      m_Curve:");
-            for (&t, &[x, y, z, w]) in c.times.iter().zip(c.values.iter()) {
+            let n = c.times.len().min(c.values.len());
+            let vs = &c.values[..n];
+            for i in 0..n {
+                if !keep_key(vs, i, 1e-6) {
+                    continue;
+                }
+                let t = c.times[i];
+                let [x, y, z, w] = vs[i];
                 let _ = writeln!(out, "      - serializedVersion: 3");
                 let _ = writeln!(out, "        time: {}", s_f32(t, 0.0));
                 let _ = writeln!(
@@ -1645,7 +1736,17 @@ pub fn export_anim_yaml(clip: &UnityAnimationClip) -> String {
             let _ = writeln!(out, "  - curve:");
             let _ = writeln!(out, "      serializedVersion: 2");
             let _ = writeln!(out, "      m_Curve:");
-            for (&t, &v) in c.times.iter().zip(c.values.iter()) {
+            let n = c.times.len().min(c.values.len());
+            for i in 0..n {
+                let keep = i == 0
+                    || i + 1 == n
+                    || (c.values[i] - c.values[i - 1]).abs() > 1e-6
+                    || (c.values[i] - c.values[i + 1]).abs() > 1e-6;
+                if !keep {
+                    continue;
+                }
+                let t = c.times[i];
+                let v = c.values[i];
                 let _ = writeln!(out, "      - serializedVersion: 3");
                 let _ = writeln!(out, "        time: {}", s_f32(t, 0.0));
                 let _ = writeln!(out, "        value: {}", s_f32(v, 0.0));

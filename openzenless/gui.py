@@ -553,13 +553,14 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
         finished_ok = Signal(str, list, str)
         failed = Signal(str)
 
-        def __init__(self, blk_path: Path):
+        def __init__(self, blk_path: Path, game_id: str = "zzz"):
             super().__init__()
             self.blk_path = blk_path
+            self.game_id = (game_id or "zzz").strip().lower() or "zzz"
 
         def run(self):
             try:
-                _dir, rows, log_text = scan_blk_json(self.blk_path)
+                _dir, rows, log_text = scan_blk_json(self.blk_path, game=self.game_id)
                 self.finished_ok.emit(str(self.blk_path), rows, log_text)
             except Exception as exc:
                 self.failed.emit(str(exc))
@@ -568,11 +569,12 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
         finished_ok = Signal(str, str)
         failed = Signal(str)
 
-        def __init__(self, blk_path: Path, asset_type: str, asset_name: str):
+        def __init__(self, blk_path: Path, asset_type: str, asset_name: str, game_id: str = "zzz"):
             super().__init__()
             self.blk_path = blk_path
             self.asset_type = asset_type
             self.asset_name = asset_name
+            self.game_id = (game_id or "zzz").strip().lower() or "zzz"
 
         def run(self):
             try:
@@ -580,8 +582,8 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                     self.asset_type in rust_bridge.RUST_NATIVE_CONVERT_TYPES
                     and rust_bridge.is_rust_accelerator_available()
                 )
-                if not (has_rust or cfg.can_run_cli()):
-                    self.failed.emit("AnimeStudio.CLI.exe / Wine / openzenless-rs runtime is not available.")
+                if not (has_rust or (self.game_id == "zzz" and cfg.can_run_cli())):
+                    self.failed.emit("opengacha-rs / AnimeStudio.CLI runtime is not available.")
                     return
                 out_dir = cfg.CACHE_DIR / "blk_convert" / self.blk_path.stem / self.asset_type
                 out_dir.mkdir(parents=True, exist_ok=True)
@@ -602,6 +604,7 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                         export_mode="Convert",
                         name_filter=re.escape(self.asset_name),
                         group_assets="ByType",
+                        game=self.game_id,
                         log_cb=rust_logs.append,
                     )
                     if rust_rc is not None:
@@ -611,7 +614,7 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                 files = [p for p in out_dir.rglob("*") if p.is_file() and self.asset_name.lower() in p.stem.lower()]
                 if not files:
                     files = [p for p in out_dir.rglob("*") if p.is_file()]
-                if not files and cfg.can_run_cli():
+                if not files and self.game_id == "zzz" and cfg.can_run_cli():
                     env = cfg.build_cli_env()
                     cmd = cfg.build_cli_cmd([
                         cfg.to_cli_path(self.blk_path),
@@ -3425,15 +3428,23 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
         _StorageManagerDialog = StorageManagerDialog
         _QuickJumpDialog = QuickJumpDialog
         _TextMapBrowserDialog = TextMapBrowserDialog
-        def __init__(self, initial_root: Path, *, return_to_launcher_cb=None):
+        def __init__(self, initial_root: Path, *, return_to_launcher_cb=None, backend=None):
             super().__init__()
+            self._backend = backend
+            self._game_id: str = backend.game_id if backend is not None else "zzz"
+            self._rust_game_id: str = backend.rust_game_id if backend is not None else "zzz"
+            self._container_exts: tuple[str, ...] = tuple(e.lower() for e in backend.container_exts) if backend is not None else (".blk",)
             self._return_to_launcher_cb = return_to_launcher_cb
-            self.setWindowTitle("OpenGacha — Zenless Zone Zero Studio")
+            self.setWindowTitle(backend.window_title if backend is not None else "OpenGacha — Zenless Zone Zero Studio")
             if cfg.LOGO_ICON.is_file():
                 self.setWindowIcon(QIcon(str(cfg.LOGO_ICON)))
             _fit_to_screen(self, 1500, 920)
-            self.game_root = initial_root
-            self.files_root = cfg.resolve_files_root(initial_root)
+            self.game_root = Path(initial_root) if initial_root is not None else Path.home()
+            self.files_root = (
+                backend.resolve_files_root(self.game_root)
+                if backend is not None
+                else cfg.resolve_files_root(self.game_root)
+            )
             self.current_dir: Path | None = None
             self.current_container: Path | None = None
             self.current_bnk_bytes: bytes | None = None
@@ -3445,18 +3456,28 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self.hex_offset = 0
             self.workers: list[QThread] = []
 
-            self.stage_blocks = self._load_stage_blocks()
-            self.curated_maps = load_curated_map_index()
-            self.char_blocks = self._load_char_blocks()
-            self.char_names = load_character_names()
-            self.entities_index = load_oz_entities_index()
-            self.media_index = load_oz_media_index()
-            self.texture_sections = load_texture_sections()
+            if backend is not None:
+                self.stage_blocks = {}
+                self.curated_maps = {}
+                self.char_blocks = {}
+                self.char_names = {}
+                self.entities_index = {}
+                self.media_index = {}
+                self.texture_sections = {}
+                self._favorites = set(backend.get_favorites())
+            else:
+                self.stage_blocks = self._load_stage_blocks()
+                self.curated_maps = load_curated_map_index()
+                self.char_blocks = self._load_char_blocks()
+                self.char_names = load_character_names()
+                self.entities_index = load_oz_entities_index()
+                self.media_index = load_oz_media_index()
+                self.texture_sections = load_texture_sections()
+                self._favorites = cfg.get_favorites()
             self.audio_groups_cache: list[dict] | None = None
             self.audio_voices_cache: list[dict] | None = None
             self.audio_tracks_cache: dict | None = None
             self._audio_bnk_wem_id: int | None = None
-            self._favorites: set[str] = cfg.get_favorites()
             self._active_voice_lang: str = ""
             self._active_voice_id: str = ""
             self._active_voice_wav: str = ""
@@ -3474,9 +3495,15 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self._patch_diff_sigs.result_ready.connect(self._on_patch_diff_ready, Qt.QueuedConnection)
             self.basic_all_items: list[dict] = []
 
-            self.portrait_store = portraits.get_portrait_store()
-            self.portrait_store.set_game_root(self.game_root)
-            self.portrait_catalog = self.portrait_store.load_cached_catalog()
+            if backend is not None:
+                self.portrait_store = backend.create_portrait_store(self.game_root)
+            else:
+                self.portrait_store = portraits.get_portrait_store()
+            if self.portrait_store is not None:
+                self.portrait_store.set_game_root(self.game_root)
+                self.portrait_catalog = self.portrait_store.load_cached_catalog()
+            else:
+                self.portrait_catalog = portraits.PortraitCatalog()
             self._pix_cache = BoundedPixmapCache(max_items=256)
             self.viewer_widget = None
             self._url_tree_items: dict[str, list[QTreeWidgetItem]] = {}
@@ -3573,12 +3600,14 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             zc_lay.setContentsMargins(5, 3, 8, 3)
             zc_lay.setSpacing(6)
             zzz_icon_lbl = QLabel()
-            zzz_icon_pix = game_art.load_game_icon_pixmap(get_registry().get("zzz"), size=20)
+            hdr_game_desc = get_registry().get(self._game_id) or get_registry().get("zzz")
+            zzz_icon_pix = game_art.load_game_icon_pixmap(hdr_game_desc, size=20)
             if not zzz_icon_pix.isNull():
                 zzz_icon_lbl.setPixmap(zzz_icon_pix)
             zzz_icon_lbl.setStyleSheet("border:none; background:transparent;")
             zc_lay.addWidget(zzz_icon_lbl)
-            zzz_pill = QLabel("ZENLESS ZONE ZERO")
+            hdr_game_name = self._backend.display_name.upper() if self._backend is not None else "ZENLESS ZONE ZERO"
+            zzz_pill = QLabel(hdr_game_name)
             zzz_pill.setStyleSheet(
                 "border:none; background:transparent; color:#f2f2ee; "
                 "font-family:'JetBrains Mono','Consolas',monospace; font-size:9px; font-weight:800; letter-spacing:0.6px;"
@@ -3642,17 +3671,21 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             more_menu.addAction(self.act_rebuild_map)
             self.act_build_audio_map = QAction("Build / Refresh Audio Map (.ozam)...", self)
             self.act_build_audio_map.triggered.connect(self.rebuild_audio_map)
+            self.act_build_audio_map.setVisible(self._backend is None or bool(self._backend.supports_audio_map))
             more_menu.addAction(self.act_build_audio_map)
             self.act_patch_diff = QAction("Patch Diff / What's New...", self)
             self.act_patch_diff.triggered.connect(self.show_patch_diff_dialog)
+            self.act_patch_diff.setVisible(self._backend is None or bool(self._backend.supports_patch_diff))
             more_menu.addAction(self.act_patch_diff)
             self.act_auto_patch_diff = QAction("Auto What's New on Game Updates", self)
             self.act_auto_patch_diff.setCheckable(True)
             self.act_auto_patch_diff.setChecked(cfg.is_auto_patch_diff_enabled())
             self.act_auto_patch_diff.toggled.connect(self._toggle_auto_patch_diff)
+            self.act_auto_patch_diff.setVisible(self._backend is None or bool(self._backend.supports_patch_diff))
             more_menu.addAction(self.act_auto_patch_diff)
             self.act_textmap = QAction("Subtitles && TextMap Browser...", self)
             self.act_textmap.triggered.connect(self.show_textmap_browser)
+            self.act_textmap.setVisible(self._backend is None or bool(self._backend.supports_textmap))
             more_menu.addAction(self.act_textmap)
             self.act_quick_jump = QAction("Quick Jump... (Ctrl+K)", self)
             self.act_quick_jump.triggered.connect(self.show_quick_jump)
@@ -3942,11 +3975,23 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             if self.viewer_widget is not None and self.viewer_widget.has_loaded_scene():
                 self.viewer_widget.unload_scene(reason)
 
+        def _get_export_search_roots(self) -> list[Path]:
+            if self._backend is not None:
+                return list(self._backend.get_export_search_roots())
+            return cfg.get_export_search_roots()
+
+        def _get_default_export_dir(self) -> Path:
+            if self._backend is not None:
+                return Path(self._backend.get_default_export_dir())
+            return cfg.get_default_export_dir()
+
         def _build_viewer_page(self) -> QWidget:
             if NativeViewerWidget is not None:
                 self.viewer_widget = NativeViewerWidget(
                     choose_output_cb=self._choose_output_root,
                     game_root_cb=lambda: self.game_root,
+                    export_roots_cb=self._get_export_search_roots,
+                    game_id=self._game_id,
                 )
                 return self.viewer_widget
 
@@ -4046,20 +4091,24 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             return self.viewer_widget
 
         def _choose_output_root(self):
-            d = QFileDialog.getExistingDirectory(self, "Select Export Output Root (containing Exports / Characters / Maps_Combined)", str(cfg.FINAL_ROOT))
+            cur = self._get_default_export_dir()
+            d = QFileDialog.getExistingDirectory(self, "Select Export Output Root", str(cur))
             if d:
                 self.apply_output_root(Path(d))
 
         def apply_output_root(self, new_root: Path):
-            cfg.set_final_root(new_root)
+            if self._backend is not None:
+                self._backend.set_default_export_dir(new_root)
+            else:
+                cfg.set_final_root(new_root)
             self._refresh_export_dir_ui()
             self._reload_indexes()
             if self.viewer_widget is not None:
                 self.viewer_widget.refresh_catalog()
-            self.status.showMessage(f"Output Root set to {cfg.FINAL_ROOT}")
+            self.status.showMessage(f"Output Root set to {self._get_default_export_dir()}")
 
         def _refresh_export_dir_ui(self):
-            exp_dir = cfg.get_default_export_dir()
+            exp_dir = self._get_default_export_dir()
             short = exp_dir.name or str(exp_dir)
             if hasattr(self, "status_out_pill"):
                 short_disp = short if len(short) <= 22 else (short[:21] + "…")
@@ -4070,11 +4119,14 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                 self.basic_out_lbl.setToolTip(str(exp_dir))
 
         def _choose_default_export_dir(self):
-            cur = cfg.get_default_export_dir()
+            cur = self._get_default_export_dir()
             d = QFileDialog.getExistingDirectory(self, "Select Default Export Folder", str(cur))
             if not d:
                 return
-            saved = cfg.set_default_export_dir(Path(d))
+            if self._backend is not None:
+                saved = self._backend.set_default_export_dir(Path(d))
+            else:
+                saved = cfg.set_default_export_dir(Path(d))
             self._refresh_export_dir_ui()
             self.toast_banner.show_toast(
                 f"Default export folder set: {saved}",
@@ -4084,7 +4136,7 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             )
 
         def _open_default_export_dir(self):
-            d = cfg.get_default_export_dir()
+            d = self._get_default_export_dir()
             d.mkdir(parents=True, exist_ok=True)
             self._open_path_in_os(d)
 
@@ -4610,8 +4662,12 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             r = self._selected_basic_item()
             if not r or r.get("is_folder") or not r.get("id"):
                 return
-            now_fav = cfg.toggle_favorite(r["cat"], r["id"])
-            self._favorites = cfg.get_favorites()
+            if self._backend is not None:
+                now_fav = bool(self._backend.toggle_favorite(r["cat"], r["id"]))
+                self._favorites = set(self._backend.get_favorites())
+            else:
+                now_fav = cfg.toggle_favorite(r["cat"], r["id"])
+                self._favorites = cfg.get_favorites()
             if hasattr(self, "btn_basic_fav_only") and self.btn_basic_fav_only.isChecked() and not now_fav:
                 self._filter_basic_items()
                 return
@@ -5284,6 +5340,8 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             return page
 
         def _resolve_item_visual(self, r: dict) -> dict:
+            if self._backend is not None and self._backend.resolve_item_visual is not None:
+                return self._backend.resolve_item_visual(r, self.portrait_catalog)
             cat = r.get("cat", "")
             subkind = str(r.get("subkind") or "")
             kind_key = str(r.get("kind_key") or "")
@@ -5409,49 +5467,52 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
 
         def _populate_basic_categories(self):
             self.basic_cats.clear()
-            oz_chars = load_oz_character_index()
-            char_fams = catalog.build_character_tree(oz_chars, include_bangboo=False) if oz_chars else []
-            char_cls = catalog.classify_characters(oz_chars) if oz_chars else {}
-            n_char_weapons = sum(
-                1 for info in char_cls.values()
-                if info.get("kind") == "attachment" and "weapon" in info["id"].lower()
-            )
-            n_chars = len(char_fams) if char_fams else len(self.char_blocks)
-            n_bangboo = len(catalog.classify_bangboo(oz_chars)) if oz_chars else 0
-            n_monsters = len((self.entities_index.get("monsters") or {}))
-            n_npcs = len((self.entities_index.get("npcs") or {}))
-            raw_w = self.entities_index.get("weapons") or {}
-            raw_p = self.entities_index.get("props") or {}
-            wmap = catalog.classify_weapons_props(raw_w, raw_p)
-            n_gear = sum(1 for info in wmap.values() if info["kind"] in ("wengine", "char_weapon", "accessory")) + n_char_weapons
-            n_props = sum(1 for info in wmap.values() if info["kind"] not in ("wengine", "char_weapon", "accessory"))
-            n_spine = len((self.media_index.get("spine") or {}))
-            n_sprites = len((self.media_index.get("ui_sprites") or {}))
-            n_clean_tex = sum(1 for k in self.texture_sections if catalog.is_texture_section(k))
-            n_vfx = len(vfx.find_vfx_prefabs("", limit=200_000))
-            pcks = list((self.files_root / "Audio").rglob("*.pck")) if (self.files_root / "Audio").exists() else []
-            has_amap = load_wwise_mapper(game_root=self.game_root, auto_build=False) is not None
-            audio_lbl = f"Audio & Voices ({len(pcks)} .pck • Mapped)" if has_amap else f"Audio & Voices ({len(pcks)} .pck)"
-            n_data = 2 + len((self.media_index.get("data_packs") or {}))
-            entries = [
-                (None, "3D MODELS"),
-                ("characters", f"Characters ({n_chars})"),
-                ("bangboo", f"Bangboo ({n_bangboo})"),
-                ("monsters", f"Enemies & Bosses ({n_monsters})"),
-                ("npcs", f"NPCs ({n_npcs})"),
-                ("weapons", f"Weapons & W-Engines ({n_gear})"),
-                ("props", f"Props & World Objects ({n_props})"),
-                (None, "WORLDS & EFFECTS"),
-                ("maps", f"Maps & Stages ({len(self.curated_maps)})"),
-                ("vfx", f"VFX & Particles ({n_vfx})"),
-                (None, "2D & AUDIO"),
-                ("media2d", f"UI & Sprites ({n_sprites + n_clean_tex})"),
-                ("spine", f"Spine 2D Rigs ({n_spine})"),
-                ("audio", audio_lbl),
-                (None, "TEXT & DATA"),
-                ("textmap", "Subtitles & TextMap"),
-                ("fonts", f"Fonts, Shaders & Configs ({n_data})"),
-            ]
+            if self._backend is not None:
+                entries = list(self._backend.get_category_entries())
+            else:
+                oz_chars = load_oz_character_index()
+                char_fams = catalog.build_character_tree(oz_chars, include_bangboo=False) if oz_chars else []
+                char_cls = catalog.classify_characters(oz_chars) if oz_chars else {}
+                n_char_weapons = sum(
+                    1 for info in char_cls.values()
+                    if info.get("kind") == "attachment" and "weapon" in info["id"].lower()
+                )
+                n_chars = len(char_fams) if char_fams else len(self.char_blocks)
+                n_bangboo = len(catalog.classify_bangboo(oz_chars)) if oz_chars else 0
+                n_monsters = len((self.entities_index.get("monsters") or {}))
+                n_npcs = len((self.entities_index.get("npcs") or {}))
+                raw_w = self.entities_index.get("weapons") or {}
+                raw_p = self.entities_index.get("props") or {}
+                wmap = catalog.classify_weapons_props(raw_w, raw_p)
+                n_gear = sum(1 for info in wmap.values() if info["kind"] in ("wengine", "char_weapon", "accessory")) + n_char_weapons
+                n_props = sum(1 for info in wmap.values() if info["kind"] not in ("wengine", "char_weapon", "accessory"))
+                n_spine = len((self.media_index.get("spine") or {}))
+                n_sprites = len((self.media_index.get("ui_sprites") or {}))
+                n_clean_tex = sum(1 for k in self.texture_sections if catalog.is_texture_section(k))
+                n_vfx = len(vfx.find_vfx_prefabs("", limit=200_000))
+                pcks = list((self.files_root / "Audio").rglob("*.pck")) if (self.files_root / "Audio").exists() else []
+                has_amap = load_wwise_mapper(game_root=self.game_root, auto_build=False) is not None
+                audio_lbl = f"Audio & Voices ({len(pcks)} .pck • Mapped)" if has_amap else f"Audio & Voices ({len(pcks)} .pck)"
+                n_data = 2 + len((self.media_index.get("data_packs") or {}))
+                entries = [
+                    (None, "3D MODELS"),
+                    ("characters", f"Characters ({n_chars})"),
+                    ("bangboo", f"Bangboo ({n_bangboo})"),
+                    ("monsters", f"Enemies & Bosses ({n_monsters})"),
+                    ("npcs", f"NPCs ({n_npcs})"),
+                    ("weapons", f"Weapons & W-Engines ({n_gear})"),
+                    ("props", f"Props & World Objects ({n_props})"),
+                    (None, "WORLDS & EFFECTS"),
+                    ("maps", f"Maps & Stages ({len(self.curated_maps)})"),
+                    ("vfx", f"VFX & Particles ({n_vfx})"),
+                    (None, "2D & AUDIO"),
+                    ("media2d", f"UI & Sprites ({n_sprites + n_clean_tex})"),
+                    ("spine", f"Spine 2D Rigs ({n_spine})"),
+                    ("audio", audio_lbl),
+                    (None, "TEXT & DATA"),
+                    ("textmap", "Subtitles & TextMap"),
+                    ("fonts", f"Fonts, Shaders & Configs ({n_data})"),
+                ]
             hdr_font = QFont(self.basic_cats.font())
             hdr_font.setBold(True)
             hdr_font.setPointSize(9)
@@ -5544,6 +5605,16 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             glb_roots = cfg.get_export_search_roots()
             self.basic_kind_combo.blockSignals(True)
             self.basic_kind_combo.clear()
+
+            if self._backend is not None:
+                b_items, b_filters = self._backend.load_category_items(str(cat))
+                for label, key in b_filters:
+                    self.basic_kind_combo.addItem(label, key)
+                self.basic_kind_combo.setVisible(len(b_filters) > 1)
+                self.basic_kind_combo.blockSignals(False)
+                self.basic_all_items = b_items
+                self._filter_basic_items()
+                return
 
             if cat == "characters":
                 for label, key in (
@@ -6598,6 +6669,56 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                 self._stop_audio_preview()
                 return
 
+            if self._backend is not None and self._backend.describe_selected_item is not None:
+                vis = self._resolve_item_visual(r)
+                hero_pix, hero_url = self._pixmap_for_visual(vis, r.get("name", ""), 70)
+                if self._is_row_exported(r):
+                    hero_pix = _badge_exported_pixmap(hero_pix)
+                self.basic_avatar_lbl.setPixmap(hero_pix)
+                self._selected_portrait_url = hero_url
+                if hero_url and self.portrait_store is not None and self.portrait_store.get_cached_image_path(hero_url) is None:
+                    self.portrait_store.fetch_image_async(hero_url, on_ready=self.portrait_sigs.image_ready.emit)
+                accent = vis.get("accent") or "#f5d800"
+                self.basic_hero.set_accent_color(accent)
+                self.basic_hero.set_border_color("#292930")
+                self.basic_hero.set_selected(True)
+                desc = self._backend.describe_selected_item(r, self)
+                self.basic_title.setText(str(desc.get("title") or r.get("name") or ""))
+                self.basic_subtitle.setText(str(desc.get("subtitle") or r.get("id") or ""))
+                self._set_hero_badges(list(desc.get("badges") or ()))
+                self._set_stat_cards(list(desc.get("stats") or ()))
+                self.basic_info.setHtml(str(desc.get("html") or ""))
+                is_folder = bool(r.get("is_folder") and not r.get("is_group_container"))
+                can_exp = bool(desc.get("can_export", not is_folder))
+                can_3d = bool(desc.get("can_3d", self._backend.can_view_in_3d(r)))
+                can_sec = bool(desc.get("can_secondary", False))
+                can_insp = bool(desc.get("can_inspect", bool(r.get("blocks") or r.get("path"))))
+                self.btn_basic_export1.setText(str(desc.get("primary_label") or "QUEUE EXPORT"))
+                self.btn_basic_export1.setEnabled(can_exp)
+                self.btn_basic_export_to.setEnabled(can_exp)
+                self.btn_basic_view3d.setVisible(can_3d)
+                self.btn_basic_view3d.setEnabled(can_3d)
+                self.btn_basic_export2.setText(str(desc.get("secondary_label") or self._backend.secondary_button_label))
+                self.btn_basic_export2.setVisible(can_sec)
+                self.btn_basic_export2.setEnabled(can_sec)
+                self.btn_basic_export_group.setVisible(False)
+                self.btn_basic_export_fx.setVisible(False)
+                self.btn_basic_audio_map.setVisible(False)
+                self.chk_basic_shaders.setVisible(bool(desc.get("show_shaders", can_3d)))
+                self.chk_basic_toon_blend.setVisible(bool(self._backend.supports_blender_toon and can_3d))
+                self.chk_basic_bnk.setVisible(bool(desc.get("show_bnk", r.get("cat") == "audio")))
+                self.btn_basic_inspect.setEnabled(can_insp)
+                self.btn_basic_more.setEnabled(can_exp or can_insp or can_sec)
+                self.basic_more_panel.setVisible(self.btn_basic_more.isEnabled() and self.btn_basic_more.isChecked())
+                self._update_fav_button(r)
+                if hasattr(self, "sprite_gallery"):
+                    self.sprite_gallery.set_item(None)
+                if hasattr(self, "audio_preview_frame"):
+                    self.audio_preview_frame.setVisible(False)
+                self._active_voice_id = ""
+                self._stop_audio_preview()
+                return
+
             cat = r["cat"]
             is_folder = bool(r.get("is_folder"))
             is_group_ctr = bool(r.get("is_group_container"))
@@ -7104,7 +7225,7 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                 self.show_textmap_browser(initial_mode=str(r.get("mode") or "all"))
                 return
             self._switch_mode(1)
-            if cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "props", "maps", "vfx", "media2d", "spine", "textmap"):
+            if cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "props", "maps", "vfx", "media2d", "spine", "textmap", "stages", "effects", "story", "ui", "other"):
                 self._open_block_group(f"{cat.title()}: {r['name']}", r.get("blocks", []))
             elif cat == "audio":
                 if r.get("path"):
@@ -7257,6 +7378,38 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                 )
                 return
 
+            if self._backend is not None:
+                vf, _ed = self._find_exported_target(r)
+                if vf is not None and vf.is_file():
+                    self._switch_mode(2)
+                    self._ensure_viewer_widget().load_model(vf)
+                    return
+                if not self._backend.can_view_in_3d(r):
+                    return
+                out_dir = self._get_default_export_dir()
+                export_shaders = self.chk_basic_shaders.isChecked()
+                toon_blend = self.chk_basic_toon_blend.isChecked()
+                title, fn = self._make_basic_primary_task(
+                    r, out_dir, export_shaders=export_shaders, toon_blend=toon_blend, extract_bnk=True,
+                    title_prefix="Viewer Export",
+                )
+
+                def _on_b3d_done(snap, row_ref=r):
+                    if snap.get("status") != "done":
+                        return
+                    gp, _ed2 = self._find_exported_target(row_ref)
+                    if gp is not None and gp.is_file():
+                        self._switch_mode(2)
+                        self._ensure_viewer_widget().load_model(gp)
+                    else:
+                        QMessageBox.information(self, "3D Viewer", f"Could not find an exported .glb for {row_ref.get('name')}.")
+
+                self._enqueue_export(
+                    title, fn, category=cat, dest_dir=out_dir, on_done=_on_b3d_done,
+                    open_drawer=True, item_id=str(r.get("id") or ""),
+                )
+                return
+
             if cat not in ("characters", "bangboo", "monsters", "npcs", "weapons", "props", "maps"):
                 return
             glb_p = catalog.find_exported_glb(r["id"], cfg.get_export_search_roots())
@@ -7293,15 +7446,20 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             )
 
         def _resolve_basic_export_dir(self, prompt: str, prompt_dir: bool = False, default_dir: Path | None = None) -> Path | None:
-            base = default_dir or cfg.get_default_export_dir()
+            base = default_dir or self._get_default_export_dir()
             if not prompt_dir:
-                cfg.record_export_dir(base)
+                if self._backend is None:
+                    cfg.record_export_dir(base)
                 return base
             out = QFileDialog.getExistingDirectory(self, prompt, str(base))
             if not out:
                 return None
             out_dir = Path(out)
-            cfg.record_export_dir(out_dir)
+            if self._backend is not None:
+                self._backend.set_default_export_dir(out_dir)
+                self._refresh_export_dir_ui()
+            else:
+                cfg.record_export_dir(out_dir)
             return out_dir
 
         def _make_basic_primary_task(
@@ -7314,6 +7472,14 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             extract_bnk: bool,
             title_prefix: str = "Export",
         ):
+            if self._backend is not None and self._backend.make_primary_task is not None:
+                return self._backend.make_primary_task(
+                    r, out_dir,
+                    export_shaders=export_shaders,
+                    toon_blend=toon_blend,
+                    extract_bnk=extract_bnk,
+                    title_prefix=title_prefix,
+                )
             cat = r["cat"]
             item_id = r["id"]
             item_name = r["name"]
@@ -7445,6 +7611,9 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
 
         def _find_exported_target(self, r: dict, *, search_roots: list[Path] | None = None) -> tuple[Path | None, Path | None]:
             """Return `(viewer_file, export_dir)` when an entry is already exported on disk."""
+            if self._backend is not None:
+                roots_b = list(search_roots) if search_roots is not None else self._get_export_search_roots()
+                return self._backend.find_exported_target(r, roots_b)
             cat = str(r.get("cat") or "")
             item_id = str(r.get("id") or "")
             if not item_id or (r.get("is_folder") and not r.get("is_group_container")):
@@ -7481,13 +7650,14 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             """Recompute exported status across Basic Mode items and refresh tree checkmarks."""
             if not self.basic_all_items:
                 return
-            roots = cfg.get_export_search_roots()
+            roots = self._get_export_search_roots()
             ready_vfx: set[str] = set()
-            for gr in roots:
-                er = vfx.effects_root(gr)
-                if er.is_dir():
-                    for m in er.glob("*/vfx_bundle.json"):
-                        ready_vfx.add(m.parent.name.lower())
+            if self._backend is None:
+                for gr in roots:
+                    er = vfx.effects_root(gr)
+                    if er.is_dir():
+                        for m in er.glob("*/vfx_bundle.json"):
+                            ready_vfx.add(m.parent.name.lower())
 
             def _update_row(row_d: dict) -> bool:
                 any_child_exp = False
@@ -7499,6 +7669,9 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                     is_exp = any_child_exp
                 elif row_d.get("is_folder"):
                     is_exp = False
+                elif self._backend is not None:
+                    vf_b, ed_b = self._backend.find_exported_target(row_d, roots)
+                    is_exp = vf_b is not None or ed_b is not None
                 elif cat == "vfx":
                     is_exp = vfx.sanitize_name(str(row_d.get("id") or "")).lower() in ready_vfx
                 elif cat in ("characters", "bangboo", "monsters", "npcs", "weapons", "props", "maps"):
@@ -7507,7 +7680,7 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                     is_exp = bool(row_d.get("exported"))
                 row_d["exported"] = is_exp
                 if is_exp and not (row_d.get("is_folder") and not row_d.get("is_group_container")):
-                    tag = "Ready" if cat == "vfx" else "GLB Ready"
+                    tag = "Ready" if cat == "vfx" else ("Exported" if self._backend is not None else "GLB Ready")
                     st = str(row_d.get("status") or "")
                     if tag not in st:
                         row_d["status"] = f"{st} • {tag}" if st else tag
@@ -7768,6 +7941,17 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
 
         def _basic_export_secondary(self, prompt_dir: bool = False):
             r = self._selected_basic_item()
+            if self._backend is not None and self._backend.make_secondary_task is not None:
+                if not r or r.get("is_folder"):
+                    return
+                out_dir = self._resolve_basic_export_dir("Select Animations Destination", prompt_dir=prompt_dir)
+                if out_dir is None:
+                    return
+                task = self._backend.make_secondary_task(r, out_dir)
+                if task is not None:
+                    title, fn = task
+                    self._enqueue_export(title, fn, category=str(r.get("cat") or ""), dest_dir=out_dir, item_id=str(r.get("id") or ""))
+                return
             if not r or r.get("is_folder") or r["cat"] not in ("characters", "bangboo", "monsters", "npcs", "maps"):
                 return
             cat = r["cat"]
@@ -7898,6 +8082,17 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                 self.open_directory(self.current_dir)
 
         def _refresh_version_badge(self):
+            if self._backend is not None:
+                bv = self._backend.collect_version_info(self.game_root) or {}
+                src_txt = str(bv.get("pill") or f"{self._backend.display_name}")
+                self.status_source_pill.setText(src_txt)
+                self.status_source_pill.setToolTip(str(bv.get("tooltip") or f"Game Root: {self.game_root}"))
+                has_rust = rust_bridge.is_rust_accelerator_available()
+                self.status_tools_pill.setText("● Rust Native" if has_rust else "● Engine Missing")
+                self.status_tools_pill.setStyleSheet(f"color: {'#86efac' if has_rust else '#fca5a5'};")
+                if hasattr(self, "status_ver_lbl"):
+                    self.status_ver_lbl.setText(f"v{__version__}")
+                return
             v = cfg.collect_game_version(self.game_root)
             reg = str(v.get("cdn_region") or "global").upper()
             if v["blk_count"] == 0 and (v.get("cdn_workspace") or v.get("auto_cdn_pull")):
@@ -8231,6 +8426,18 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             ).exec()
 
         def show_quick_jump(self):
+            if self._backend is not None:
+                entries = list(self._backend.get_quick_jump_entries())
+                dlg = self._QuickJumpDialog(entries, self)
+                if dlg.exec() == QDialog.Accepted and dlg.selected_entry:
+                    target = dlg.selected_entry
+                    self._switch_mode(0)
+                    for i in range(self.basic_cats.count()):
+                        if self.basic_cats.item(i).data(Qt.UserRole) == target.get("cat"):
+                            self.basic_cats.setCurrentRow(i)
+                            break
+                    self.basic_search.setText(str(target.get("name") or target.get("id") or ""))
+                return
             entries: list[dict] = []
             for cid in sorted(self.char_blocks):
                 disp = catalog.char_full_name(cid) or cid
@@ -8368,6 +8575,14 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                 self._open_block_group(f"Character: {val}", self.char_blocks.get(val, []))
 
         def _reload_indexes(self):
+            if self._backend is not None:
+                self._backend.reload_indexes()
+                if self.portrait_store is not None:
+                    self.portrait_store.set_game_root(self.game_root)
+                self._populate_tree()
+                self._populate_basic_categories()
+                self._refresh_version_badge()
+                return
             invalidate_index_cache()
             if hasattr(self, "portrait_store"):
                 self.portrait_store.set_game_root(self.game_root)
@@ -8385,6 +8600,11 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self._refresh_version_badge()
 
         def rebuild_asset_map(self):
+            if self._backend is not None:
+                self._release_viewer_before_heavy_task("rebuilding asset map")
+                if self._backend.rebuild_asset_map_dialog(self):
+                    self._reload_indexes()
+                return
             error_reporting.record_breadcrumb("Open Asset Map maintenance")
             self._release_viewer_before_heavy_task("rebuilding asset map")
             box = QMessageBox(self)
@@ -8469,6 +8689,15 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self._reload_indexes()
 
         def choose_root_folder(self):
+            if self._backend is not None:
+                new_root = self._backend.open_sources_dialog(self)
+                if new_root is not None:
+                    self.game_root = Path(new_root)
+                    self.files_root = self._backend.resolve_files_root(self.game_root)
+                    self._reload_indexes()
+                    if self.files_root.exists():
+                        self.open_directory(self.files_root)
+                return
             dlg = GameRootDialog(self.game_root, self)
             if dlg.exec() == QDialog.Accepted:
                 self.game_root = dlg.selected_root
@@ -8526,11 +8755,18 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self.current_mode = "group"
             self.current_container = None
             self.path_bar.setText(label)
-            blocks_dir = self.files_root / "Blocks"
+            blocks_dir = self.files_root / ("Asb/Windows" if self._backend is not None and (self.files_root / "Asb/Windows").is_dir() else "Blocks")
             rows = []
             seen: set[str] = set()
             for bn in blk_names:
-                p = cfg.resolve_blk_path(self.game_root, str(bn))
+                if self._backend is not None:
+                    cand_p = Path(str(bn))
+                    p = cand_p if cand_p.is_file() else (blocks_dir / os.path.basename(str(bn)))
+                    if not p.is_file() and self.files_root.is_dir():
+                        hits = list(self.files_root.rglob(os.path.basename(str(bn))))
+                        p = hits[0] if hits else p
+                else:
+                    p = cfg.resolve_blk_path(self.game_root, str(bn))
                 disp_name = p.name if p is not None else os.path.basename(str(bn))
                 key_n = str(p) if p is not None else disp_name
                 if key_n in seen:
@@ -8541,9 +8777,9 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                     rows.append({"name": p.name, "type": magic, "size": p.stat().st_size, "details": str(p), "path": str(p), "is_dir": False})
                 else:
                     cand = blocks_dir / os.path.basename(str(bn))
-                    rows.append({"name": os.path.basename(str(bn)), "type": "Missing .blk", "size": -1, "details": str(cand), "path": str(cand), "is_dir": False})
+                    rows.append({"name": os.path.basename(str(bn)), "type": "Missing container", "size": -1, "details": str(cand), "path": str(cand), "is_dir": False})
             self._set_rows(rows)
-            self.status.showMessage(f"{label} — {len(rows)} .blk files")
+            self.status.showMessage(f"{label} — {len(rows)} container file(s)")
 
         def _set_rows(self, rows: list[dict]):
             self.all_rows = rows
@@ -8605,7 +8841,7 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             is_blk_tex = (
                 self.current_mode == "blk"
                 and r["type"] in ("Texture2D", "Sprite")
-                and cfg.can_run_cli()
+                and (rust_bridge.is_rust_accelerator_available() or (self._game_id == "zzz" and cfg.can_run_cli()))
             )
             self.btn_preview_tex.setVisible(is_blk_tex)
             self.btn_preview_tex.setEnabled(is_blk_tex)
@@ -8690,7 +8926,7 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                     parent_pck=self.current_container,
                     parent_offset=r["offset"],
                 )
-            elif p.is_file() and p.suffix.lower() == ".blk" and self.current_mode in ("dir", "group"):
+            elif p.is_file() and p.suffix.lower() in self._container_exts and self.current_mode in ("dir", "group"):
                 self.open_blk(p)
             elif p.is_file() and p.suffix.lower() == ".pck" and self.current_mode == "dir":
                 self.open_akpk(p)
@@ -8779,14 +9015,14 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
 
         def load_selected_blk(self):
             r = self._selected_row()
-            if r and Path(r["path"]).suffix.lower() == ".blk":
+            if r and Path(r["path"]).suffix.lower() in self._container_exts:
                 self.open_blk(Path(r["path"]))
 
         def open_blk(self, blk_path: Path):
             self.progress.setRange(0, 0)
             self.progress.setVisible(True)
-            self.status.showMessage(f"Loading {blk_path.name} via AnimeStudio.CLI...")
-            w = BlkInspectWorker(blk_path)
+            self.status.showMessage(f"Loading {blk_path.name} via opengacha-rs ({self._rust_game_id})...")
+            w = BlkInspectWorker(blk_path, game_id=self._rust_game_id)
             w.finished_ok.connect(self._on_blk_loaded)
             w.failed.connect(self._on_worker_error)
             self._track_worker(w)
@@ -8810,7 +9046,7 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self.progress.setRange(0, 0)
             self.progress.setVisible(True)
             self.status.showMessage(f"Decoding {r['name']}...")
-            w = AssetConvertWorker(self.current_container, r["type"], r["name"])
+            w = AssetConvertWorker(self.current_container, r["type"], r["name"], game_id=self._rust_game_id)
             w.finished_ok.connect(self._on_tex_ready)
             w.failed.connect(self._on_worker_error)
             self._track_worker(w)
@@ -8856,6 +9092,47 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
 
         def open_batch_export_dialog(self):
             self._release_viewer_before_heavy_task("starting export")
+            if self._backend is not None:
+                cats = list(self._backend.get_batch_categories())
+                dlg = QDialog(self)
+                dlg.setWindowTitle(f"Batch Export — {self._backend.display_name}")
+                dlg.resize(480, 340)
+                blay = QVBoxLayout(dlg)
+                blay.setContentsMargins(16, 14, 16, 14)
+                blay.setSpacing(10)
+                blay.addWidget(QLabel(f"Queue batch exports for <b>{self._backend.display_name}</b>:"))
+                cat_combo = QComboBox()
+                for c_key, c_lbl, c_items in cats:
+                    cat_combo.addItem(f"{c_lbl} ({len(c_items)})", (c_key, c_items))
+                blay.addWidget(cat_combo)
+                chk_sh = QCheckBox("Export Shaders && Materials")
+                blay.addWidget(chk_sh)
+                out_lbl = QLabel(f"Destination: {self._get_default_export_dir()}")
+                out_lbl.setWordWrap(True)
+                out_lbl.setStyleSheet("color:#8f8f99; font-size:11px;")
+                blay.addWidget(out_lbl)
+                blay.addStretch()
+                brow = QHBoxLayout()
+                brow.addStretch()
+                b_cancel = QPushButton("Cancel")
+                b_cancel.clicked.connect(dlg.reject)
+                b_go = EndfieldActionButton("QUEUE BATCH", variant="primary", chamfer=8)
+                b_go.clicked.connect(dlg.accept)
+                brow.addWidget(b_cancel)
+                brow.addWidget(b_go)
+                blay.addLayout(brow)
+                if dlg.exec() == QDialog.Accepted and cat_combo.currentData():
+                    _ck, c_items = cat_combo.currentData()
+                    out_dir = self._get_default_export_dir()
+                    for row_d in c_items:
+                        title, fn = self._make_basic_primary_task(
+                            row_d, out_dir,
+                            export_shaders=chk_sh.isChecked(),
+                            toon_blend=False,
+                            extract_bnk=True,
+                        )
+                        self._enqueue_export(title, fn, category=str(row_d.get("cat") or ""), dest_dir=out_dir, item_id=str(row_d.get("id") or ""))
+                return
             dlg = ExportDialog(self)
             dlg.exec()
 
@@ -8977,6 +9254,8 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
         sys.exit(rc)
 
     if os.environ.get("_OG_BUILD_ONLY") == "1":
+        if os.environ.get("_OG_BACKEND_MODE") == "1":
+            return BlkExplorerWindow
         return _build_explorer_window, BlkExplorerWindow
 
     if cfg.is_windows():
@@ -9005,6 +9284,30 @@ def open_zzz_explorer(app, root_path: Path, *, return_to_launcher_cb=None):
     configure_low_ram_qt(app)
     app.setStyleSheet(ENDFIELD_QSS)
     win = build_fn(root_path, return_to_launcher_cb=return_to_launcher_cb)
+    win.show()
+    win.raise_()
+    win.activateWindow()
+    return win
+
+
+def build_game_explorer_window(backend, *, return_to_launcher_cb=None):
+    """Construct (without showing) the real cloned `BlkExplorerWindow` configured for `backend`."""
+    os.environ["_OG_BUILD_ONLY"] = "1"
+    os.environ["_OG_BACKEND_MODE"] = "1"
+    try:
+        cls = launch_gui(backend.get_game_root() or Path.home())
+    finally:
+        os.environ.pop("_OG_BUILD_ONLY", None)
+        os.environ.pop("_OG_BACKEND_MODE", None)
+    init_root = backend.get_game_root() or Path.home()
+    return cls(init_root, return_to_launcher_cb=return_to_launcher_cb, backend=backend)
+
+
+def open_game_explorer(app, backend, *, return_to_launcher_cb=None):
+    """Build, show, and return the real cloned `BlkExplorerWindow` bound to `backend`."""
+    configure_low_ram_qt(app)
+    app.setStyleSheet(ENDFIELD_QSS)
+    win = build_game_explorer_window(backend, return_to_launcher_cb=return_to_launcher_cb)
     win.show()
     win.raise_()
     win.activateWindow()

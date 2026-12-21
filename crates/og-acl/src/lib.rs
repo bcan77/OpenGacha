@@ -14,6 +14,19 @@ struct OzAclClipOut {
     num_scalar_tracks: u32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct OzAclSrClipOut {
+    times: *mut f32,
+    times_count: i32,
+    values: *mut f32,
+    values_count: i32,
+    frame_stride: u32,
+    num_bones: u32,
+    has_scale: u32,
+    const_float_count: u32,
+}
+
 extern "C" {
     fn oz_acl_decompress_zzz(
         transform_data: *const u8,
@@ -30,6 +43,16 @@ extern "C" {
     ) -> i32;
 
     fn oz_acl_free_clip(out: *mut OzAclClipOut);
+
+    fn oz_acl_decompress_sr(
+        clip_data: *const u8,
+        clip_size: i32,
+        out: *mut OzAclSrClipOut,
+        err_buf: *mut c_char,
+        err_buf_len: i32,
+    ) -> i32;
+
+    fn oz_acl_free_sr_clip(out: *mut OzAclSrClipOut);
 }
 
 /// Decompressed ACL clip samples ordered frame-major (`times.len()` frames):
@@ -137,9 +160,93 @@ pub fn decompress_zzz_acl(
     })
 }
 
+/// Decompressed Honkai: Star Rail ACL v1.x clip samples ordered frame-major.
+#[derive(Debug, Clone, Default)]
+pub struct DecodedSrAclClip {
+    pub times: Vec<f32>,
+    pub values: Vec<f32>,
+    pub frame_stride: usize,
+    pub num_bones: u32,
+    pub has_scale: bool,
+    pub const_float_count: u32,
+}
+
+struct SrClipOutGuard(OzAclSrClipOut);
+
+impl Drop for SrClipOutGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was zeroed or initialized by `oz_acl_decompress_sr`.
+        unsafe {
+            oz_acl_free_sr_clip(&mut self.0);
+        }
+    }
+}
+
+/// Decompress a Honkai: Star Rail ACL v1.x (`0xAC10AC10`) `CompressedClip` buffer.
+pub fn decompress_sr_acl(clip_data: &[u8]) -> Result<DecodedSrAclClip, String> {
+    if clip_data.is_empty() {
+        return Ok(DecodedSrAclClip::default());
+    }
+    let c_len = i32::try_from(clip_data.len())
+        .map_err(|_| "SR ACL clip buffer exceeds i32 length".to_string())?;
+    let mut guard = SrClipOutGuard(OzAclSrClipOut::default());
+    let mut err_buf = [0u8; 512];
+    let rc = unsafe {
+        oz_acl_decompress_sr(
+            clip_data.as_ptr(),
+            c_len,
+            &mut guard.0,
+            err_buf.as_mut_ptr().cast::<c_char>(),
+            err_buf.len() as i32,
+        )
+    };
+    if rc != 0 {
+        let nul_pos = err_buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(err_buf.len() - 1);
+        let msg = CStr::from_bytes_with_nul(&err_buf[..=nul_pos])
+            .ok()
+            .and_then(|c| c.to_str().ok())
+            .unwrap_or("SR ACL decompression failed");
+        return Err(msg.to_string());
+    }
+    let t_cnt = usize::try_from(guard.0.times_count.max(0)).unwrap_or(0);
+    let v_cnt = usize::try_from(guard.0.values_count.max(0)).unwrap_or(0);
+    let times = if t_cnt > 0 && !guard.0.times.is_null() {
+        unsafe { std::slice::from_raw_parts(guard.0.times, t_cnt) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    let values = if v_cnt > 0 && !guard.0.values.is_null() {
+        unsafe { std::slice::from_raw_parts(guard.0.values, v_cnt) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    Ok(DecodedSrAclClip {
+        times,
+        values,
+        frame_stride: guard.0.frame_stride as usize,
+        num_bones: guard.0.num_bones,
+        has_scale: guard.0.has_scale != 0,
+        const_float_count: guard.0.const_float_count,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sr_empty_and_truncated_inputs_return_safe_results() {
+        let empty = decompress_sr_acl(&[]).unwrap();
+        assert!(empty.times.is_empty());
+        assert!(empty.values.is_empty());
+        assert_eq!(empty.frame_stride, 0);
+
+        assert!(decompress_sr_acl(&[1, 2, 3, 4]).is_err());
+        assert!(decompress_sr_acl(&[0xAB; 64]).is_err());
+    }
 
     #[test]
     fn empty_and_truncated_inputs_return_safe_results() {

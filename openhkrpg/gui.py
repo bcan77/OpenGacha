@@ -3,32 +3,52 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from opengacha.studio_template import GameStudioAdapter, build_template_studio_class
-from openzenless import config as _base_cfg
+from opengacha.studio_template import StudioGameBackend, build_studio_window, open_studio_window
 from . import cdn as hsr_cdn, exporters as hsr_exp, icons as hsr_icons, indexer as hsr_idx, settings as hsr_cfg
 
 HSR_EXTS = {".asb", ".block", ".blk", ".unity3d", ".bundle", ".pck", ".bnk"}
 _FAVS_PATH = hsr_idx.HSR_CACHE_DIR / "hsr_favorites.json"
 
-CATEGORY_DEFS = (
-    (None, "OVERVIEW"),
-    ("Favorites", "★ Favorites"),
-    ("All", "All Catalog"),
-    (None, "3D MODELS"),
-    ("Characters", "Characters"),
-    ("Monsters", "Enemies & Bosses"),
-    ("NPCs", "NPCs"),
-    ("Props", "Props & Objects"),
-    (None, "WORLDS & FX"),
-    ("Stages", "Stages & Maps"),
-    ("Effects", "VFX & Effects"),
-    ("Story", "Story & Cutscenes"),
-    (None, "2D & AUDIO"),
-    ("UI", "UI & Sprites"),
-    ("Audio", "Audio (.pck / .bnk)"),
-    (None, "SYSTEM"),
-    ("Other", "Other Assets"),
-)
+_CAT_ACCENTS = {
+    "characters": "#f5d800",
+    "monsters": "#ef4444",
+    "npcs": "#38bdf8",
+    "props": "#a78bfa",
+    "stages": "#22c55e",
+    "effects": "#f97316",
+    "story": "#ec4899",
+    "ui": "#14b8a6",
+    "audio": "#eab308",
+    "other": "#8f8f99",
+}
+
+_CAT_ICON_KINDS = {
+    "characters": "characters",
+    "monsters": "monsters",
+    "npcs": "npcs",
+    "props": "props",
+    "stages": "maps",
+    "effects": "vfx",
+    "story": "textmap",
+    "ui": "media2d",
+    "audio": "audio",
+    "other": "default",
+}
+
+_MAP_CAT_TO_KEY = {
+    "Characters": "characters",
+    "Monsters": "monsters",
+    "NPCs": "npcs",
+    "Props": "props",
+    "Stages": "stages",
+    "Effects": "effects",
+    "Story": "story",
+    "UI": "ui",
+    "Audio": "audio",
+    "Other": "other",
+}
+
+_3D_CATS = {"characters", "monsters", "npcs", "props", "stages"}
 
 
 def classify_hsr_name(name: str) -> str:
@@ -286,9 +306,134 @@ def _open_hsr_settings_dialog(cur: dict, parent=None) -> dict | None:
     }
 
 
-def make_hsr_adapter(initial_root: Path | None = None) -> GameStudioAdapter:
-    """Create the `GameStudioAdapter` plugging Honkai: Star Rail into `TemplateStudioWindow`."""
-    state: dict = {"settings": hsr_cfg.load_hsr_settings()}
+def _open_hsr_asset_map_dialog(game_root: Path | None, parent=None) -> bool:
+    """Modal progress dialog rebuilding the clean Honkai: Star Rail asset map via `opengacha-rs`."""
+    from PySide6.QtCore import Qt, QThread, Signal
+    from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar, QPushButton, QVBoxLayout
+    from opengacha.theme import build_endfield_kit
+
+    if game_root is None or not Path(game_root).is_dir():
+        return False
+    EndfieldActionButton = build_endfield_kit()["EndfieldActionButton"]
+
+    class _HsrMapThread(QThread):
+        prog = Signal(int, str)
+        log_ln = Signal(str)
+        done = Signal(bool, str)
+
+        def __init__(self, root: Path):
+            super().__init__(None)
+            self._root = root
+
+        def run(self):
+            try:
+                doc = hsr_idx.build_hsr_asset_map(
+                    self._root,
+                    log_cb=lambda m: self.log_ln.emit(str(m)),
+                    progress_cb=lambda p, m: self.prog.emit(int(p), str(m)),
+                )
+                hsr_icons.invalidate_icon_index_cache()
+                self.done.emit(True, f"Indexed {len(doc.get('entries') or ()):,} entries.")
+            except Exception as exc:
+                self.done.emit(False, str(exc))
+
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("Rebuild Honkai: Star Rail Asset Map")
+    dlg.resize(620, 380)
+    lay = QVBoxLayout(dlg)
+    lay.setContentsMargins(16, 14, 16, 14)
+    lay.setSpacing(10)
+    lbl = QLabel(f"Source: {game_root}")
+    lbl.setStyleSheet("color:#c9c9d2; font-size:11px;")
+    lay.addWidget(lbl)
+    pbar = QProgressBar()
+    pbar.setRange(0, 100)
+    lay.addWidget(pbar)
+    log_box = QPlainTextEdit()
+    log_box.setReadOnly(True)
+    lay.addWidget(log_box, 1)
+    btns = QHBoxLayout()
+    btns.addStretch()
+    btn_close = QPushButton("Close")
+    btn_close.clicked.connect(dlg.reject)
+    btn_start = EndfieldActionButton("START INDEX", variant="primary", chamfer=8)
+    btns.addWidget(btn_close)
+    btns.addWidget(btn_start)
+    lay.addLayout(btns)
+
+    result = {"ok": False}
+    threads: list[QThread] = []
+
+    def _start():
+        if any(t.isRunning() for t in threads):
+            return
+        btn_start.setEnabled(False)
+        btn_close.setEnabled(False)
+        log_box.clear()
+        t = _HsrMapThread(Path(game_root))
+        threads.append(t)
+        t.prog.connect(lambda p, m: (pbar.setValue(p), lbl.setText(m)), Qt.QueuedConnection)
+        t.log_ln.connect(log_box.appendPlainText, Qt.QueuedConnection)
+
+        def _on_done(ok: bool, msg: str):
+            result["ok"] = ok
+            lbl.setText(msg)
+            log_box.appendPlainText(msg)
+            btn_start.setEnabled(True)
+            btn_close.setEnabled(True)
+            if ok:
+                dlg.accept()
+
+        t.done.connect(_on_done, Qt.QueuedConnection)
+        t.finished.connect(lambda th=t: (threads.remove(th) if th in threads else None, th.deleteLater()), Qt.QueuedConnection)
+        t.start()
+
+    btn_start.clicked.connect(_start)
+    dlg.exec()
+    for t in list(threads):
+        if t.isRunning():
+            t.wait(3000)
+    return bool(result["ok"])
+
+
+def _load_hsr_favorites() -> set[str]:
+    import json
+
+    try:
+        if _FAVS_PATH.is_file():
+            raw = json.loads(_FAVS_PATH.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, list):
+                return {str(x) for x in raw}
+    except Exception:
+        pass
+    return set()
+
+
+def _save_hsr_favorites(favs: set[str]) -> None:
+    import json
+
+    _FAVS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _FAVS_PATH.write_text(json.dumps(sorted(favs), indent=2), encoding="utf-8")
+
+
+def _fmt_bytes(n: int) -> str:
+    if n <= 0:
+        return "—"
+    v = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if v < 1024.0 or unit == "GB":
+            return f"{v:.1f} {unit}" if unit != "B" else f"{int(v)} B"
+        v /= 1024.0
+    return f"{v:.1f} GB"
+
+
+def make_hsr_backend(initial_root: Path | None = None) -> StudioGameBackend:
+    """Create the `StudioGameBackend` cloning ZZZ's real `BlkExplorerWindow` for Honkai: Star Rail."""
+    state: dict = {
+        "settings": hsr_cfg.load_hsr_settings(),
+        "doc": None,
+        "by_cat": {},
+    }
     if initial_root is not None:
         cand = Path(initial_root)
         if cand.is_dir() and not state["settings"].get("game_root"):
@@ -300,73 +445,350 @@ def make_hsr_adapter(initial_root: Path | None = None) -> GameStudioAdapter:
     def _export_dir() -> Path:
         return hsr_cfg.get_hsr_export_dir(state["settings"])
 
-    def _load_entries() -> tuple[list[dict], str]:
+    def _set_export_dir(p: Path) -> Path:
+        state["settings"]["export_dir"] = str(p)
+        hsr_cfg.save_hsr_settings(state["settings"])
+        return Path(p)
+
+    def _reload_doc():
         doc = hsr_idx.load_hsr_asset_map()
+        state["doc"] = doc
+        by_cat: dict[str, list[dict]] = {}
         if doc and isinstance(doc.get("entries"), list):
-            ents = doc["entries"]
-            return ents, f"HSR Catalog ready — {len(ents):,} entries ({doc.get('blocks_indexed', 0):,} blocks)"
-        return [], "No HSR asset map cached — open ☰ → Rebuild Honkai: Star Rail Asset Map..."
+            for e in doc["entries"]:
+                ck = _MAP_CAT_TO_KEY.get(str(e.get("category") or "Other"), "other")
+                by_cat.setdefault(ck, []).append(e)
+        state["by_cat"] = by_cat
+        hsr_icons.invalidate_icon_index_cache()
 
-    def _export_entry(entry: dict, *, mode: str = "glb", asset_types: str = "Texture2D,Material,Sprite", log_cb=None) -> tuple[int, Path | None]:
-        root = _active_root()
-        if root is None:
-            return 1, None
-        exp_root = _export_dir()
-        if mode == "glb":
-            return hsr_exp.export_hsr_entry_glb(root, exp_root, entry, log_cb=log_cb)
-        return hsr_exp.export_hsr_entry_assets(root, exp_root, entry, asset_types=asset_types, log_cb=log_cb)
+    _reload_doc()
 
-    def _open_settings(parent) -> bool:
+    def _entry_to_row(e: dict, ck: str, roots: list[Path]) -> dict:
+        disp = str(e.get("display") or e.get("key") or "asset")
+        key = str(e.get("key") or disp)
+        blocks = list(e.get("blocks") or [])
+        types = dict(e.get("types") or {})
+        cnt = int(e.get("count") or 0)
+        is_audio = ck == "audio"
+        sample_p = str(e.get("sample_path") or "")
+        exp_root = roots[0] if roots else _export_dir()
+        glb_p = hsr_exp.entry_expected_glb(exp_root, e) if ck in _3D_CATS else None
+        is_exp = bool(glb_p and glb_p.is_file() and glb_p.stat().st_size > 0) if ck in _3D_CATS else hsr_exp.is_entry_exported(exp_root, e)
+        n_anim = int(types.get("AnimationClip") or 0)
+        if is_audio:
+            status = f"{_fmt_bytes(int(e.get('size') or 0))}"
+        elif is_exp:
+            status = f"{len(blocks)} blk • Exported"
+        else:
+            status = f"{len(blocks)} blk • {cnt} assets"
+        row = {
+            "cat": ck,
+            "id": key,
+            "name": disp,
+            "status": status,
+            "blocks": blocks,
+            "entry": e,
+            "key": key,
+            "exported": is_exp,
+            "anim_count": n_anim,
+            "kind_key": "audio_pck" if is_audio else ck,
+            "search_extra": f"{disp} {key} {sample_p}".lower(),
+        }
+        if is_audio and sample_p:
+            row["path"] = sample_p
+            row["subkind"] = "pck"
+        return row
+
+    def _get_category_entries() -> list[tuple[str | None, str]]:
+        bc = state["by_cat"]
+        return [
+            (None, "3D MODELS"),
+            ("characters", f"Characters ({len(bc.get('characters', ()))})"),
+            ("monsters", f"Enemies & Bosses ({len(bc.get('monsters', ()))})"),
+            ("npcs", f"NPCs ({len(bc.get('npcs', ()))})"),
+            ("props", f"Props & World Objects ({len(bc.get('props', ()))})"),
+            (None, "WORLDS & EFFECTS"),
+            ("stages", f"Stages & Maps ({len(bc.get('stages', ()))})"),
+            ("effects", f"VFX & Effects ({len(bc.get('effects', ()))})"),
+            ("story", f"Story & Cutscenes ({len(bc.get('story', ()))})"),
+            (None, "2D & AUDIO"),
+            ("ui", f"UI & Sprites ({len(bc.get('ui', ()))})"),
+            ("audio", f"Audio & Voices ({len(bc.get('audio', ()))})"),
+            (None, "OTHER"),
+            ("other", f"Other Assets ({len(bc.get('other', ()))})"),
+        ]
+
+    def _load_category_items(cat_key: str) -> tuple[list[dict], list[tuple[str, str]]]:
+        ents = state["by_cat"].get(cat_key, ())
+        roots = [_export_dir()]
+        rows = [_entry_to_row(e, cat_key, roots) for e in ents]
+        filters: list[tuple[str, str]] = [("All Items", "all"), ("✓ Exported Only", "exported")]
+        if cat_key in ("characters", "monsters", "npcs"):
+            filters.append(("Has Animations", "animated"))
+        return rows, filters
+
+    def _resolve_item_visual(row: dict, portrait_catalog) -> dict:
+        ck = str(row.get("cat") or "other")
+        out = {
+            "url": "",
+            "accent": _CAT_ACCENTS.get(ck, "#8f8f99"),
+            "icon_kind": _CAT_ICON_KINDS.get(ck, "default"),
+            "rank": "",
+            "rank_color": "#f59e0b",
+            "element": "",
+            "element_color": "#8f8f99",
+            "specialty": "",
+            "base_stats": {},
+        }
+        if ck == "characters" and portrait_catalog is not None:
+            meta = portrait_catalog.lookup_character(str(row.get("key") or row.get("id") or ""))
+            if meta:
+                out.update(meta)
+                out["url"] = meta.get("circle_url") or meta.get("portrait_url") or ""
+        return out
+
+    def _find_exported_target(row: dict, search_roots: list[Path] | None = None) -> tuple[Path | None, Path | None]:
+        e = row.get("entry")
+        if not isinstance(e, dict):
+            return None, None
+        roots = list(search_roots) if search_roots else [_export_dir()]
+        for gr in roots:
+            glb = hsr_exp.entry_expected_glb(gr, e)
+            if glb.is_file() and glb.stat().st_size > 0:
+                return glb, glb.parent
+            ed = hsr_exp.entry_export_dir(gr, e)
+            if ed.is_dir() and any(ed.iterdir()):
+                return None, ed
+        return None, None
+
+    def _describe_selected_item(row: dict, _win) -> dict:
+        import html as _html
+
+        e = row.get("entry") or {}
+        ck = str(row.get("cat") or "other")
+        blocks = list(e.get("blocks") or [])
+        types = dict(e.get("types") or {})
+        cnt = int(e.get("count") or 0)
+        is_exp = bool(row.get("exported"))
+        can_3d = ck in _3D_CATS and int(types.get("Mesh") or 0) > 0
+        can_anim = ck in ("characters", "monsters", "npcs") and len(blocks) > 0
+        badges = [(ck.upper(), "#1c1c20", _CAT_ACCENTS.get(ck, "#8f8f99"))]
+        if is_exp:
+            badges.append(("EXPORTED", "#0f2419", "#86efac"))
+        if int(types.get("Mesh") or 0) > 0:
+            badges.append((f"{types['Mesh']} MESH", "#141c2b", "#38bdf8"))
+        if int(types.get("AnimationClip") or 0) > 0:
+            badges.append((f"{types['AnimationClip']} ANIM", "#231b0b", "#f5d800"))
+        stats = [
+            ("Category", ck.title()),
+            ("Blocks", f"{len(blocks)}"),
+            ("Assets", f"{cnt:,}"),
+            ("Status", "Exported" if is_exp else "Ready"),
+        ]
+        type_rows = "".join(
+            f"<tr><td style='color:#8f8f99;padding:2px 8px 2px 0;'>{_html.escape(str(tk))}</td>"
+            f"<td style='color:#f2f2ee;font-weight:600;'>{int(tv):,}</td></tr>"
+            for tk, tv in sorted(types.items(), key=lambda x: -x[1])[:12]
+        )
+        blk_preview = ", ".join(_html.escape(str(b)) for b in blocks[:4])
+        if len(blocks) > 4:
+            blk_preview += f" (+{len(blocks) - 4} more)"
+        body_html = (
+            f"<div style='color:#c9c9d2;font-size:12px;'>"
+            f"<p style='margin:0 0 6px 0;'><b>Key:</b> <span style='font-family:monospace;color:#a1a1aa;'>{_html.escape(str(e.get('key') or ''))}</span></p>"
+            f"<p style='margin:0 0 6px 0;'><b>Containers:</b> <span style='color:#8f8f99;'>{blk_preview or 'None'}</span></p>"
+            f"{'<table style=\"margin-top:6px;\">' + type_rows + '</table>' if type_rows else ''}"
+            f"</div>"
+        )
+        return {
+            "title": str(row.get("name") or ""),
+            "subtitle": str(e.get("key") or row.get("id") or ""),
+            "badges": badges[:4],
+            "stats": stats,
+            "html": body_html,
+            "can_export": len(blocks) > 0 or bool(row.get("path")),
+            "can_3d": can_3d,
+            "can_secondary": can_anim,
+            "can_inspect": len(blocks) > 0 or bool(row.get("path")),
+            "primary_label": "QUEUE EXPORT",
+            "secondary_label": "Animations Only",
+            "show_shaders": can_3d,
+            "show_bnk": ck == "audio",
+        }
+
+    def _make_primary_task(row: dict, out_dir: Path, *, export_shaders: bool, toon_blend: bool, extract_bnk: bool, title_prefix: str = "Export"):
+        _ = toon_blend
+        e = row.get("entry") or {}
+        ck = str(row.get("cat") or "other")
+        name = str(row.get("name") or "asset")
+        if ck == "audio" and row.get("path"):
+            pck_p = Path(row["path"])
+            return (
+                f"Unpack Audio: {name}",
+                lambda cb, pp=pck_p, od=out_dir, eb=extract_bnk: hsr_exp.export_hsr_audio_pck(
+                    pp, od, decode_wav=True, extract_bnk=eb, log_cb=cb, game_root=_active_root(),
+                ),
+            )
+        if ck in _3D_CATS and int((e.get("types") or {}).get("Mesh") or 0) > 0:
+            return (
+                f"{title_prefix}: {name}",
+                lambda cb, ent=e, od=out_dir, sh=export_shaders: hsr_exp.export_hsr_entry_glb(
+                    _active_root() or Path("."), od, ent, include_animations=True, export_shaders=sh, log_cb=cb,
+                )[0],
+            )
+        atype_map = {
+            "ui": "Sprite,Texture2D",
+            "effects": "Texture2D,Material,Mesh,Shader",
+            "story": "TextAsset,Texture2D,AnimationClip",
+        }
+        atypes = atype_map.get(ck, "Texture2D,Material,Sprite,Mesh,TextAsset")
+        return (
+            f"{title_prefix}: {name}",
+            lambda cb, ent=e, od=out_dir, at=atypes: hsr_exp.export_hsr_entry_assets(
+                _active_root() or Path("."), od, ent, asset_types=at, log_cb=cb,
+            )[0],
+        )
+
+    def _make_secondary_task(row: dict, out_dir: Path):
+        e = row.get("entry")
+        if not isinstance(e, dict) or str(row.get("cat") or "") not in ("characters", "monsters", "npcs"):
+            return None
+        name = str(row.get("name") or "asset")
+        return (
+            f"Export Animations: {name}",
+            lambda cb, ent=e, od=out_dir: hsr_exp.export_hsr_entry_animations_only(
+                _active_root() or Path("."), od, ent, log_cb=cb,
+            )[0],
+        )
+
+    def _open_sources(parent) -> Path | None:
         updated = _open_hsr_settings_dialog(state["settings"], parent=parent)
         if updated is None:
-            return False
+            return None
         state["settings"] = updated
         hsr_cfg.save_hsr_settings(updated)
+        return _active_root()
+
+    def _collect_version(root: Path | None) -> dict:
+        doc = state.get("doc") or {}
+        mode = str(state["settings"].get("source_mode") or "local").upper()
+        n_ent = len(doc.get("entries") or ())
+        return {
+            "pill": f"HSR ({mode}) • {n_ent:,} indexed",
+            "tooltip": (
+                f"Honkai: Star Rail Source: {mode}\n"
+                f"Root: {root}\n"
+                f"Blocks Indexed: {doc.get('blocks_indexed', 0):,}\n"
+                f"Settings: {hsr_cfg.HSR_SETTINGS_PATH}"
+            ),
+        }
+
+    def _toggle_fav(cat: str, rid: str) -> bool:
+        fk = f"{cat}:{rid}"
+        favs = _load_hsr_favorites()
+        if fk in favs:
+            favs.remove(fk)
+            _save_hsr_favorites(favs)
+            return False
+        favs.add(fk)
+        _save_hsr_favorites(favs)
         return True
 
-    def _rebuild_map(log_cb, progress_cb) -> tuple[dict | None, str]:
-        root = _active_root()
-        if root is None:
-            return None, "HSR game folder is not set."
-        try:
-            doc = hsr_idx.build_hsr_asset_map(root, log_cb=log_cb, progress_cb=progress_cb)
-            return doc, ""
-        except Exception as exc:
-            return None, str(exc)
+    def _batch_categories() -> list[tuple[str, str, list[dict]]]:
+        roots = [_export_dir()]
+        out = []
+        for ck, lbl in (
+            ("characters", "Characters"),
+            ("monsters", "Enemies & Bosses"),
+            ("npcs", "NPCs"),
+            ("props", "Props & Objects"),
+            ("stages", "Stages & Maps"),
+            ("audio", "Audio (.pck / .bnk)"),
+        ):
+            ents = state["by_cat"].get(ck, ())
+            if ents:
+                out.append((ck, lbl, [_entry_to_row(e, ck, roots) for e in ents]))
+        return out
 
-    return GameStudioAdapter(
+    def _quick_jump_entries() -> list[dict]:
+        out = []
+        for ck, ents in state["by_cat"].items():
+            for e in ents[:500]:
+                disp = str(e.get("display") or e.get("key") or "")
+                key = str(e.get("key") or "")
+                out.append({
+                    "cat": ck,
+                    "cat_label": ck.title(),
+                    "id": key,
+                    "name": disp,
+                    "hay": f"{disp} {key}".lower(),
+                })
+        return out
+
+    return StudioGameBackend(
         game_id="hsr",
         display_name="Honkai: Star Rail",
+        window_title="OpenGacha — Honkai: Star Rail Studio",
         rust_game_id="hsr",
-        categories=CATEGORY_DEFS,
-        default_category="Characters",
-        favorites_path=_FAVS_PATH,
-        get_active_root=_active_root,
-        get_export_dir=_export_dir,
-        load_entries=_load_entries,
-        is_exported=lambda e: hsr_exp.is_entry_exported(_export_dir(), e),
-        entry_export_dir=lambda e: hsr_exp.entry_export_dir(_export_dir(), e),
-        entry_expected_glb=lambda e: hsr_exp.entry_expected_glb(_export_dir(), e),
-        get_icon_path=lambda e: hsr_icons.get_cached_icon_path(e, hsr_exp.entry_export_dir(_export_dir(), e)),
-        fetch_icon_async=lambda e: hsr_icons.extract_icon_to_cache(e, _active_root()),
-        export_entry=_export_entry,
-        scan_archives=scan_hsr_containers,
-        open_settings=_open_settings,
-        rebuild_map=_rebuild_map,
+        container_exts=(".block", ".asb", ".blk"),
+        get_game_root=_active_root,
+        resolve_files_root=resolve_hsr_files_root,
+        get_default_export_dir=_export_dir,
+        set_default_export_dir=_set_export_dir,
+        get_export_search_roots=lambda: [_export_dir()],
+        get_favorites=_load_hsr_favorites,
+        toggle_favorite=_toggle_fav,
+        open_sources_dialog=_open_sources,
+        rebuild_asset_map_dialog=lambda parent: _open_hsr_asset_map_dialog(_active_root(), parent=parent),
+        collect_version_info=_collect_version,
+        reload_indexes=_reload_doc,
+        create_portrait_store=lambda root: _make_portrait_store(root),
+        get_category_entries=_get_category_entries,
+        load_category_items=_load_category_items,
+        resolve_item_visual=_resolve_item_visual,
+        describe_selected_item=_describe_selected_item,
+        find_exported_target=_find_exported_target,
+        make_primary_task=_make_primary_task,
+        make_secondary_task=_make_secondary_task,
+        secondary_button_label="Animations Only",
+        can_view_in_3d=lambda r: str(r.get("cat") or "") in _3D_CATS and int(((r.get("entry") or {}).get("types") or {}).get("Mesh") or 0) > 0,
+        get_batch_categories=_batch_categories,
+        get_quick_jump_entries=_quick_jump_entries,
+        supports_audio_map=False,
+        supports_patch_diff=False,
+        supports_textmap=False,
+        supports_vfx_extract=False,
+        supports_blender_toon=False,
+    )
+
+
+def _make_portrait_store(root: Path | None) -> hsr_icons.HsrPortraitStore:
+    store = hsr_icons.HsrPortraitStore()
+    store.set_game_root(root)
+    return store
+
+
+def build_hsr_window(initial_root: Path | None = None, *, return_to_launcher_cb=None):
+    """Build (without showing) the real cloned `BlkExplorerWindow` configured for Honkai: Star Rail."""
+    return build_studio_window(
+        make_hsr_backend(initial_root=initial_root),
+        return_to_launcher_cb=return_to_launcher_cb,
+    )
+
+
+def open_hsr_explorer(app, initial_root: Path | None = None, *, return_to_launcher_cb=None):
+    """Build, show, and return the real cloned `BlkExplorerWindow` configured for Honkai: Star Rail."""
+    return open_studio_window(
+        app,
+        make_hsr_backend(initial_root=initial_root),
+        return_to_launcher_cb=return_to_launcher_cb,
     )
 
 
 def build_hsr_window_class():
-    """Return a `TemplateStudioWindow` subclass bound to Honkai: Star Rail's adapter."""
-    TemplateStudioWindow = build_template_studio_class()
+    """Backwards-compatible factory returning a constructor bound to the cloned `BlkExplorerWindow`."""
+    def _factory(initial_root: Path | None = None, *, return_to_launcher_cb=None, parent=None):
+        _ = parent
+        return build_hsr_window(initial_root=initial_root, return_to_launcher_cb=return_to_launcher_cb)
 
-    class HsrExplorerWindow(TemplateStudioWindow):
-        def __init__(self, initial_root: Path | None = None, *, return_to_launcher_cb=None, parent=None):
-            self._settings_ref = _base_cfg
-            super().__init__(
-                make_hsr_adapter(initial_root=initial_root),
-                return_to_launcher_cb=return_to_launcher_cb,
-                parent=parent,
-            )
-
-    return HsrExplorerWindow
+    return _factory

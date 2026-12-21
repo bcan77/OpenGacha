@@ -23,6 +23,7 @@ fn probe_archive(compiler: &cc::Tool, archive: &str) -> Option<PathBuf> {
 
 fn main() {
     println!("cargo:rerun-if-changed=csrc/oz_acl_bridge.cpp");
+    println!("cargo:rerun-if-changed=csrc/oz_acl_sr_bridge.cpp");
     println!("cargo:rerun-if-changed=vendor/acl/decompression/impl/decompression.hoyo.h");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -48,6 +49,29 @@ fn main() {
     }
 
     build.compile("og_acl");
+
+    // Separate compilation unit with vendor_sr include root & hidden visibility to avoid
+    // any symbol or header collision between ACL v2 (ZZZ) and ACL v1.x (HSR).
+    let mut sr_build = cc::Build::new();
+    sr_build
+        .cpp(true)
+        .std("c++17")
+        .file("csrc/oz_acl_sr_bridge.cpp")
+        .include("vendor_sr")
+        .warnings(false);
+    let sr_compiler = sr_build.get_compiler();
+    if sr_compiler.is_like_msvc() {
+        sr_build.flag("/EHsc");
+    } else {
+        sr_build
+            .flag("-fexceptions")
+            .flag("-fvisibility=hidden")
+            .flag_if_supported("-Wno-template-body");
+    }
+    if target_os == "windows" && target_env == "gnu" {
+        sr_build.cpp_link_stdlib(None);
+    }
+    sr_build.compile("og_acl_sr");
 
     if target_os == "windows" && target_env == "gnu" {
         let mut search_dirs: BTreeSet<PathBuf> = BTreeSet::new();

@@ -113,6 +113,40 @@ def _resolve_block_paths(game_root: Path, block_names: list[str]) -> list[Path]:
     return out
 
 
+def _resolve_emotion_block_paths(game_root: Path, entry: dict) -> list[Path]:
+    """Locate HSR facial/emotion clip `.block` files matching a character entry (e.g. `acheron_00`)."""
+    key = str(entry.get("key") or "").lower().replace("\\", "/")
+    parts = key.split("/")
+    if len(parts) < 6 or parts[2] != "characters" or parts[3] != "avatar":
+        return []
+    char_tok = parts[4]
+    var_tok = parts[5]
+    suffix = var_tok.split("_")[-1] if "_" in var_tok else "00"
+    needles = (
+        f"characters/emotionclip/avatar/{char_tok}_{suffix}/",
+        f"characters/emotion/avatar/{char_tok}_{suffix}/",
+    )
+    jp = hsr_idx.HSR_RAW_INDEX_PATH
+    blk_names: list[str] = []
+    seen_n: set[str] = set()
+    if jp.is_file():
+        try:
+            with jp.open("r", encoding="utf-8", errors="replace") as fh:
+                for ln in fh:
+                    low = ln.lower()
+                    if any(nd in low for nd in needles) and '"type":"animationclip"' in low:
+                        rec = json.loads(ln)
+                        bn = str(rec.get("blk") or rec.get("block") or "")
+                        if bn and bn not in seen_n:
+                            seen_n.add(bn)
+                            blk_names.append(bn)
+        except Exception:
+            pass
+    if not blk_names:
+        return []
+    return _resolve_block_paths(game_root, blk_names)
+
+
 def export_hsr_entry_glb(
     game_root: Path,
     export_root: Path,
@@ -135,6 +169,8 @@ def export_hsr_entry_glb(
     if not blk_paths:
         _emit(log_cb, f"[ERROR] No .block files found under {game_root} for {entry.get('display')}")
         return 1, None
+    emo_blks = _resolve_emotion_block_paths(game_root, entry) if include_animations else []
+    sc_blk_paths = list(dict.fromkeys([*blk_paths, *emo_blks]))
 
     dest = entry_export_dir(export_root, entry)
     dest.mkdir(parents=True, exist_ok=True)
@@ -162,12 +198,10 @@ def export_hsr_entry_glb(
                     bf.write(f"{p}\n")
                 bl_file = Path(bf.name)
             args.extend(["--blk-list", str(bl_file)])
-        # Pass 1: Rigged scene GLB
-        args.extend(["--out", str(dest), "--scene", "--scene-out", str(glb_path), "--skip-proxies"])
+        # Pass 1: Compact rigged scene GLB (--no-animations; clips export cleanly to AnimationClip/ in Pass 2)
+        args.extend(["--out", str(dest), "--scene", "--scene-out", str(glb_path), "--skip-proxies", "--no-animations"])
         if prefab_filter:
             args.extend(["--filter", prefab_filter])
-        if not include_animations:
-            args.append("--no-animations")
 
         _emit(
             log_cb,
@@ -219,21 +253,131 @@ def export_hsr_entry_glb(
         if not (proc.returncode == 0 and glb_path.is_file() and glb_path.stat().st_size > 0):
             return int(proc.returncode or 1), None
 
-        # Pass 2: Export matching sidecars (textures, materials, animations, shaders)
+        # Pass 2: Export matching sidecars (textures, materials, animations including Emo_* facial clips, shaders)
         if sidecars:
             sc_filter = prefab_filter
             if sc_filter.lower().startswith("art_"):
                 sc_filter = sc_filter[4:]
-            sc_args = [str(bin_p), "--game", "hsr", "export"]
+            sc_bl_file: Path | None = None
+            try:
+                sc_args = [str(bin_p), "--game", "hsr", "export"]
+                if len(sc_blk_paths) == 1:
+                    sc_args.append(str(sc_blk_paths[0]))
+                else:
+                    with tempfile.NamedTemporaryFile("w", suffix=".blklist", delete=False, encoding="utf-8") as bf:
+                        for p in sc_blk_paths:
+                            bf.write(f"{p}\n")
+                        sc_bl_file = Path(bf.name)
+                    sc_args.extend(["--blk-list", str(sc_bl_file)])
+                sc_args.extend(["--out", str(dest), "--types", ",".join(sidecars), "--group-assets", "bytype"])
+                if sc_filter:
+                    sc_args.extend(["--filter", sc_filter])
+                proc_sc = subprocess.run(
+                    sc_args,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                    **_base_cfg.subprocess_no_window_kwargs(),
+                )
+                for ln in (proc_sc.stdout or "").splitlines():
+                    if ln.strip():
+                        _emit(log_cb, ln)
+
+                # Fallback: if animations were requested and 0 .anim files matched `sc_filter`,
+                # retry using the character base token (e.g. `acheron`) or unfiltered.
+                if include_animations:
+                    anim_dir = dest / "AnimationClip"
+                    has_anims = anim_dir.is_dir() and any(anim_dir.glob("*.anim"))
+                    if not has_anims:
+                        key_parts = str(entry.get("key") or "").lower().replace("\\", "/").split("/")
+                        base_tok = key_parts[4] if len(key_parts) >= 5 and key_parts[2] == "characters" else ""
+                        retry_filts = []
+                        if base_tok and base_tok.lower() != sc_filter.lower():
+                            retry_filts.append(base_tok)
+                        retry_filts.append("")
+                        for rf in retry_filts:
+                            _emit(log_cb, f"[HSR] Retrying AnimationClip export for {entry.get('display')} (filter={rf or '<all>'})...")
+                            an_args = [str(bin_p), "--game", "hsr", "export"]
+                            if sc_bl_file is not None:
+                                an_args.extend(["--blk-list", str(sc_bl_file)])
+                            else:
+                                an_args.append(str(sc_blk_paths[0]))
+                            an_args.extend(["--out", str(dest), "--types", "AnimationClip", "--group-assets", "bytype"])
+                            if rf:
+                                an_args.extend(["--filter", rf])
+                            proc_an = subprocess.run(
+                                an_args,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                timeout=timeout,
+                                **_base_cfg.subprocess_no_window_kwargs(),
+                            )
+                            for ln in (proc_an.stdout or "").splitlines():
+                                if ln.strip():
+                                    _emit(log_cb, ln)
+                            if anim_dir.is_dir() and any(anim_dir.glob("*.anim")):
+                                break
+            finally:
+                if sc_bl_file is not None:
+                    sc_bl_file.unlink(missing_ok=True)
+        return 0, glb_path
+    finally:
+        if bl_file is not None:
+            bl_file.unlink(missing_ok=True)
+
+
+def export_hsr_entry_animations_only(
+    game_root: Path,
+    export_root: Path,
+    entry: dict,
+    *,
+    log_cb: Callable[[str], None] | None = None,
+    timeout: int = 360,
+) -> tuple[int, Path | None]:
+    """Export all decompressed Unity `.anim` clips for an indexed HSR entry."""
+    bin_p = rust_bridge.find_rust_bin()
+    if bin_p is None:
+        _emit(log_cb, "[ERROR] HoYoverse Common Assets (opengacha-rs) is not installed.")
+        return 1, None
+    blk_paths = _resolve_block_paths(game_root, list(entry.get("blocks") or []))
+    if not blk_paths:
+        _emit(log_cb, f"[ERROR] No .block files found under {game_root} for {entry.get('display')}")
+        return 1, None
+    emo_blks = _resolve_emotion_block_paths(game_root, entry)
+    blk_paths = list(dict.fromkeys([*blk_paths, *emo_blks]))
+
+    dest = entry_export_dir(export_root, entry)
+    dest.mkdir(parents=True, exist_ok=True)
+    prefab_filter = find_prefab_filter_for_entry(entry)
+    sc_filter = prefab_filter[4:] if prefab_filter.lower().startswith("art_") else prefab_filter
+    key_parts = str(entry.get("key") or "").lower().replace("\\", "/").split("/")
+    base_tok = key_parts[4] if len(key_parts) >= 5 and key_parts[2] == "characters" else ""
+
+    bl_file: Path | None = None
+    try:
+        if len(blk_paths) > 1:
+            with tempfile.NamedTemporaryFile("w", suffix=".blklist", delete=False, encoding="utf-8") as bf:
+                for p in blk_paths:
+                    bf.write(f"{p}\n")
+                bl_file = Path(bf.name)
+        for rf in ([sc_filter] if sc_filter else []) + ([base_tok] if base_tok and base_tok.lower() != sc_filter.lower() else []) + [""]:
+            args = [str(bin_p), "--game", "hsr", "export"]
             if bl_file is not None:
-                sc_args.extend(["--blk-list", str(bl_file)])
+                args.extend(["--blk-list", str(bl_file)])
             else:
-                sc_args.append(str(blk_paths[0]))
-            sc_args.extend(["--out", str(dest), "--types", ",".join(sidecars), "--group-assets", "bytype"])
-            if sc_filter:
-                sc_args.extend(["--filter", sc_filter])
-            proc_sc = subprocess.run(
-                sc_args,
+                args.append(str(blk_paths[0]))
+            args.extend(["--out", str(dest), "--types", "AnimationClip", "--group-assets", "bytype"])
+            if rf:
+                args.extend(["--filter", rf])
+            _emit(log_cb, f"[HSR] Exporting AnimationClip for {entry.get('display')} (filter={rf or '<all>'}) -> {dest}")
+            proc = subprocess.run(
+                args,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -242,13 +386,41 @@ def export_hsr_entry_glb(
                 timeout=timeout,
                 **_base_cfg.subprocess_no_window_kwargs(),
             )
-            for ln in (proc_sc.stdout or "").splitlines():
+            for ln in (proc.stdout or "").splitlines():
                 if ln.strip():
                     _emit(log_cb, ln)
-        return 0, glb_path
+            anim_dir = dest / "AnimationClip"
+            if proc.returncode == 0 and anim_dir.is_dir() and any(anim_dir.glob("*.anim")):
+                return 0, anim_dir
+        return 0, dest
     finally:
         if bl_file is not None:
             bl_file.unlink(missing_ok=True)
+
+
+def export_hsr_audio_pck(
+    pck_path: Path,
+    export_root: Path,
+    *,
+    decode_wav: bool = True,
+    extract_bnk: bool = True,
+    log_cb: Callable[[str], None] | None = None,
+    game_root: Path | None = None,
+) -> int:
+    """Unpack an HSR Wwise `.pck` archive using OpenGacha's shared Wwise extractor."""
+    from openzenless.exporters import export_audio_pck
+
+    return int(
+        export_audio_pck(
+            Path(pck_path),
+            Path(export_root) / "Audio",
+            use_wwise_map=False,
+            decode_wav=decode_wav,
+            extract_bnk=extract_bnk,
+            log_cb=log_cb,
+            game_root=game_root,
+        )
+    )
 
 
 def export_hsr_entry_assets(

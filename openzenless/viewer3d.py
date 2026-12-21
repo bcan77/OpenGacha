@@ -538,12 +538,12 @@ def load_unity_anim(path: Path) -> UnityAnimClip:
 
 
 _FACE_BONE_RE = re.compile(
-    r"(?:^|[_\-\s.])(face|facial|eye|eyes|eyeball|eyebrow|eyelash|eyelid|brow|lash|lid|lip|lips|mouth|jaw|tooth|teeth|tongue|cheek|chin|nose|ear|ears|pupil|iris|blink)(?:$|[_\-\s.0-9])",
+    r"(?:^|[_\-\s.])(face|facial|joint_?face|eye|eyes|eyeball|eyebrow|eyelash|eyelid|eyeup|eyedn|eyeconner|eyecorner|brow|lash|lid|lip|lips|lipupper|liplower|mouth|mouthupper|mouthlower|jaw|tooth|teeth|tongue|cheek|chin|nose|nosemid|ear|ears|pupil|iris|blink)(?:$|[_\-\s.0-9])",
     re.IGNORECASE,
 )
 
 _FACE_CLIP_NAME_RE = re.compile(
-    r"(?:^|[_\-\s.])(facial|face_?anim|face_?expr|expression|blink|lipsync|lip_?sync)(?:$|[_\-\s.0-9])",
+    r"(?:^|[_\-\s.])(facial|face_?anim|face_?expr|expression|blink|lipsync|lip_?sync|emo)(?:$|[_\-\s.0-9])",
     re.IGNORECASE,
 )
 
@@ -876,7 +876,7 @@ def _match_game_material(mat_map: dict[str, dict], *names: str) -> dict | None:
             sub_hit = (nl in k_norm or k_norm in nl)
             shared = set(nl_toks) & set(k_toks)
             part_shared = nl_parts & k_parts
-            if not sub_hit and len(shared) < 2:
+            if not sub_hit and len(shared) < 2 and not part_shared:
                 continue
             if not sub_hit and not part_shared and len(shared) < 3:
                 continue
@@ -1101,9 +1101,9 @@ def load_glb_scene(path: Path) -> GLScene:
                 bi for bi in jb if 0 <= bi < len(bones) and not bones[bi].name.lower().startswith("neutral_bone")
             ]
             fallback_bi = next(
-                (bi for bi in skin_non_neutral if bones[bi].name.lower() in ("bip001 head", "bip002 head", "bip003 head", "head")),
+                (bi for bi in skin_non_neutral if bones[bi].name.lower() in ("bip001 head", "bip002 head", "bip003 head", "head", "head_m")),
                 skin_non_neutral[0] if skin_non_neutral else next(
-                    (bi for bi, b in enumerate(bones) if b.name.lower() in ("bip001 head", "bip002 head", "bip003 head", "bip001 pelvis", "bip002 pelvis", "bip003 pelvis")),
+                    (bi for bi, b in enumerate(bones) if b.name.lower() in ("bip001 head", "bip002 head", "bip003 head", "head_m", "bip001 pelvis", "bip002 pelvis", "bip003 pelvis", "root_m", "pelvis", "hips")),
                     -1,
                 ),
             )
@@ -2820,6 +2820,16 @@ class GLBViewport(QOpenGLWidget):
                     if re.fullmatch(r"bip\d+", re.sub(r"\.\d+$", "", bones[bi].name).lower())
                 ]
                 bip_idxs.sort(key=lambda bi: (0 if re.sub(r"\.\d+$", "", bones[bi].name).lower() == "bip001" else 1, bi))
+                if not bip_idxs:
+                    # HSR / Maya AdvancedSkeleton (`Root_M`) or generic humanoid pelvis/hips locomotion root
+                    for pri_name in ("root_m", "pelvis", "hips", "hip", "bip001 pelvis"):
+                        hits = [
+                            bi for bi in self._primary_bones
+                            if re.sub(r"\.\d+$", "", bones[bi].name).lower() == pri_name
+                        ]
+                        if hits:
+                            bip_idxs = [hits[0]]
+                            break
                 if len(bip_idxs) == 1:
                     bi = bip_idxs[0]
                     keys = self._bone_keys[bi] if bi < len(self._bone_keys) else (bones[bi].name,)
@@ -2881,7 +2891,8 @@ class GLBViewport(QOpenGLWidget):
                                     y_off = float(y0 - ry)
                                 self._anim_bip_roots[bi] = (y_off, shared_ox, shared_oz, False)
                 for ri in self._primary_bones:
-                    if re.sub(r"\.\d+$", "", bones[ri].name).lower() in ("bone_root", "root"):
+                    rbl = re.sub(r"\.\d+$", "", bones[ri].name).lower()
+                    if rbl in ("bone_root", "root", "main") and ri != self._anim_bip_root and ri not in self._anim_bip_roots:
                         rkeys = self._bone_keys[ri] if ri < len(self._bone_keys) else (bones[ri].name,)
                         rpc = self._lookup_curve(clip.pos_curves, rkeys)
                         if rpc is not None and len(rpc[1]) > 0:
@@ -4246,12 +4257,12 @@ class GLBViewport(QOpenGLWidget):
                         match_idx = i
                         break
             if match_idx < 0 and any(tok in q for tok in ("weapon", "follow", "hand", "prop")):
-                for tok in ("ctr_wis_weapon", "weapon", "bip001 prop1", "bip001 r hand", "r hand", "bip001 pelvis"):
+                for tok in ("ctr_wis_weapon", "weapon_jnt", "weapon_r", "weapon", "bip001 prop1", "bip001 r hand", "wrist_r", "hand_r", "r hand", "bip001 pelvis", "root_m", "pelvis"):
                     match_idx = next((i for i, b in enumerate(bones) if tok in b.name.lower()), -1)
                     if match_idx >= 0:
                         break
         if match_idx < 0:
-            for tok in ("bip001 pelvis", "bip001"):
+            for tok in ("bip001 pelvis", "bip001", "root_m", "pelvis", "hips"):
                 match_idx = next((i for i, b in enumerate(bones) if tok in b.name.lower()), -1)
                 if match_idx >= 0:
                     break
@@ -4785,18 +4796,19 @@ class GLBViewport(QOpenGLWidget):
             if (m := re.fullmatch(r"bip\d+", re.sub(r"\.\d+$", "", b.name), re.I))
         }
         allow_bip_canon = len(bip_prefixes) <= 1
-        crc_prefixes = ("", "Bone_Root/", "Root/", "Root/Bone_Root/")
+        crc_prefixes = ("", "Bone_Root/", "Root/", "Root/Bone_Root/", "Main/", "Root_M/")
         for i, b in enumerate(bones):
             p = b.name if b.parent < 0 else f"{paths[b.parent]}/{b.name}"
             paths.append(p)
             parts = p.split("/")
             keys: list[str] = []
-            # Most-specific multi-segment paths first, then CRC32 hashes (with ZZZ Bone_Root/ prefixes), leaf, and normalized fallbacks
+            # Most-specific multi-segment paths first, then CRC32 hashes (with ZZZ Bone_Root/ & HSR Main/ prefixes), leaf, and normalized fallbacks
             for k in range(len(parts)):
                 sub = "/".join(parts[k:])
                 if len(parts) - k >= 2:
                     keys.append(sub)
                 keys.append(f"Bone_Root/{sub}")
+                keys.append(f"Main/{sub}")
             for k in range(len(parts)):
                 sub = "/".join(parts[k:])
                 sub_clean = re.sub(r"\.\d+(?=/|$)", "", sub)
@@ -4846,7 +4858,15 @@ class GLBViewport(QOpenGLWidget):
                 idxs = [i for i, ro in enumerate(self._root_of) if ro == r]
                 bips = sum(
                     1 for i in idxs
-                    if re.search(r"bip\d+", bones[i].name, re.I) and not re.search(r"\.\d+$", bones[i].name)
+                    if (
+                        re.search(r"bip\d+", bones[i].name, re.I)
+                        or re.fullmatch(
+                            r"(?:root_m|spine\d*_m|chest_m|neck_m|head_m|hip_[lr]|knee_[lr]|ankle_[lr]|scapula_[lr]|shoulder_[lr]|elbow_[lr]|wrist_[lr]|pelvis|hips)",
+                            bones[i].name,
+                            re.I,
+                        )
+                    )
+                    and not re.search(r"\.\d+$", bones[i].name)
                 )
                 nl = bones[r].name.lower()
                 pen = -1 if any(t in nl for t in ("_npc", "_ui", "dream", "collider")) else 0
@@ -4914,7 +4934,11 @@ class GLBViewport(QOpenGLWidget):
                     if bones[bi].parent >= 0:
                         self._u_rest_local[bi] = (self._inv_u_rest[bones[bi].parent] @ self._u_rest[bi]).astype(np.float32)
 
-        p_ys = [float(self._u_rest[i][1, 3]) for i in self._primary_bones if re.search(r"bip\d+", bones[i].name, re.I)]
+        p_ys = [
+            float(self._u_rest[i][1, 3])
+            for i in self._primary_bones
+            if re.search(r"bip\d+|^(?:root_m|spine\d*_m|chest_m|neck_m|head_m|hip_[lr]|knee_[lr]|ankle_[lr]|toes_[lr]|pelvis|hips)$", bones[i].name, re.I)
+        ]
         skel_h = max(0.1, (max(p_ys) - min(p_ys)) if p_ys else 1.5)
         body_pts = [sm.positions for sm in self.scene.submeshes if not sm.is_weapon and len(sm.positions) > 100]
         if body_pts:
@@ -4937,7 +4961,7 @@ class GLBViewport(QOpenGLWidget):
         seg_b_l: list[np.ndarray] = []
         seg_owner_l: list[int] = []
         anat_re = re.compile(
-            r"^bip\d+\s+(?:pelvis|spine\d*|neck\d*|head|[lr]\s+(?:clavicle|upperarm|forearm|hand|thigh|calf|foot|toe0))$",
+            r"^(?:bip\d+\s+(?:pelvis|spine\d*|neck\d*|head|[lr]\s+(?:clavicle|upperarm|forearm|hand|thigh|calf|foot|toe0))|root_m|spine\d*_m|chest_m|neck_m|head_m|scapula_[lr]|shoulder_[lr]|elbow_[lr]|wrist_[lr]|hip_[lr]|knee_[lr]|ankle_[lr]|toes_[lr])$",
             re.I,
         )
         for i in self._primary_bones:
@@ -4956,14 +4980,14 @@ class GLBViewport(QOpenGLWidget):
                     return bi
             return None
 
-        i_head = _find_pbone(r"bip\d+\s+head$")
-        i_lh = _find_pbone(r"bip\d+\s+l\s+hand$")
-        i_rh = _find_pbone(r"bip\d+\s+r\s+hand$")
-        i_lf = _find_pbone(r"bip\d+\s+l\s+foot$")
-        i_lt = _find_pbone(r"bip\d+\s+l\s+toe0$")
-        i_rf = _find_pbone(r"bip\d+\s+r\s+foot$")
-        i_rt = _find_pbone(r"bip\d+\s+r\s+toe0$")
-        i_prop = _find_pbone(r"bip\d+\s+prop1$")
+        i_head = _find_pbone(r"(?:bip\d+\s+head|head_m)$")
+        i_lh = _find_pbone(r"(?:bip\d+\s+l\s+hand|wrist_l)$")
+        i_rh = _find_pbone(r"(?:bip\d+\s+r\s+hand|wrist_r)$")
+        i_lf = _find_pbone(r"(?:bip\d+\s+l\s+foot|ankle_l)$")
+        i_lt = _find_pbone(r"(?:bip\d+\s+l\s+toe0|toes_l)$")
+        i_rf = _find_pbone(r"(?:bip\d+\s+r\s+foot|ankle_r)$")
+        i_rt = _find_pbone(r"(?:bip\d+\s+r\s+toe0|toes_r)$")
+        i_prop = _find_pbone(r"(?:bip\d+\s+prop1|weapon_jnt)$")
         if i_head is not None:
             pa = disp_pts[i_head]
             seg_a_l.append(pa)
@@ -5219,7 +5243,7 @@ class GLBViewport(QOpenGLWidget):
                 fb = next(iter(self._anim_bip_roots))
             if fb < 0:
                 for bi in self._primary_bones:
-                    if re.sub(r"\.\d+$", "", bones[bi].name).lower() in ("bone_root", "root"):
+                    if re.sub(r"\.\d+$", "", bones[bi].name).lower() in ("bone_root", "root", "root_m", "pelvis", "hips", "main"):
                         fb = bi
                         break
             if 0 <= fb < len(worlds):
@@ -5354,7 +5378,7 @@ class GLBViewport(QOpenGLWidget):
             if pc is not None:
                 p = _eval_vec3_curve(*pc, eval_t) * ps
                 bl = re.sub(r"\.\d+$", "", b.name).lower()
-                if bl in ("bone_root", "root"):
+                if bl in ("bone_root", "root", "main") and i != self._anim_bip_root and i not in self._anim_bip_roots:
                     y_val = float(p[1]) - (self._anim_y_offset if i == self._anim_y_offset_bone else 0.0)
                     if rm_on:
                         pos = np.array([float(-p[0]) - rx_off, y_val, float(p[2]) - rz_off], dtype=np.float32)
@@ -5657,10 +5681,12 @@ class _LightExtractWorker(QThread):
 
 
 class NativeViewerWidget(QWidget):
-    def __init__(self, choose_output_cb=None, game_root_cb=None, parent=None):
+    def __init__(self, choose_output_cb=None, game_root_cb=None, export_roots_cb=None, game_id: str = "zzz", parent=None):
         super().__init__(parent)
         self._choose_output_cb = choose_output_cb
         self._game_root_cb = game_root_cb
+        self._export_roots_cb = export_roots_cb
+        self._game_id: str = (game_id or "zzz").strip().lower() or "zzz"
         self._workers: list[QThread] = []
         self._load_generation: int = 0
         self._last_model_path: Path | None = None
@@ -6055,16 +6081,34 @@ class NativeViewerWidget(QWidget):
                 return "char"
         return None
 
+    def _get_export_roots(self) -> list[Path]:
+        if callable(self._export_roots_cb):
+            try:
+                roots = [Path(r) for r in (self._export_roots_cb() or ()) if r]
+                if roots:
+                    return roots
+            except Exception:
+                pass
+        return cfg.get_export_search_roots()
+
+    def _get_primary_export_root(self) -> Path:
+        roots = self._get_export_roots()
+        return roots[0] if roots else cfg.FINAL_ROOT
+
     @staticmethod
     def _is_map_scene(scene: GLScene) -> bool:
+        nm = scene.source_path.stem.lower()
+        pr = str(scene.source_path.parent).lower().replace("\\", "/")
+        if any(seg in pr for seg in ("/characters/", "/monsters/", "/npcs/")):
+            return False
+        if "/stages/" in pr:
+            return True
         oz_kind = NativeViewerWidget._lookup_oz_kind(scene.source_path)
         if oz_kind == "map":
             return True
         if oz_kind == "char":
             return False
-        nm = scene.source_path.stem.lower()
-        pr = str(scene.source_path.parent).lower()
-        if nm.startswith("avatar_") or "avatar_" in pr:
+        if nm.startswith(("avatar_", "art_")) or "avatar_" in pr:
             return False
         if (nm.startswith("bangboo_") or "bangboo_" in pr) and not any(
             t in nm or t in pr for t in ("amusement", "autochess", "knockout", "megarobot", "platformer", "pinball")
@@ -6074,7 +6118,7 @@ class NativeViewerWidget(QWidget):
             scene.bones
             and len(scene.submeshes) <= 120
             and (
-                any(b.name.lower() in ("bip001", "bone_root") for b in scene.bones[:120])
+                any(b.name.lower() in ("bip001", "bone_root", "root_m", "main", "spine1_m", "head_m", "pelvis", "hips") for b in scene.bones[:120])
                 or any(len(jb) >= 10 for jb, _ in (scene.skins or []))
             )
         )
@@ -6151,7 +6195,7 @@ class NativeViewerWidget(QWidget):
 
     def _open_file_dialog(self):
         f, _ = QFileDialog.getOpenFileName(
-            self, "Open 3D Model", str(cfg.FINAL_ROOT), "3D Models (*.glb *.gltf *.obj)"
+            self, "Open 3D Model", str(self._get_primary_export_root()), "3D Models (*.glb *.gltf *.obj)"
         )
         if f:
             self.load_model(Path(f))
@@ -6160,7 +6204,7 @@ class NativeViewerWidget(QWidget):
         sc = self.viewport.scene
         if sc is None:
             return
-        default_dir = cfg.FINAL_ROOT
+        default_dir = self._get_primary_export_root()
         default_name = f"{sc.source_path.stem}_screenshot.png"
         out_p, _ = QFileDialog.getSaveFileName(
             self,
@@ -6181,7 +6225,51 @@ class NativeViewerWidget(QWidget):
 
     def refresh_catalog(self):
         self.tree.clear()
-        roots = cfg.get_export_search_roots()
+        roots = self._get_export_roots()
+        if self._game_id != "zzz":
+            seen: set[Path] = set()
+            chars_node = QTreeWidgetItem(self.tree, ["Characters"])
+            monsters_node = QTreeWidgetItem(self.tree, ["Enemies & Bosses"])
+            npcs_node = QTreeWidgetItem(self.tree, ["NPCs"])
+            props_node = QTreeWidgetItem(self.tree, ["Props & Objects"])
+            stages_node = QTreeWidgetItem(self.tree, ["Stages & Maps"])
+            other_node = QTreeWidgetItem(self.tree, ["Other Models"])
+            for r in roots:
+                if not r.is_dir():
+                    continue
+                for glb in sorted(r.rglob("*.glb")):
+                    rp = glb.resolve()
+                    if rp in seen:
+                        continue
+                    seen.add(rp)
+                    parts_l = [pt.lower() for pt in glb.parts]
+                    nl = glb.stem.lower()
+                    if "characters" in parts_l or nl.startswith(("art_", "avatar_")):
+                        parent = chars_node
+                    elif "monsters" in parts_l or nl.startswith("monster_"):
+                        parent = monsters_node
+                    elif "npcs" in parts_l or nl.startswith("npc_"):
+                        parent = npcs_node
+                    elif "props" in parts_l:
+                        parent = props_node
+                    elif "stages" in parts_l:
+                        parent = stages_node
+                    else:
+                        parent = other_node
+                    it = QTreeWidgetItem(parent, [glb.stem])
+                    it.setData(0, Qt.UserRole, str(glb))
+                    it.setToolTip(0, f"{glb.stem} — {glb}")
+            for node in (chars_node, monsters_node, npcs_node, props_node, stages_node, other_node):
+                node.setExpanded(True)
+                node.setText(0, f"{node.text(0)} ({node.childCount()})")
+                if node not in (chars_node, stages_node) and node.childCount() == 0:
+                    node.setHidden(True)
+            if not self.viewport.gl_is_supported():
+                self.status_lbl.setText("3D Viewer unavailable — OpenGL 2.1+ required")
+                self.status_lbl.setToolTip(f"OpenGL compatibility check failed: {self._gl_unavailable_reason}")
+            else:
+                self.status_lbl.setText(f"Native 3D Viewer • {len(seen)} .glb in {self._get_primary_export_root()}")
+            return
         from . import catalog as _cat
         from .indexer import load_oz_character_index, load_oz_entities_index, load_oz_map_index
 
@@ -6704,7 +6792,7 @@ class NativeViewerWidget(QWidget):
         self.anim_bar_widget.setVisible(len(unique_anims) > 0)
 
     def _open_anim_dialog(self):
-        start_dir = str(self.viewport.scene.source_path.parent) if self.viewport.scene else str(cfg.FINAL_ROOT)
+        start_dir = str(self.viewport.scene.source_path.parent) if self.viewport.scene else str(self._get_primary_export_root())
         f, _ = QFileDialog.getOpenFileName(
             self, "Load Unity AnimationClip (.anim)", start_dir, "AnimationClip (*.anim);;All Files (*)"
         )

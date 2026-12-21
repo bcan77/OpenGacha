@@ -938,10 +938,10 @@ def launch_opengacha_gui(
                     return_to_launcher_cb=_show_launcher,
                 )
             else:
-                from openhkrpg.gui import build_hsr_window_class
+                from openhkrpg.gui import open_hsr_explorer
 
-                HsrExplorerWindow = build_hsr_window_class()
-                studio = HsrExplorerWindow(
+                studio = open_hsr_explorer(
+                    app,
                     None,
                     return_to_launcher_cb=_show_launcher,
                 )
