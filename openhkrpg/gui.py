@@ -9,7 +9,7 @@ from pathlib import Path
 from openzenless import config as _base_cfg, rust_bridge
 from openzenless.containers import human_size
 from opengacha.theme import build_endfield_kit
-from . import exporters as hsr_exp, indexer as hsr_idx, settings as hsr_cfg
+from . import cdn as hsr_cdn, exporters as hsr_exp, indexer as hsr_idx, settings as hsr_cfg
 
 HSR_EXTS = {".asb", ".block", ".blk", ".unity3d", ".bundle", ".pck", ".bnk"}
 
@@ -110,7 +110,7 @@ def scan_hsr_containers(game_root: Path | None, limit: int = 12000) -> list[dict
 def build_hsr_window_class():
     """Lazily construct `HsrExplorerWindow` so headless imports need no PySide6."""
     from PySide6.QtCore import Qt, QThread, QUrl, Signal
-    from PySide6.QtGui import QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QKeySequence, QShortcut
+    from PySide6.QtGui import QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QKeySequence, QPixmap, QShortcut
     from PySide6.QtWidgets import (
         QAbstractItemView,
         QCheckBox,
@@ -119,7 +119,6 @@ def build_hsr_window_class():
         QFileDialog,
         QFormLayout,
         QFrame,
-        QGridLayout,
         QHBoxLayout,
         QHeaderView,
         QLabel,
@@ -133,7 +132,6 @@ def build_hsr_window_class():
         QPushButton,
         QRadioButton,
         QScrollArea,
-        QSizePolicy,
         QSplitter,
         QStackedWidget,
         QTableWidget,
@@ -338,6 +336,20 @@ def build_hsr_window_class():
             self.chk_auto_pull.setChecked(bool(cur.get("auto_cdn_pull", False)))
             form.addRow("", self.chk_auto_pull)
 
+            self.btn_cdn_dl = QPushButton("Download HSR PC Build from CDN")
+            self.btn_cdn_dl.clicked.connect(self._start_cdn_download)
+            form.addRow("", self.btn_cdn_dl)
+
+            self.cdn_prog = QProgressBar()
+            self.cdn_prog.setVisible(False)
+            form.addRow("", self.cdn_prog)
+
+            self.cdn_status = QLabel("")
+            self.cdn_status.setWordWrap(True)
+            self.cdn_status.setStyleSheet("color:#9aa2b3; font-size:10px;")
+            form.addRow("", self.cdn_status)
+            self._cdn_thread = None
+
             self.out_edit = QLineEdit(str(cur.get("export_dir") or hsr_cfg.default_export_dir()))
             btn_out = QPushButton("Browse...")
             btn_out.clicked.connect(lambda: self._browse(self.out_edit, "Select HSR Export Folder"))
@@ -365,6 +377,45 @@ def build_hsr_window_class():
             btns.addWidget(btn_cancel)
             btns.addWidget(btn_save)
             lay.addLayout(btns)
+
+        def _start_cdn_download(self):
+            if self._cdn_thread is not None and self._cdn_thread.isRunning():
+                return
+            ws = Path(self.cdn_ws_edit.text().strip() or str(hsr_cfg.default_cdn_workspace()))
+            reg = str(self.cdn_region.currentData() or "global")
+            lang = str(self.cdn_lang.currentData() or "en-us")
+            self.btn_cdn_dl.setEnabled(False)
+            self.cdn_prog.setVisible(True)
+            self.cdn_prog.setRange(0, 100)
+            self.cdn_prog.setValue(0)
+            self.cdn_status.setText("Connecting to HoYoverse CDN...")
+
+            class _HsrCdnThread(QThread):
+                prog = Signal(int, str)
+                done = Signal(bool, str)
+
+                def run(inner_self):
+                    try:
+                        hsr_cdn.download_hsr_pc_build(
+                            ws,
+                            region=reg,
+                            profile="assets",
+                            voice_langs=(lang,) if lang else (),
+                            progress_cb=lambda p, m: inner_self.prog.emit(int(p), str(m)),
+                        )
+                        inner_self.done.emit(True, f"HSR CDN ready at {ws}")
+                    except Exception as exc:
+                        inner_self.done.emit(False, str(exc))
+
+            t = _HsrCdnThread(self)
+            t.prog.connect(lambda p, m: (self.cdn_prog.setValue(p), self.cdn_status.setText(m)))
+            t.done.connect(lambda ok, msg: (
+                self.btn_cdn_dl.setEnabled(True),
+                self.cdn_status.setText(msg),
+                self.rb_cdn.setChecked(True) if ok else None,
+            ))
+            self._cdn_thread = t
+            t.start()
 
         def _browse(self, edit: QLineEdit, title: str):
             d = QFileDialog.getExistingDirectory(self, title, edit.text() or str(Path.home()))
@@ -661,6 +712,12 @@ def build_hsr_window_class():
             cl = QVBoxLayout(card)
             cl.setContentsMargins(12, 10, 12, 10)
             cl.setSpacing(6)
+            self.ins_preview = QLabel()
+            self.ins_preview.setAlignment(Qt.AlignCenter)
+            self.ins_preview.setMaximumHeight(180)
+            self.ins_preview.setVisible(False)
+            self.ins_preview.setStyleSheet("background:#0b0c0f; border:1px solid #1e232e; padding:4px;")
+            cl.addWidget(self.ins_preview)
             self.ins_title = QLabel("Select an entry")
             self.ins_title.setWordWrap(True)
             self.ins_title.setStyleSheet("font-size:14px; font-weight:800; color:#eceef2;")
@@ -943,10 +1000,29 @@ def build_hsr_window_class():
             self.btn_view3d.setEnabled(has)
             self.btn_more.setEnabled(has)
             if ent is None:
+                self.ins_preview.setVisible(False)
                 self.ins_title.setText("Select an entry")
                 self.ins_sub.setText("—")
                 self.ins_meta.setText("")
                 return
+            # Show cached/exported PNG preview thumbnail if available
+            exp_dir = hsr_exp.entry_export_dir(hsr_cfg.get_hsr_export_dir(self._settings), ent)
+            preview_png = None
+            if exp_dir.is_dir():
+                for pat in ("*Color*.png", "*Icon*.png", "*.png"):
+                    hits = sorted(exp_dir.rglob(pat))
+                    if hits:
+                        preview_png = hits[0]
+                        break
+            if preview_png is not None and preview_png.is_file():
+                pm = QPixmap(str(preview_png))
+                if not pm.isNull():
+                    self.ins_preview.setPixmap(pm.scaled(260, 170, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                    self.ins_preview.setVisible(True)
+                else:
+                    self.ins_preview.setVisible(False)
+            else:
+                self.ins_preview.setVisible(False)
             cat = str(ent.get("category") or "Other")
             exp_root = hsr_cfg.get_hsr_export_dir(self._settings)
             exported = hsr_exp.is_entry_exported(exp_root, ent)
