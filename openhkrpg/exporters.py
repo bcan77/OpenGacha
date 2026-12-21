@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -145,6 +146,159 @@ def _resolve_emotion_block_paths(game_root: Path, entry: dict) -> list[Path]:
     if not blk_names:
         return []
     return _resolve_block_paths(game_root, blk_names)
+
+
+_PLAYER_BODY_TYPE_CACHE: dict[tuple[str, int], dict[str, str]] = {}
+_PLAYER_PREFAB_RE = re.compile(r"^player_([a-z]+)_([a-z0-9_]+)_([a-z0-9]+)$", re.I)
+
+
+def _load_player_body_types(raw_jsonl: Path | None = None) -> dict[str, str]:
+    """Build a cached map of `char_suffix` -> archetype body type (`lady`, `maid`, ...) from HSR index."""
+    jp = Path(raw_jsonl) if raw_jsonl else hsr_idx.HSR_RAW_INDEX_PATH
+    if not jp.is_file():
+        return {}
+    try:
+        mtime_ns = jp.stat().st_mtime_ns
+    except OSError:
+        return {}
+    cache_key = (str(jp), mtime_ns)
+    cached = _PLAYER_BODY_TYPE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    mapping: dict[str, str] = {}
+    try:
+        with jp.open("r", encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                low = ln.lower()
+                if "characterprefabs/player/" not in low or '"type":"gameobject"' not in low:
+                    continue
+                r = json.loads(ln)
+                rk = str(r.get("key") or "").lower()
+                if not rk.endswith(".prefab"):
+                    continue
+                nm = str(r.get("name") or "")
+                nml = nm.lower()
+                if "_lod" in nml or "phone" in nml:
+                    continue
+                m = _PLAYER_PREFAB_RE.match(nm)
+                if not m:
+                    continue
+                btype, char_tok, sfx = m.group(1).lower(), m.group(2).lower(), m.group(3).lower()
+                mapping[f"{char_tok}_{sfx}"] = btype
+                mapping.setdefault(f"{char_tok}_00", btype)
+    except Exception:
+        return {}
+    _PLAYER_BODY_TYPE_CACHE[cache_key] = mapping
+    return mapping
+
+
+def detect_character_body_type(entry: dict, raw_jsonl: Path | None = None) -> str:
+    """Return the shared HSR archetype body type (`lady`, `maid`, `lad`, ...) for a playable character."""
+    key = str(entry.get("key") or "").lower().replace("\\", "/")
+    parts = key.split("/")
+    if len(parts) < 6 or parts[2] != "characters" or parts[3] != "avatar":
+        return ""
+    char_tok = parts[4]
+    var_tok = parts[5]
+    suffix = var_tok.split("_")[-1] if "_" in var_tok else "00"
+    mapping = _load_player_body_types(raw_jsonl)
+    return mapping.get(f"{char_tok}_{suffix}") or mapping.get(f"{char_tok}_00", "")
+
+
+def ensure_hsr_common_anims(
+    game_root: Path,
+    export_root: Path,
+    body_type: str,
+    *,
+    log_cb: Callable[[str], None] | None = None,
+    timeout: int = 360,
+    raw_jsonl: Path | None = None,
+) -> Path | None:
+    """Ensure shared `00_common` archetype core body `.anim` clips are exported and return their dir."""
+    bt = str(body_type or "").strip().lower()
+    if not bt:
+        return None
+    common_root = Path(export_root) / "_CommonAnims" / bt
+    common_anim_dir = common_root / "AnimationClip"
+    if common_anim_dir.is_dir() and any(common_anim_dir.glob("*.anim")):
+        return common_anim_dir
+
+    bin_p = rust_bridge.find_rust_bin()
+    if bin_p is None:
+        return None
+
+    jp = Path(raw_jsonl) if raw_jsonl else hsr_idx.HSR_RAW_INDEX_PATH
+    needle = f"characters/avatar/00_common/animation/{bt}/"
+    blk_names: list[str] = []
+    seen_b: set[str] = set()
+    if jp.is_file():
+        try:
+            with jp.open("r", encoding="utf-8", errors="replace") as fh:
+                for ln in fh:
+                    low = ln.lower()
+                    if needle in low and '"type":"animationclip"' in low:
+                        rec = json.loads(ln)
+                        bn = str(rec.get("blk") or rec.get("block") or "")
+                        if bn and bn not in seen_b:
+                            seen_b.add(bn)
+                            blk_names.append(bn)
+        except Exception:
+            pass
+    blk_paths = _resolve_block_paths(game_root, blk_names)
+    if not blk_paths:
+        return None
+
+    common_root.mkdir(parents=True, exist_ok=True)
+    bl_file: Path | None = None
+    try:
+        args = [str(bin_p), "--game", "hsr", "export"]
+        if len(blk_paths) == 1:
+            args.append(str(blk_paths[0]))
+        else:
+            with tempfile.NamedTemporaryFile("w", suffix=".blklist", delete=False, encoding="utf-8") as bf:
+                for p in blk_paths:
+                    bf.write(f"{p}\n")
+                bl_file = Path(bf.name)
+            args.extend(["--blk-list", str(bl_file)])
+        args.extend([
+            "--out", str(common_root),
+            "--types", "AnimationClip",
+            "--group-assets", "bytype",
+            "--filter", f"Avatar_{bt.title()}_",
+        ])
+        _emit(log_cb, f"[HSR] Exporting shared {bt} body animations ({len(blk_paths)} block(s)) -> {common_root}")
+        proc = subprocess.run(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            **_base_cfg.subprocess_no_window_kwargs(),
+        )
+        for ln in (proc.stdout or "").splitlines():
+            if ln.strip():
+                _emit(log_cb, ln)
+        if common_anim_dir.is_dir() and any(common_anim_dir.glob("*.anim")):
+            return common_anim_dir
+        return None
+    finally:
+        if bl_file is not None:
+            bl_file.unlink(missing_ok=True)
+
+
+def _write_hsr_meta(dest: Path, entry: dict, body_type: str, common_anim_dir: Path | None) -> None:
+    meta = {
+        "key": entry.get("key"),
+        "display": entry.get("display"),
+        "body_type": body_type,
+        "common_anims_dir": str(common_anim_dir) if common_anim_dir is not None else "",
+    }
+    try:
+        (dest / "hsr_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def export_hsr_entry_glb(
@@ -326,6 +480,13 @@ def export_hsr_entry_glb(
             finally:
                 if sc_bl_file is not None:
                     sc_bl_file.unlink(missing_ok=True)
+        if include_animations:
+            body_type = detect_character_body_type(entry)
+            if body_type:
+                common_dir = ensure_hsr_common_anims(
+                    game_root, export_root, body_type, log_cb=log_cb, timeout=timeout,
+                )
+                _write_hsr_meta(dest, entry, body_type, common_dir)
         return 0, glb_path
     finally:
         if bl_file is not None:
@@ -391,7 +552,19 @@ def export_hsr_entry_animations_only(
                     _emit(log_cb, ln)
             anim_dir = dest / "AnimationClip"
             if proc.returncode == 0 and anim_dir.is_dir() and any(anim_dir.glob("*.anim")):
+                body_type = detect_character_body_type(entry)
+                if body_type:
+                    common_dir = ensure_hsr_common_anims(
+                        game_root, export_root, body_type, log_cb=log_cb, timeout=timeout,
+                    )
+                    _write_hsr_meta(dest, entry, body_type, common_dir)
                 return 0, anim_dir
+        body_type = detect_character_body_type(entry)
+        if body_type:
+            common_dir = ensure_hsr_common_anims(
+                game_root, export_root, body_type, log_cb=log_cb, timeout=timeout,
+            )
+            _write_hsr_meta(dest, entry, body_type, common_dir)
         return 0, dest
     finally:
         if bl_file is not None:

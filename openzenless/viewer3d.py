@@ -263,6 +263,103 @@ class UnityAnimClip:
     blendshape_curves: dict[str, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
 
 
+_ADV_ANI_SUFFIX_RE = re.compile(r"_adv_ani_(.+)$", re.I)
+_CORE_BODY_CURVE_KEYS: tuple[str, ...] = (
+    "Main/Root_M",
+    "Root_M",
+    "Spine1_M",
+    "Hip_L",
+    "Main/Root_M/Spine1_M",
+    *(
+        f"path_{zlib.crc32(p.encode('utf-8'))}"
+        for p in ("Main/Root_M", "Root_M", "Main/Root_M/Spine1_M", "Root_M/Spine1_M", "Main/Root_M/Hip_L", "Root_M/Hip_L")
+    ),
+)
+
+
+def merge_unity_anim_clips(base: UnityAnimClip, overlay: UnityAnimClip) -> UnityAnimClip:
+    """Layer a character physics/face overlay clip over an archetype core body animation clip."""
+    rot_curves = dict(base.rot_curves)
+    rot_curves.update(overlay.rot_curves)
+    pos_curves = dict(base.pos_curves)
+    pos_curves.update(overlay.pos_curves)
+    scale_curves = dict(base.scale_curves)
+    scale_curves.update(overlay.scale_curves)
+    blendshape_curves = dict(base.blendshape_curves)
+    blendshape_curves.update(overlay.blendshape_curves)
+    return UnityAnimClip(
+        name=overlay.name,
+        path=overlay.path,
+        duration=max(float(base.duration or 0.0), float(overlay.duration or 0.0)),
+        rot_curves=rot_curves,
+        pos_curves=pos_curves,
+        scale_curves=scale_curves,
+        blendshape_curves=blendshape_curves,
+    )
+
+
+def _has_core_body_curves(clip: UnityAnimClip) -> bool:
+    return any(k in clip.rot_curves for k in _CORE_BODY_CURVE_KEYS)
+
+
+def _load_hsr_meta(char_dir: Path) -> dict:
+    meta_path = char_dir / "hsr_meta.json"
+    if not meta_path.is_file():
+        return {}
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _resolve_hsr_common_anims_dir(char_dir: Path) -> tuple[str, Path | None]:
+    meta = _load_hsr_meta(char_dir)
+    body_type = str(meta.get("body_type") or "").strip().lower()
+    raw_dir = str(meta.get("common_anims_dir") or "").strip()
+    if raw_dir:
+        p = Path(raw_dir)
+        if p.is_dir():
+            return body_type, p
+    if body_type:
+        cand = char_dir.parent.parent / "_CommonAnims" / body_type / "AnimationClip"
+        if cand.is_dir():
+            return body_type, cand
+    return body_type, None
+
+
+def _find_hsr_common_body_clip(anim_path: Path) -> Path | None:
+    """Locate the matching shared HSR `00_common` body `.anim` for a split `Adv_Ani_*` overlay clip."""
+    m = _ADV_ANI_SUFFIX_RE.search(anim_path.stem)
+    if not m:
+        return None
+    suffix_low = m.group(1).lower()
+    char_dir = anim_path.parent.parent
+    body_type, common_dir = _resolve_hsr_common_anims_dir(char_dir)
+    search_dirs: list[Path] = []
+    if common_dir is not None:
+        search_dirs.append(common_dir)
+    else:
+        fallback_root = anim_path.parent.parent.parent.parent / "_CommonAnims"
+        if fallback_root.is_dir():
+            search_dirs.extend(
+                d for d in sorted(fallback_root.glob("*/AnimationClip")) if d.is_dir()
+            )
+    target_exact = f"avatar_{body_type}_adv_ani_{suffix_low}" if body_type else ""
+    target_suffix = f"_adv_ani_{suffix_low}"
+    for sdir in search_dirs:
+        try:
+            for cand in sorted(sdir.glob("*.anim")):
+                cl = cand.stem.lower()
+                if target_exact and cl == target_exact:
+                    return cand
+                if not target_exact and cl.endswith(target_suffix):
+                    return cand
+        except OSError:
+            continue
+    return None
+
+
 @dataclass
 class GLScene:
     source_path: Path
@@ -6777,6 +6874,33 @@ class NativeViewerWidget(QWidget):
             unique_anims.append(af)
         face_clips = [af for af in unique_anims if is_face_anim_clip(af)]
         body_clips = [af for af in unique_anims if not is_face_anim_clip(af)]
+        if self._game_id == "hsr":
+            body_clips = [
+                af for af in body_clips
+                if not af.stem.lower().endswith("_camera") and not af.stem.lower().startswith("recorded")
+            ]
+            body_type, common_dir = _resolve_hsr_common_anims_dir(model_path.parent)
+            if common_dir is not None:
+                have_adv_suffixes: set[str] = set()
+                for af in body_clips:
+                    m = _ADV_ANI_SUFFIX_RE.search(af.stem)
+                    if m:
+                        have_adv_suffixes.add(m.group(1).lower())
+                prefix = f"avatar_{body_type}_adv_ani_" if body_type else ""
+                for caf in sorted(common_dir.glob("*.anim")):
+                    cstem_low = caf.stem.lower()
+                    if cstem_low.endswith("_camera") or cstem_low.startswith("recorded"):
+                        continue
+                    if prefix and not cstem_low.startswith(prefix):
+                        continue
+                    cm = _ADV_ANI_SUFFIX_RE.search(caf.stem)
+                    if not cm:
+                        continue
+                    sfx = cm.group(1).lower()
+                    if sfx in have_adv_suffixes or is_face_anim_clip(caf):
+                        continue
+                    have_adv_suffixes.add(sfx)
+                    body_clips.append(caf)
         for af in body_clips:
             self.anim_combo.addItem(af.stem, str(af))
         if face_clips:
@@ -6789,7 +6913,7 @@ class NativeViewerWidget(QWidget):
             self.face_anim_combo.setEnabled(False)
         self.anim_combo.blockSignals(False)
         self.face_anim_combo.blockSignals(False)
-        self.anim_bar_widget.setVisible(len(unique_anims) > 0)
+        self.anim_bar_widget.setVisible(len(body_clips) > 0 or len(face_clips) > 0)
 
     def _open_anim_dialog(self):
         start_dir = str(self.viewport.scene.source_path.parent) if self.viewport.scene else str(self._get_primary_export_root())
@@ -6870,6 +6994,18 @@ class NativeViewerWidget(QWidget):
         except Exception as e:
             self.status_lbl.setText(f"Failed to load .anim {path.name}: {e}")
             return
+        body_layer_note = ""
+        if not _has_core_body_curves(clip):
+            common_path = _find_hsr_common_body_clip(path)
+            if common_path is not None and common_path.resolve() != path.resolve():
+                try:
+                    base_clip = load_unity_anim(common_path)
+                    clip = merge_unity_anim_clips(base_clip, clip)
+                    parts = common_path.stem.split("_")
+                    bt_label = parts[1] if len(parts) >= 2 else "common"
+                    body_layer_note = f" • + {bt_label} body"
+                except Exception:
+                    pass
         self.anim_bar_widget.setVisible(True)
         self._anim_clip = clip
         self.viewport.set_animation(clip)
@@ -6889,7 +7025,7 @@ class NativeViewerWidget(QWidget):
         fx_note = f" • {n_fx} FX" if n_fx else ""
         bs_note = f" • {len(clip.blendshape_curves)} morph" if clip.blendshape_curves else ""
         self.status_lbl.setText(
-            f"Playing {clip.name} ({clip.duration:.2f}s) • {len(clip.rot_curves)} rot / {len(clip.pos_curves)} pos curves • {bones_n} bones{bs_note}{fx_note}"
+            f"Playing {clip.name} ({clip.duration:.2f}s) • {len(clip.rot_curves)} rot / {len(clip.pos_curves)} pos curves • {bones_n} bones{body_layer_note}{bs_note}{fx_note}"
         )
 
     def _stop_animation(self):

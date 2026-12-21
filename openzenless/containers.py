@@ -185,7 +185,10 @@ def scan_blk_json(blk_path: Path, out_dir: Path | None = None, types: list[str] 
             "Texture2D", "Material", "Shader", "Mesh",
             "GameObject", "TextAsset", "MonoBehaviour", "Sprite", "AudioClip",
         ]
-        rust_ok, rust_log = rust_bridge.scan_blk_json_fast(blk_path, target_dir, types=use_types, game=game)
+        if game and game.lower() != "zzz":
+            rust_ok, rust_log = rust_bridge.scan_blk_json_fast(blk_path, target_dir, types=use_types, game=game)
+        else:
+            rust_ok, rust_log = rust_bridge.scan_blk_json_fast(blk_path, target_dir, types=use_types)
         if rust_ok:
             log_text = rust_log
             existing = list(target_dir.rglob("*.json"))
