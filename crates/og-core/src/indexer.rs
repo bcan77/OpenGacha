@@ -20,7 +20,7 @@ use crate::unity::{
 };
 use crate::{OgError, Result};
 
-const BUNDLE_EXTENSIONS: [&str; 5] = ["blk", "asb", "unity3d", "bundle", "ab"];
+const BUNDLE_EXTENSIONS: [&str; 6] = ["blk", "block", "asb", "unity3d", "bundle", "ab"];
 
 /// Indexed Unity asset record discovered inside a bundle container.
 #[derive(Debug, Clone, Serialize)]

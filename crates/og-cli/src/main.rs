@@ -63,6 +63,7 @@ COMMANDS:
     bundle-unpack, blk-unpack <file> --out <dir> [--text-assets-only]
         Decrypt and unpack raw CAB files or TextAssets from a bundle file.
     dump-index [<blk_or_dir>...] [--blk-list <file>] [--base-dir <dir>] --out <file.jsonl>
+    build-asset-map <game_root> --out <map.json> [--max-blocks <N>] [--chunk-size <N>]
         Pure-Rust parallel Rayon drop-in replacement for AnimeStudio AS_DUMP_OZ_INDEX JSONL dumping.
     export <blk_or_dir>... --out <dir> [OPTIONS]
         Drop-in pure-Rust AnimeStudio.CLI replacement (no Wine / .NET).
@@ -1839,18 +1840,35 @@ fn cmd_export(args: &[String]) -> Result<()> {
                     let tos = anim_tos
                         .as_ref()
                         .expect("anim_tos built when class 74 active");
-                    UnityAnimationClip::parse_in_cab(
+                    match UnityAnimationClip::parse_in_cab(
                         &cab.sf,
                         &cab.raw,
                         obj,
                         Some(&ws),
                         Some(job.cab_idx),
                         tos,
-                    )
-                    .ok()
-                    .filter(|clip| clip.has_curves() || clip.duration > 0.0)
-                    .and_then(|clip| fs::write(&job.dest, export_anim_yaml(&clip)).ok())
-                    .is_some()
+                    ) {
+                        Ok(clip) if clip.has_curves() || clip.duration > 0.0 => {
+                            fs::write(&job.dest, export_anim_yaml(&clip)).is_ok()
+                        }
+                        Ok(clip) => {
+                            if std::env::var_os("OG_DEBUG_ANIM").is_some() {
+                                eprintln!(
+                                    "[anim-debug] '{}' empty clip (dur={}, rot={}, pos={}, scl={}, flt={})",
+                                    clip.name, clip.duration, clip.rotation_curves.len(),
+                                    clip.position_curves.len(), clip.scale_curves.len(), clip.float_curves.len()
+                                );
+                            }
+                            false
+                        }
+                        Err(e) => {
+                            if std::env::var_os("OG_DEBUG_ANIM").is_some() {
+                                let oname = cab.sf.read_object_name(&cab.raw, obj).unwrap_or_default();
+                                eprintln!("[anim-debug] '{}' parse err: {e}", oname);
+                            }
+                            false
+                        }
+                    }
                 }
                 128 => UnityFont::parse(&cab.sf, &cab.raw, obj)
                     .ok()
@@ -2024,7 +2042,9 @@ fn cmd_games(args: &[String]) -> Result<()> {
     let caps = vec![
         "UnityFS",
         "mhy0/mhy1",
+        "ENCR/mr0k (HSR)",
         "Native OZ Indexer (dump-index)",
+        "Native HSR Asset Map (build-asset-map)",
         "ACL v2 Animation",
         "WEM->WAV Audio",
         "GLB/OBJ/Scene Export",
@@ -2226,6 +2246,50 @@ fn extract_global_game_flag(args: &[String]) -> Result<(GameProfile, Vec<String>
     Ok((profile, filtered))
 }
 
+fn cmd_build_asset_map(args: &[String], _profile: GameProfile) -> Result<()> {
+    let mut game_root: Option<PathBuf> = None;
+    let mut out_json: Option<PathBuf> = None;
+    let mut max_blocks: usize = 0;
+    let mut chunk_size: usize = 128;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => out_json = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            "--max-blocks" => {
+                max_blocks = require_arg(args, &mut i, "--max-blocks")?
+                    .parse::<usize>()
+                    .map_err(|e| OzError::InvalidFormat(format!("Invalid --max-blocks: {e}")))?;
+            }
+            "--chunk-size" => {
+                chunk_size = require_arg(args, &mut i, "--chunk-size")?
+                    .parse::<usize>()
+                    .map_err(|e| OzError::InvalidFormat(format!("Invalid --chunk-size: {e}")))?;
+            }
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => game_root = Some(PathBuf::from(pos)),
+        }
+        i += 1;
+    }
+    let root = game_root
+        .ok_or_else(|| OzError::InvalidFormat("build-asset-map requires <game_root>".into()))?;
+    let out_p = out_json
+        .ok_or_else(|| OzError::InvalidFormat("build-asset-map requires --out <map.json>".into()))?;
+    let doc = og_core::games::hsr::map::build_hsr_asset_map(&root, &out_p, max_blocks, chunk_size)?;
+    println!(
+        "Built HSR asset map: blocks={} failed={} cabs={} assets={} entries={} elapsed_s={:.2} -> {}",
+        doc.blocks_indexed,
+        doc.failed_blocks,
+        doc.total_cabs,
+        doc.total_assets,
+        doc.entries.len(),
+        doc.elapsed_s,
+        out_p.display()
+    );
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<()> {
     let (profile, clean_args) = extract_global_game_flag(args)?;
     let Some(cmd) = clean_args.first().map(String::as_str) else {
@@ -2247,6 +2311,7 @@ fn run(args: &[String]) -> Result<()> {
         "blk-list" | "bundle-list" => cmd_blk_list(rest, profile),
         "blk-unpack" | "bundle-unpack" => cmd_blk_unpack(rest, profile),
         "dump-index" => cmd_dump_index(rest, profile),
+        "build-asset-map" => cmd_build_asset_map(rest, profile),
         "export" => cmd_export(rest),
         "extract-lights" => cmd_extract_lights(rest),
         "scan-blks" => cmd_scan_blks(rest, profile),

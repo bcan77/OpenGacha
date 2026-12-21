@@ -3,6 +3,8 @@
 //! Uses standard UnityFS / `.asb` / `.block` containers and Wwise `.pck`/`.bnk` audio,
 //! reusing `og-core`'s bundle, mesh, texture, animation, and audio decoders directly.
 
+pub mod map;
+
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -20,6 +22,8 @@ pub enum HsrAssetCategory {
     Stage,
     Ui,
     Prop,
+    Effect,
+    Story,
     Unknown,
 }
 
@@ -63,30 +67,56 @@ pub fn discover_hsr_layout(game_root: &Path) -> HsrDataLayout {
     }
 }
 
-/// Classify a Honkai: Star Rail prefab or asset name into a UI category.
+/// Classify a Honkai: Star Rail prefab or asset path into a UI category.
 pub fn classify_hsr_asset_name(name: &str) -> HsrAssetCategory {
-    let n = name.trim().to_ascii_lowercase();
+    let n = name.trim().to_ascii_lowercase().replace('\\', "/");
     if n.is_empty() {
         return HsrAssetCategory::Unknown;
     }
-    if n.starts_with("avatar_") || n.contains("/avatar/") || n.starts_with("char_") {
+    if n.contains("/spriteoutput/")
+        || n.contains("/ui/")
+        || n.starts_with("ui_")
+        || n.starts_with("sprite_")
+    {
+        HsrAssetCategory::Ui
+    } else if n.contains("/effects/") || n.starts_with("eff_") {
+        HsrAssetCategory::Effect
+    } else if n.contains("/story/") || n.starts_with("story_") {
+        HsrAssetCategory::Story
+    } else if n.contains("/characters/interactiveprop/")
+        || n.contains("/props/")
+        || n.contains("/prop/")
+        || n.starts_with("prop_")
+    {
+        HsrAssetCategory::Prop
+    } else if n.contains("/characters/avatar/")
+        || n.contains("/avatar/")
+        || n.starts_with("avatar_")
+        || n.starts_with("char_")
+    {
         HsrAssetCategory::Character
-    } else if n.starts_with("monster_") || n.contains("/monster/") || n.starts_with("boss_") {
+    } else if n.contains("/characters/monster/")
+        || n.contains("/monster/")
+        || n.starts_with("monster_")
+        || n.starts_with("boss_")
+    {
         HsrAssetCategory::Monster
-    } else if n.starts_with("npc_") || n.contains("/npc/") {
+    } else if n.contains("/characters/npc/") || n.contains("/npc/") || n.starts_with("npc_") {
         HsrAssetCategory::Npc
-    } else if n.starts_with("weapon_") || n.contains("/weapon/") || n.starts_with("lightcone_") {
+    } else if n.contains("/characters/weapon/")
+        || n.contains("/weapon/")
+        || n.starts_with("weapon_")
+        || n.starts_with("lightcone_")
+    {
         HsrAssetCategory::Weapon
-    } else if n.starts_with("stage_")
-        || n.starts_with("chap")
+    } else if n.contains("/stages/")
         || n.contains("/scenes/")
         || n.contains("/stage/")
+        || n.contains("/level/")
+        || n.starts_with("stage_")
+        || n.starts_with("chap")
     {
         HsrAssetCategory::Stage
-    } else if n.starts_with("ui_") || n.starts_with("sprite_") || n.contains("/ui/") {
-        HsrAssetCategory::Ui
-    } else if n.starts_with("prop_") || n.contains("/prop/") {
-        HsrAssetCategory::Prop
     } else {
         HsrAssetCategory::Unknown
     }

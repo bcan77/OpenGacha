@@ -612,8 +612,10 @@ fn read_tail(
     let _keep_orig_pos_y = read_strict_bool()?;
     let _keep_orig_pos_xz = read_strict_bool()?;
     let _height_from_feet = read_strict_bool()?;
-    // ZZZ custom boolean before final 4-byte alignment
-    let _reduced_delta_value = read_strict_bool()?;
+    // ZZZ (Unity 2020+) custom boolean before final 4-byte alignment
+    if ver[0] >= 2020 {
+        let _reduced_delta_value = read_strict_bool()?;
+    }
     r.align4();
 
     Ok((index_array, loop_time))
@@ -894,12 +896,7 @@ fn split_zzz_acl_clip(clip_data: &[u8]) -> Result<(&[u8], &[u8])> {
     }
     let transform_data = &clip_data[..transform_size];
     let scalar_offset = (transform_size + 15) & !15;
-    if scalar_offset > clip_data.len() {
-        return Err(OzError::InvalidFormat(
-            "ZZZ ACL scalar offset exceeds buffer".into(),
-        ));
-    }
-    if scalar_offset == clip_data.len() {
+    if scalar_offset >= clip_data.len() {
         return Ok((transform_data, &[]));
     }
     if clip_data.len() - scalar_offset < 4 {
@@ -1102,6 +1099,7 @@ impl UnityAnimationClip {
         let mut acl_clip_data = Vec::new();
         let mut acl_curve_count = 0u32;
         let mut acl_db_data = Vec::new();
+        let mut has_sr_acl_clip = false;
 
         if ver[0] >= 4 {
             let _muscle_clip_size = r.read_u32()?;
@@ -1128,25 +1126,60 @@ impl UnityAnimationClip {
             let _dense_begin_time = r.read_f32()?;
             dense_samples = r.read_f32_array()?;
 
-            if ver_ge(ver, 4, 3) {
-                const_data = r.read_f32_array()?;
+            if ver[0] >= 2020 {
+                if ver_ge(ver, 4, 3) {
+                    const_data = r.read_f32_array()?;
+                }
+                // ZZZACLClip (ZZZ / Unity 2020+)
+                let acl_byte_count = r.read_i32()?;
+                if acl_byte_count < 0 || (acl_byte_count as usize) > r.remaining() {
+                    return Err(OzError::InvalidFormat(format!(
+                        "Invalid ZZZACLClip byteCount ({acl_byte_count}) at {}",
+                        r.pos
+                    )));
+                }
+                if acl_byte_count > 0 {
+                    acl_clip_data = r.read_bytes(acl_byte_count as usize)?.to_vec();
+                }
+                r.align4();
+                acl_curve_count = r.read_u32()?;
+                acl_db_data = r.read_u8_array()?;
+                // Note: NO align4() after m_databaseData in ZZZACLClip.
+            } else {
+                // HSR (Unity 2019.4) places ACLClip (u32[] with 0xAC10_AC10 magic at +8)
+                // BEFORE m_ConstantClip:
+                //   u32 acl_u32_count; u8[acl_u32_count * 4] acl_data;
+                //   u32 acl_curve_count; u32 acl_const_curve_count;
+                //   f32[] m_ConstantClip;
+                // Vanilla Unity 2019.4 (no ACL) starts directly with m_ConstantClip.
+                let save = r.pos;
+                let has_sr_acl = if r.remaining() >= 16 {
+                    let peek = r.read_bytes(16)?;
+                    let n_u32 = u32::from_le_bytes(peek[0..4].try_into().unwrap());
+                    let magic_ok = &peek[12..16] == b"\x10\xac\x10\xac";
+                    r.pos = save;
+                    n_u32 >= 8
+                        && (n_u32 as usize).saturating_mul(4) <= r.remaining() - 4
+                        && magic_ok
+                } else {
+                    false
+                };
+                if has_sr_acl {
+                    let n_u32 = r.read_i32()? as usize;
+                    acl_clip_data = r.read_bytes(n_u32 * 4)?.to_vec();
+                    acl_curve_count = r.read_u32()?;
+                    let _acl_const_count = r.read_u32()?;
+                    if ver_ge(ver, 4, 3) {
+                        const_data = r.read_f32_array()?;
+                    }
+                    has_sr_acl_clip = true;
+                } else {
+                    r.pos = save;
+                    if ver_ge(ver, 4, 3) {
+                        const_data = r.read_f32_array()?;
+                    }
+                }
             }
-
-            // ZZZACLClip
-            let acl_byte_count = r.read_i32()?;
-            if acl_byte_count < 0 || (acl_byte_count as usize) > r.remaining() {
-                return Err(OzError::InvalidFormat(format!(
-                    "Invalid ZZZACLClip byteCount ({acl_byte_count}) at {}",
-                    r.pos
-                )));
-            }
-            if acl_byte_count > 0 {
-                acl_clip_data = r.read_bytes(acl_byte_count as usize)?.to_vec();
-            }
-            r.align4();
-            acl_curve_count = r.read_u32()?;
-            acl_db_data = r.read_u8_array()?;
-            // Note: NO align4() after m_databaseData in ZZZACLClip.
 
             if !ver_ge(ver, 2018, 3) {
                 let n_vals = r.read_i32()?;
@@ -1180,6 +1213,14 @@ impl UnityAnimationClip {
                     let (_, lt) = read_tail(&mut r, ver, true)?;
                     clip.loop_time = lt;
                 }
+            }
+            if has_sr_acl_clip && r.remaining() >= 16 {
+                // HSR 2019.4 ACLClipMuscleConstant 16-byte trailer before m_ClipBindingConstant
+                // (3 zero words + clip duration f32).
+                let _sr_pad0 = r.read_u32()?;
+                let _sr_pad1 = r.read_u32()?;
+                let _sr_pad2 = r.read_u32()?;
+                let _sr_dur = r.read_f32()?;
             }
         }
 

@@ -1265,8 +1265,10 @@ fn read_renderer_base(
         if ver[0] > 2019 || (ver[0] == 2019 && ver[1] >= 3) {
             let _ray_tracing_mode = r.read_u8()?;
         }
-        // ZZZ always serializes m_RayTraceProcedural
-        let _ray_trace_procedural = r.read_u8()?;
+        // ZZZ (Unity 2020+) always serializes m_RayTraceProcedural
+        if ver[0] >= 2020 {
+            let _ray_trace_procedural = r.read_u8()?;
+        }
         if ver[0] > 2023 || (ver[0] == 2023 && ver[1] >= 2) {
             let _ = r.read_u8()?;
             let _ = r.read_u8()?;
@@ -1342,11 +1344,14 @@ fn read_renderer_base(
         let _sorting_layer2 = r.read_i16()?;
         let _sorting_order = r.read_i16()?;
         r.align4();
-        // ZZZ flags
+        // ZZZ flags (4 bytes) / HSR 2019.4 extra renderer trailer (8 bytes)
         let _need_hiz_culling = r.read_bool()?;
         let _high_shading_rate = r.read_bool()?;
         let _ray_tracing_layer_mask = r.read_bool()?;
         r.align4();
+        if ver[0] < 2020 {
+            let _hsr_extra = r.read_u32()?;
+        }
         if sf.type_hash_matches(obj, &["BFA28DBFE9993C2ABE21B3408666CFD3"]) {
             let _culling_distance = r.read_f32()?;
         }
@@ -1422,8 +1427,10 @@ impl UnitySkinnedMeshRenderer {
             bones.push(r.read_pptr(sf.version)?);
         }
 
-        // ZZZ field before blend shape weights
-        let _sorting_fudge = r.read_f32()?;
+        // ZZZ (Unity 2020+) field before blend shape weights
+        if sf.version_tuple[0] >= 2020 {
+            let _sorting_fudge = r.read_f32()?;
+        }
         let blend_shape_weights =
             if sf.version_tuple[0] > 4 || (sf.version_tuple[0] == 4 && sf.version_tuple[1] >= 3) {
                 r.read_f32_array()?

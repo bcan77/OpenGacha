@@ -244,8 +244,11 @@ pub fn parse_unityfs_bundle(raw: &[u8]) -> Result<BundleContainer> {
     })
 }
 
-/// Decode either a standard `UnityFS` bundle or HoYoverse `mhy0`/`mhy1` `.blk` container.
+/// Decode either a standard `UnityFS` bundle, HoYoverse `ENCR` `.block`, or `mhy0`/`mhy1` `.blk` container.
 pub fn parse_any_bundle(raw: &[u8], _profile: GameProfile) -> Result<Vec<BundleContainer>> {
+    if raw.starts_with(b"ENCR\0") {
+        return crate::encr::parse_encr_bundles(raw);
+    }
     if raw.starts_with(b"UnityFS\0") {
         return Ok(vec![parse_unityfs_bundle(raw)?]);
     }

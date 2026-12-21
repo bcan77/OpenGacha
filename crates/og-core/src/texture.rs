@@ -88,9 +88,12 @@ impl UnityTexture2D {
         if ver[0] > 2018 || (ver[0] == 2018 && ver[1] >= 2) {
             let _streaming_mipmaps_priority = r.read_i32()?;
         }
-        // ZZZ serializes m_IsCompressed before m_ImageCount
-        let _is_compressed = r.read_bool()?;
-        r.align4();
+        // ZZZ (Unity 2022+) serializes m_IsCompressed before m_ImageCount;
+        // standard Unity / HSR (2019.4) goes straight to m_ImageCount.
+        if ver[0] >= 2020 {
+            let _is_compressed = r.read_bool()?;
+            r.align4();
+        }
 
         let _image_count = r.read_i32()?;
         let _texture_dimension = r.read_i32()?;
@@ -125,10 +128,24 @@ impl UnityTexture2D {
         let mut image_data = Vec::new();
         let mut stream_data = StreamingInfo::default();
         if image_data_size == 0 && (ver[0] > 5 || (ver[0] == 5 && ver[1] >= 3)) {
-            if r.remaining() >= 16 {
-                // ZZZ m_ExternalMipRelativeIndex (u32) + StreamingInfo
-                let _ext_mip_rel_idx = r.read_u32()?;
-                stream_data = r.read_streaming_info(ver)?;
+            if r.remaining() >= 12 {
+                let save_pos = r.pos;
+                // Standard Unity / HSR: StreamingInfo directly.
+                // ZZZ: u32 m_ExternalMipRelativeIndex before StreamingInfo.
+                let direct = r.read_streaming_info(ver).ok();
+                let direct_ok = direct.as_ref().is_some_and(|si| {
+                    !si.path.is_empty()
+                        && (si.path.starts_with("archive:/") || si.path.ends_with(".resS"))
+                });
+                if direct_ok {
+                    stream_data = direct.unwrap();
+                } else {
+                    r.pos = save_pos;
+                    if r.remaining() >= 16 {
+                        let _ext_mip_rel_idx = r.read_u32()?;
+                        stream_data = r.read_streaming_info(ver)?;
+                    }
+                }
             }
         } else if image_data_size > 0 && (image_data_size as usize) <= r.remaining() {
             image_data = r.read_bytes(image_data_size as usize)?.to_vec();

@@ -4,6 +4,7 @@ pub mod anim;
 pub mod audio_decode;
 pub mod bundle;
 pub mod containers;
+pub mod encr;
 pub mod game;
 pub mod games;
 pub mod hash;

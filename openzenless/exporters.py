@@ -1239,6 +1239,7 @@ def _export_oz_entry_rust(
             try:
                 _blender_convert_chunk(
                     blender, dest, matched_name, [], [], out_glb, {},
+                    allow_fuzzy_fallback=False,
                     log_cb=log_cb, blender_toon_shader=True, glb_in=out_glb,
                 )
             except Exception as exc:
