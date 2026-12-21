@@ -491,14 +491,14 @@ dependencies = [
 
 [[package]]
 name = "og-acl"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "og-cli"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "og-core",
  "rayon",
@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "og-core"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "aes",
  "flate2",

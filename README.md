@@ -15,7 +15,7 @@
 
   <p>
     <a href="https://github.com/bcan77/OpenGacha/releases">
-      <img src="https://img.shields.io/badge/Version-v2.3.0-F5D800?style=for-the-badge&labelColor=0B0C0F" alt="Version v2.3.0" />
+      <img src="https://img.shields.io/badge/Version-v2.3.1-F5D800?style=for-the-badge&labelColor=0B0C0F" alt="Version v2.3.1" />
     </a>
     <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows-111318?style=for-the-badge" alt="Platforms Linux and Windows" />
     <img src="https://img.shields.io/badge/Rust%20Engine-Native%20%C2%B7%20Zero--.NET-DEA584?style=for-the-badge&logo=rust&logoColor=white" alt="Native Rust Engine" />
@@ -35,7 +35,7 @@
     <a href="#zenless-zone-zero-studio">ZZZ Studio</a> •
     <a href="#quick-start--cli">Quick Start</a> •
     <a href="#updates--diagnostics">Updates &amp; Diagnostics</a> •
-    <a href="PATCH_NOTES_v2.3.0.md">Patch Notes</a>
+    <a href="PATCH_NOTES_v2.3.1.md">Patch Notes</a>
   </p>
 </div>
 
@@ -275,8 +275,8 @@ Powered by the **OZ v5 Index Snapshot** (`assets/prebuilt_index.zip`) and `openg
 python3 opengacha.py
 
 # Or grab a release AppImage
-chmod +x OpenGacha-2.3.0-x86_64.AppImage
-./OpenGacha-2.3.0-x86_64.AppImage
+chmod +x OpenGacha-2.3.1-x86_64.AppImage
+./OpenGacha-2.3.1-x86_64.AppImage
 ```
 
 **Windows**
@@ -285,7 +285,7 @@ chmod +x OpenGacha-2.3.0-x86_64.AppImage
 run.bat
 ```
 
-Or download `OpenGacha-2.3.0-x86_64.exe` from [Releases](https://github.com/bcan77/OpenGacha/releases).
+Or download `OpenGacha-2.3.1-x86_64.exe` from [Releases](https://github.com/bcan77/OpenGacha/releases).
 
 ### CLI
 
@@ -316,8 +316,8 @@ cargo build --release
 cargo build --release --target x86_64-pc-windows-gnu
 
 # Packaging
-./packaging/build_appimage.sh 2.3.0
-./packaging/build_windows_exe.sh 2.3.0
+./packaging/build_appimage.sh 2.3.1
+./packaging/build_windows_exe.sh 2.3.1
 ```
 
 ---
@@ -329,7 +329,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 - **Opt-In Telemetry** — disabled until explicitly chosen; `DO_NOT_TRACK=1` disables everything unconditionally.
 - **Legacy Compatibility** — `openzenless.py` and `~/.config/openzenless` / `%LOCALAPPDATA%\OpenZenless` directories remain supported automatically.
 
-See [PATCH_NOTES_v2.3.0.md](PATCH_NOTES_v2.3.0.md), [PATCH_NOTES_v2.2.1.md](PATCH_NOTES_v2.2.1.md), [PATCH_NOTES_v2.2.0.md](PATCH_NOTES_v2.2.0.md), and [PATCH_NOTES_v2.1.0.md](PATCH_NOTES_v2.1.0.md) for the full changelogs.
+See [PATCH_NOTES_v2.3.1.md](PATCH_NOTES_v2.3.1.md), [PATCH_NOTES_v2.3.0.md](PATCH_NOTES_v2.3.0.md), [PATCH_NOTES_v2.2.1.md](PATCH_NOTES_v2.2.1.md), [PATCH_NOTES_v2.2.0.md](PATCH_NOTES_v2.2.0.md), and [PATCH_NOTES_v2.1.0.md](PATCH_NOTES_v2.1.0.md) for the full changelogs.
 
 ---
 

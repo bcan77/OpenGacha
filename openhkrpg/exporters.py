@@ -54,7 +54,10 @@ def is_entry_exported(export_root: Path, entry: dict) -> bool:
 
 
 def find_prefab_filter_for_entry(entry: dict, raw_jsonl: Path | None = None) -> str:
-    """Locate the best root prefab GameObject name (e.g. `Art_Acheron_00`) for an HSR entry."""
+    """Locate the best root prefab/zone filter (e.g. `Art_Acheron_00` or `n101`) for an HSR entry."""
+    explicit = str(entry.get("filter") or "").strip()
+    if explicit:
+        return explicit
     key = str(entry.get("key") or "").lower().replace("\\", "/")
     if not key:
         return ""
@@ -323,6 +326,9 @@ def export_hsr_entry_glb(
     if not blk_paths:
         _emit(log_cb, f"[ERROR] No .block files found under {game_root} for {entry.get('display')}")
         return 1, None
+    is_stage = str(entry.get("category") or "") == "Stages"
+    if is_stage:
+        include_animations = False
     emo_blks = _resolve_emotion_block_paths(game_root, entry) if include_animations else []
     sc_blk_paths = list(dict.fromkeys([*blk_paths, *emo_blks]))
 

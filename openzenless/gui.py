@@ -6401,6 +6401,8 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                     ]
                 elif kf == "issues":
                     ch_list = [c for c in ch_list if c.get("issues") or any(sc.get("issues") for sc in c.get("children", ()))]
+                elif kf == "curated":
+                    ch_list = [c for c in ch_list if bool(c.get("curated", True))]
                 elif kf == "exported":
                     ch_list = [c for c in ch_list if self._tree_row_has_exported(c)]
                 elif kf == "limited_model":
@@ -6413,7 +6415,8 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                 elif kf == "tex_all":
                     ch_list = [c for c in ch_list if c.get("kind_key") in ("tex_clean", "tex_noise")]
                 elif parent_r.get("is_folder") and not parent_r.get("is_group_container") and kf not in (None, "all", "gear", "curated2d", "tex_all"):
-                    ch_list = [c for c in ch_list if c.get("kind_key") == kf]
+                    if parent_r.get("kind_key") != kf:
+                        ch_list = [c for c in ch_list if c.get("kind_key") == kf or kf in (c.get("sub_kinds") or ())]
                 if fav_only:
                     ch_list = [c for c in ch_list if _row_tree_has_fav(c)]
                 auto_expand = (

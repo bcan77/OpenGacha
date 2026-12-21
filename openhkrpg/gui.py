@@ -501,6 +501,9 @@ def make_hsr_backend(initial_root: Path | None = None) -> StudioGameBackend:
 
     def _get_category_entries() -> list[tuple[str | None, str]]:
         bc = state["by_cat"]
+        stage_ents = bc.get("stages", ())
+        stage_curated = sum(1 for e in stage_ents if e.get("curated", True))
+        stage_count = stage_curated if stage_curated > 0 else len(stage_ents)
         return [
             (None, "3D MODELS"),
             ("characters", f"Characters ({len(bc.get('characters', ()))})"),
@@ -508,7 +511,7 @@ def make_hsr_backend(initial_root: Path | None = None) -> StudioGameBackend:
             ("npcs", f"NPCs ({len(bc.get('npcs', ()))})"),
             ("props", f"Props & World Objects ({len(bc.get('props', ()))})"),
             (None, "WORLDS & EFFECTS"),
-            ("stages", f"Stages & Maps ({len(bc.get('stages', ()))})"),
+            ("stages", f"Stages & Maps ({stage_count})"),
             ("effects", f"VFX & Effects ({len(bc.get('effects', ()))})"),
             ("story", f"Story & Cutscenes ({len(bc.get('story', ()))})"),
             (None, "2D & AUDIO"),
@@ -521,8 +524,72 @@ def make_hsr_backend(initial_root: Path | None = None) -> StudioGameBackend:
     def _load_category_items(cat_key: str) -> tuple[list[dict], list[tuple[str, str]]]:
         ents = state["by_cat"].get(cat_key, ())
         roots = [_export_dir()]
+        if cat_key == "stages":
+            worlds: dict[str, dict] = {}
+            for e in ents:
+                wid = str(e.get("world_id") or "other")
+                wlabel = str(e.get("world_label") or hsr_idx.HSR_WORLD_INFO.get(wid, ("Other Stages", "", 99))[0])
+                worder = int(e.get("world_order", hsr_idx.HSR_WORLD_INFO.get(wid, ("", "", 99))[2]))
+                bucket = worlds.get(wid)
+                if bucket is None:
+                    bucket = {"id": wid, "label": wlabel, "order": worder, "children": []}
+                    worlds[wid] = bucket
+                row = _entry_to_row(e, "stages", roots)
+                kind_key = str(e.get("map_kind") or "zone")
+                zone_id = str(e.get("zone_id") or "")
+                n_meshes = int((e.get("types") or {}).get("Mesh") or 0)
+                blocks = list(e.get("blocks") or ())
+                row["is_folder"] = False
+                row["kind_key"] = kind_key
+                row["curated"] = bool(e.get("curated", True))
+                row["sub_kinds"] = {kind_key, f"world:{wid}"}
+                row["status"] = (
+                    f"{hsr_idx.HSR_STAGE_KIND_LABELS.get(kind_key, 'Zone')} • {len(blocks)} blk • {n_meshes:,} mesh"
+                    + (" • Exported" if row["exported"] else "")
+                )
+                row["search_extra"] = f"{row['name']} {wlabel} {zone_id} {kind_key} {row['key']}".lower()
+                bucket["children"].append(row)
+
+            folder_rows: list[dict] = []
+            world_filters: list[tuple[str, str]] = []
+            for wid, bkt in sorted(worlds.items(), key=lambda kv: (kv[1]["order"], kv[1]["label"].lower())):
+                ch_rows = bkt["children"]
+                cur_n = sum(1 for c in ch_rows if c.get("curated", True))
+                tot_mesh = sum(int(((c.get("entry") or {}).get("types") or {}).get("Mesh") or 0) for c in ch_rows)
+                shown_n = cur_n if cur_n > 0 else len(ch_rows)
+                sub_kinds = {f"world:{wid}"} | {str(c.get("kind_key") or "zone") for c in ch_rows}
+                folder_rows.append({
+                    "cat": "stages",
+                    "is_folder": True,
+                    "id": f"world:{wid}",
+                    "name": bkt["label"],
+                    "status": f"{shown_n} maps • {tot_mesh:,} meshes",
+                    "blocks": [],
+                    "children": ch_rows,
+                    "kind_key": f"world:{wid}",
+                    "curated": any(c.get("curated", True) for c in ch_rows),
+                    "sub_kinds": sub_kinds,
+                    "exported": any(c.get("exported") for c in ch_rows),
+                    "search_extra": f"{bkt['label']} {wid}".lower(),
+                })
+                if bkt["order"] < 90:
+                    world_filters.append((bkt["label"], f"world:{wid}"))
+
+            filters: list[tuple[str, str]] = [
+                ("Curated Maps (default)", "curated"),
+                ("Hubs & Cities", "hub"),
+                ("Exploration Zones", "zone"),
+                ("Landmarks & Interiors", "landmark"),
+                ("Boss & Combat Arenas", "combat"),
+                *world_filters,
+                ("Shared Architecture Kits", "kit"),
+                ("✓ Exported Only", "exported"),
+                ("All Stages & Maps", "all"),
+            ]
+            return folder_rows, filters
+
         rows = [_entry_to_row(e, cat_key, roots) for e in ents]
-        filters: list[tuple[str, str]] = [("All Items", "all"), ("✓ Exported Only", "exported")]
+        filters = [("All Items", "all"), ("✓ Exported Only", "exported")]
         if cat_key in ("characters", "monsters", "npcs"):
             filters.append(("Has Animations", "animated"))
         return rows, filters
@@ -564,6 +631,40 @@ def make_hsr_backend(initial_root: Path | None = None) -> StudioGameBackend:
     def _describe_selected_item(row: dict, _win) -> dict:
         import html as _html
 
+        if row.get("is_folder"):
+            ch_rows = list(row.get("children") or ())
+            cur_n = sum(1 for c in ch_rows if c.get("curated", True))
+            exp_n = sum(1 for c in ch_rows if c.get("exported"))
+            tot_mesh = sum(int(((c.get("entry") or {}).get("types") or {}).get("Mesh") or 0) for c in ch_rows)
+            wname = str(row.get("name") or "World")
+            body_html = (
+                "<div style='color:#c9c9d2;font-size:12px;'>"
+                f"<p style='margin:0 0 6px 0;'>Expand <b>{_html.escape(wname)}</b> on the left to browse hubs, exploration zones, landmarks, and boss arenas.</p>"
+                "<p style='margin:0;color:#8f8f99;'>Shared architecture kits are hidden under <i>Curated Maps (default)</i> and can be toggled in the filter dropdown.</p>"
+                "</div>"
+            )
+            return {
+                "title": wname,
+                "subtitle": f"WORLD FOLDER  •  {len(ch_rows)} maps",
+                "badges": [
+                    ("STAGES", "#1c1c20", _CAT_ACCENTS.get("stages", "#22c55e")),
+                    (f"{len(ch_rows)} MAPS", "#141c2b", "#38bdf8"),
+                ],
+                "stats": [
+                    ("Maps", f"{len(ch_rows)}"),
+                    ("Curated", f"{cur_n}"),
+                    ("Total Meshes", f"{tot_mesh:,}"),
+                    ("Exported", f"{exp_n}"),
+                ],
+                "html": body_html,
+                "can_export": False,
+                "can_3d": False,
+                "can_secondary": False,
+                "can_inspect": False,
+                "show_shaders": False,
+                "show_bnk": False,
+            }
+
         e = row.get("entry") or {}
         ck = str(row.get("cat") or "other")
         blocks = list(e.get("blocks") or [])
@@ -572,19 +673,38 @@ def make_hsr_backend(initial_root: Path | None = None) -> StudioGameBackend:
         is_exp = bool(row.get("exported"))
         can_3d = ck in _3D_CATS and int(types.get("Mesh") or 0) > 0
         can_anim = ck in ("characters", "monsters", "npcs") and len(blocks) > 0
-        badges = [(ck.upper(), "#1c1c20", _CAT_ACCENTS.get(ck, "#8f8f99"))]
-        if is_exp:
-            badges.append(("EXPORTED", "#0f2419", "#86efac"))
-        if int(types.get("Mesh") or 0) > 0:
-            badges.append((f"{types['Mesh']} MESH", "#141c2b", "#38bdf8"))
-        if int(types.get("AnimationClip") or 0) > 0:
-            badges.append((f"{types['AnimationClip']} ANIM", "#231b0b", "#f5d800"))
-        stats = [
-            ("Category", ck.title()),
-            ("Blocks", f"{len(blocks)}"),
-            ("Assets", f"{cnt:,}"),
-            ("Status", "Exported" if is_exp else "Ready"),
-        ]
+        if ck == "stages":
+            wlabel = str(e.get("world_label") or "World")
+            mk = str(e.get("map_kind") or "zone")
+            mk_lbl = hsr_idx.HSR_STAGE_KIND_LABELS.get(mk, mk.title())
+            badges = [
+                (wlabel.split(" — ")[0].split(" (")[0].upper(), "#1c1c20", _CAT_ACCENTS.get("stages", "#22c55e")),
+                (mk_lbl.upper(), "#1c1c20", "#c9c9d2"),
+            ]
+            if is_exp:
+                badges.append(("EXPORTED", "#0f2419", "#86efac"))
+            if int(types.get("Mesh") or 0) > 0:
+                badges.append((f"{types['Mesh']} MESH", "#141c2b", "#38bdf8"))
+            stats = [
+                ("World", wlabel.split(" — ")[0].split(" (")[0]),
+                ("Type", mk_lbl),
+                ("Blocks", f"{len(blocks)}"),
+                ("Meshes", f"{int(types.get('Mesh') or 0):,}"),
+            ]
+        else:
+            badges = [(ck.upper(), "#1c1c20", _CAT_ACCENTS.get(ck, "#8f8f99"))]
+            if is_exp:
+                badges.append(("EXPORTED", "#0f2419", "#86efac"))
+            if int(types.get("Mesh") or 0) > 0:
+                badges.append((f"{types['Mesh']} MESH", "#141c2b", "#38bdf8"))
+            if int(types.get("AnimationClip") or 0) > 0:
+                badges.append((f"{types['AnimationClip']} ANIM", "#231b0b", "#f5d800"))
+            stats = [
+                ("Category", ck.title()),
+                ("Blocks", f"{len(blocks)}"),
+                ("Assets", f"{cnt:,}"),
+                ("Status", "Exported" if is_exp else "Ready"),
+            ]
         type_rows = "".join(
             f"<tr><td style='color:#8f8f99;padding:2px 8px 2px 0;'>{_html.escape(str(tk))}</td>"
             f"<td style='color:#f2f2ee;font-weight:600;'>{int(tv):,}</td></tr>"
@@ -630,10 +750,11 @@ def make_hsr_backend(initial_root: Path | None = None) -> StudioGameBackend:
                 ),
             )
         if ck in _3D_CATS and int((e.get("types") or {}).get("Mesh") or 0) > 0:
+            inc_anim = ck in ("characters", "monsters", "npcs")
             return (
                 f"{title_prefix}: {name}",
-                lambda cb, ent=e, od=out_dir, sh=export_shaders: hsr_exp.export_hsr_entry_glb(
-                    _active_root() or Path("."), od, ent, include_animations=True, export_shaders=sh, log_cb=cb,
+                lambda cb, ent=e, od=out_dir, sh=export_shaders, ia=inc_anim: hsr_exp.export_hsr_entry_glb(
+                    _active_root() or Path("."), od, ent, include_animations=ia, export_shaders=sh, log_cb=cb,
                 )[0],
             )
         atype_map = {
