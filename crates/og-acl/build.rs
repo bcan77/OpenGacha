@@ -65,8 +65,7 @@ fn main() {
     } else {
         sr_build
             .flag("-fexceptions")
-            .flag("-fvisibility=hidden")
-            .flag_if_supported("-Wno-template-body");
+            .flag("-fvisibility=hidden");
     }
     if target_os == "windows" && target_env == "gnu" {
         sr_build.cpp_link_stdlib(None);

@@ -630,7 +630,8 @@ namespace acl
 			const vector_format8 scale_format = m_settings.get_scale_format(header.scale_format);
 
 			const bool are_all_tracks_variable = is_rotation_format_variable(rotation_format) && is_vector_format_variable(translation_format) && is_vector_format_variable(scale_format);
-			if (!are_all_tracks_variable)
+			(void)are_all_tracks_variable;
+			if (true || !are_all_tracks_variable)
 			{
 				// Slow path, not optimized yet because it's more complex and shouldn't be used in production anyway
 				sampling_context.track_index = 0;
@@ -648,6 +649,7 @@ namespace acl
 						skip_over_vector(scale_adapter, header, m_context, sampling_context);
 				}
 			}
+#if 0 // HSR ACL.SR removed default_tracks_bitset / constant_tracks_bitset
 			else
 			{
 				const uint32_t num_tracks_per_bone = header.has_scale ? 3 : 2;
@@ -799,6 +801,7 @@ namespace acl
 					sampling_context.key_frame_bit_offsets[1] += num_bits_at_bit_rate1;
 				}
 			}
+#endif
 
 			const rtm::vector4f default_scale = scale_adapter.get_default_value();
 
