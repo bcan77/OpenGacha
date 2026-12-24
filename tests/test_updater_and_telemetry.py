@@ -306,7 +306,7 @@ class UpdaterAndTelemetryTests(unittest.TestCase):
 
         worker_src = (Path(__file__).resolve().parent.parent / "workers" / "dau-counter" / "src" / "index.js").read_text(encoding="utf-8")
         self.assertIn("normalizeText(body?.message, 2000)", worker_src)
-        self.assertIn("normalizeText(body?.traceback, 12000)", worker_src)
+        self.assertIn('truncateHeadTail(body?.traceback || "", 12000, 3000)', worker_src)
 
     def test_d1_worker_schema_sql_deduplicates_daily_pings(self):
         schema_path = Path(__file__).resolve().parent.parent / "workers" / "dau-counter" / "schema.sql"

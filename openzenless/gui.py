@@ -1187,17 +1187,51 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self.worker.failed.connect(self._on_err)
             self.worker.start()
 
+        def _telemetry_ctx(self, log_lines: list[str]) -> tuple[str, str, str]:
+            game_id = str(getattr(self.parent_win, "_game_id", "zzz") or "zzz")
+            groot = getattr(self.parent_win, "game_root", None)
+            if groot is not None and cfg.is_cdn_workspace_root(groot):
+                src_kind = "pc_cdn"
+            elif groot is not None and cfg.detect_source_kind(groot) == "android":
+                src_kind = "android"
+            else:
+                src_kind = "pc_local"
+            joined = "\n".join(log_lines)
+            if "falling back to legacy AnimeStudio.CLI" in joined:
+                eng = "rust->cli"
+            elif "[Rust]" in joined or "opengacha-rs" in joined or "[rust]" in joined:
+                eng = "rust"
+            elif "AnimeStudio.CLI" in joined:
+                eng = "cli"
+            else:
+                eng = ""
+            return game_id, src_kind, eng
+
         def _on_done(self, rc: int):
             self.btn_run.setEnabled(True)
             self.btn_add_queue.setEnabled(True)
             self.btn_cancel.setEnabled(False)
             self.log_box.appendPlainText(f"\n[Finished with exit code {rc}]")
             dur_ms = int(max(0.0, time.monotonic() - self._exp_start_t) * 1000)
+            log_lines = self.log_box.toPlainText().splitlines()
+            game_id, src_kind, eng = self._telemetry_ctx(log_lines)
+            err_code = ""
+            log_tail = ""
+            if rc != 0:
+                from .task_queue import extract_meaningful_error
+
+                err_code = extract_meaningful_error(log_lines, rc)
+                log_tail = "\n".join(log_lines)[-2500:]
             telemetry.send_export_telemetry_async(
                 category=self._exp_scope,
                 status="done" if rc == 0 else "failed",
                 duration_ms=dur_ms,
-                error_code="" if rc == 0 else f"exit_{rc}",
+                error_code=err_code,
+                game=game_id,
+                item_name=f"Batch: {self._exp_scope}",
+                engine=eng,
+                source_kind=src_kind,
+                log_tail=log_tail,
                 app_version=__version__,
             )
             if rc == 0:
@@ -1212,11 +1246,18 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self.btn_cancel.setEnabled(False)
             self.log_box.appendPlainText(f"\n[ERROR] {msg}")
             dur_ms = int(max(0.0, time.monotonic() - self._exp_start_t) * 1000)
+            log_lines = self.log_box.toPlainText().splitlines()
+            game_id, src_kind, eng = self._telemetry_ctx(log_lines)
             telemetry.send_export_telemetry_async(
                 category=self._exp_scope,
                 status="failed",
                 duration_ms=dur_ms,
                 error_code=str(msg or "error")[:500],
+                game=game_id,
+                item_name=f"Batch: {self._exp_scope}",
+                engine=eng,
+                source_kind=src_kind,
+                log_tail="\n".join(log_lines)[-2500:],
                 app_version=__version__,
             )
             _capture_handled_error(
@@ -4392,11 +4433,32 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                     "dest_dir": str(payload.get("dest_dir") or ""),
                     "error": err_txt,
                 })
+                task_logs = self.task_queue.get_logs(tid)
+                joined_logs = "\n".join(task_logs)
+                if cfg.is_cdn_workspace_root(self.game_root):
+                    src_kind = "pc_cdn"
+                elif cfg.detect_source_kind(self.game_root) == "android":
+                    src_kind = "android"
+                else:
+                    src_kind = "pc_local"
+                if "falling back to legacy AnimeStudio.CLI" in joined_logs:
+                    eng_used = "rust->cli"
+                elif "[Rust]" in joined_logs or "opengacha-rs" in joined_logs or "[rust]" in joined_logs:
+                    eng_used = "rust"
+                elif "AnimeStudio.CLI" in joined_logs:
+                    eng_used = "cli"
+                else:
+                    eng_used = ""
                 telemetry.send_export_telemetry_async(
                     category=cat or "general",
                     status=fin_status,
                     duration_ms=dur_ms,
-                    error_code=err_txt[:120],
+                    error_code=err_txt[:500],
+                    game=self._game_id,
+                    item_name=str(payload.get("title") or "")[:120],
+                    engine=eng_used,
+                    source_kind=src_kind,
+                    log_tail=joined_logs[-2500:] if fin_status == "failed" else "",
                     app_version=__version__,
                 )
                 if payload.get("status") == "done":

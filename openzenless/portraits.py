@@ -14,6 +14,7 @@ import urllib.request
 from pathlib import Path
 
 from . import config as cfg
+from . import indexer
 from . import rust_bridge
 
 ENKA_AVATARS_URL = "https://raw.githubusercontent.com/EnkaNetwork/API-docs/master/store/zzz/avatars.json"
@@ -538,8 +539,8 @@ class PortraitStore:
         if not missing or not root or not (rust_bridge.is_rust_accelerator_available() or cfg.can_run_cli()):
             return extracted
 
-        records_file = cfg.CACHE_DIR / "asset_map" / "oz_index_records.jsonl"
-        if not records_file.is_file():
+        records_file = indexer.active_index_records_path(root)
+        if records_file is None or not records_file.is_file():
             return extracted
 
         blk_to_icons: dict[Path, set[str]] = {}

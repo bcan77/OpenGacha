@@ -10,6 +10,44 @@ from typing import Callable
 
 _PCT_RE = re.compile(r"\b(\d{1,3})%")
 _RATIO_RE = re.compile(r"\[(\d+)\s*/\s*(\d+)\]")
+_EXIT_CODE_ONLY_RE = re.compile(r"^exited with code \d+$", re.IGNORECASE)
+_MEANINGFUL_ERR_MARKERS = (
+    "ERROR:",
+    "[ERROR]",
+    "[rust:err]",
+    "[CDN] WARNING:",
+    "No .blk files resolved",
+    "has no mesh",
+    "No exportable meshes",
+    "No AnimatorEventPattern",
+    "is unavailable",
+    "Exception:",
+    "failed",
+)
+
+
+def extract_meaningful_error(logs: list[str] | tuple[str, ...], rc: int, err_msg: str = "") -> str:
+    """Return the most informative failure line from task logs instead of a bare exit code."""
+    clean_err = str(err_msg or "").strip()
+    if clean_err and not _EXIT_CODE_ONLY_RE.match(clean_err):
+        return clean_err
+    fallback_hit = ""
+    for raw in reversed(logs or ()):
+        line = str(raw or "").strip()
+        if not line:
+            continue
+        low = line.lower()
+        for marker in _MEANINGFUL_ERR_MARKERS:
+            ml = marker.lower()
+            if ml in low:
+                if ml in ("error:", "[error]", "[rust:err]", "no .blk files resolved", "no exportable meshes", "no animatoreventpattern", "is unavailable"):
+                    return f"{line[:360]} (exit {rc})"
+                if not fallback_hit:
+                    fallback_hit = line
+                break
+    if fallback_hit:
+        return f"{fallback_hit[:360]} (exit {rc})"
+    return f"Exited with code {rc}"
 
 
 @dataclass
@@ -377,7 +415,7 @@ class TaskQueueEngine:
                     task.status_text = "Completed"
                 else:
                     task.status = "failed"
-                    task.error = err_msg or f"Exited with code {rc}"
+                    task.error = extract_meaningful_error(task.logs, rc, err_msg)
                     task.status_text = task.error[:140]
                 fin_snap = task.to_dict()
                 idle_now = self._next_queued_locked() is None

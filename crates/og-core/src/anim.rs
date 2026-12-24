@@ -550,6 +550,7 @@ fn read_tail(
     r: &mut BinReader<'_>,
     ver: [u32; 4],
     short_index_array: bool,
+    is_zzz: bool,
 ) -> Result<(Vec<i32>, bool)> {
     let idx_len = r.read_i32()?;
     if idx_len < 0 {
@@ -631,8 +632,8 @@ fn read_tail(
     let _keep_orig_pos_y = read_strict_bool()?;
     let _keep_orig_pos_xz = read_strict_bool()?;
     let _height_from_feet = read_strict_bool()?;
-    // ZZZ (Unity 2020+) custom boolean before final 4-byte alignment
-    if ver[0] >= 2020 {
+    // ZZZ (2019.4.40f1 custom fork) custom boolean before final 4-byte alignment
+    if is_zzz {
         let _reduced_delta_value = read_strict_bool()?;
     }
     r.align4();
@@ -640,8 +641,13 @@ fn read_tail(
     Ok((index_array, loop_time))
 }
 
-fn try_read_tail(r: &mut BinReader<'_>, ver: [u32; 4], short_index_array: bool) -> Option<bool> {
-    let Ok((indices, loop_time)) = read_tail(r, ver, short_index_array) else {
+fn try_read_tail(
+    r: &mut BinReader<'_>,
+    ver: [u32; 4],
+    short_index_array: bool,
+    is_zzz: bool,
+) -> Option<bool> {
+    let Ok((indices, loop_time)) = read_tail(r, ver, short_index_array, is_zzz) else {
         return None;
     };
     if !indices.iter().all(|&x| (-1..=65_535).contains(&x)) {
@@ -1145,11 +1151,11 @@ impl UnityAnimationClip {
             let _dense_begin_time = r.read_f32()?;
             dense_samples = r.read_f32_array()?;
 
-            if ver[0] >= 2020 {
+            if sf.is_zzz() {
                 if ver_ge(ver, 4, 3) {
                     const_data = r.read_f32_array()?;
                 }
-                // ZZZACLClip (ZZZ / Unity 2020+)
+                // ZZZACLClip (ZZZ 2019.4.40f1 custom fork)
                 let acl_byte_count = r.read_i32()?;
                 if acl_byte_count < 0 || (acl_byte_count as usize) > r.remaining() {
                     return Err(OzError::InvalidFormat(format!(
@@ -1239,15 +1245,16 @@ impl UnityAnimationClip {
             let _avg_angular_speed = r.read_f32()?;
 
             let tail_start = r.pos;
-            if let Some(lt) = try_read_tail(&mut r, ver, true) {
+            let is_zzz = sf.is_zzz();
+            if let Some(lt) = try_read_tail(&mut r, ver, true, is_zzz) {
                 clip.loop_time = lt;
             } else {
                 r.pos = tail_start;
-                if let Some(lt) = try_read_tail(&mut r, ver, false) {
+                if let Some(lt) = try_read_tail(&mut r, ver, false, is_zzz) {
                     clip.loop_time = lt;
                 } else {
                     r.pos = tail_start;
-                    let (_, lt) = read_tail(&mut r, ver, true)?;
+                    let (_, lt) = read_tail(&mut r, ver, true, is_zzz)?;
                     clip.loop_time = lt;
                 }
             }

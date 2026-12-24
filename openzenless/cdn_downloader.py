@@ -1038,7 +1038,13 @@ def resolve_and_download_targeted_blks(
             cancel_event=cancel_event,
             ignore_space_check=ignore_space_check,
         )
-        if nap_idx is not None:
+        if nap_idx is None:
+            _emit_log(
+                log_cb,
+                f"[CDN] WARNING: Could not extract or parse PC bundle index {indexer.NAP_INDEX_BLK_NAME} "
+                f"(want_names={len(want_names)}, path_hashes={len(path_hashes)}, bundle_hashes={len(bundle_hashes)}).",
+            )
+        else:
             all_bhs: list[int | str] = [x for x in bundle_hashes if x is not None and x != ""]
             if unmapped and not all_bhs:
                 blk_bh_map = indexer.load_blk_bundle_hashes()
@@ -1065,6 +1071,14 @@ def resolve_and_download_targeted_blks(
                 )
             for pb_name in pc_blks:
                 _add_target(pb_name)
+
+        if not resolved_names:
+            _emit_log(
+                log_cb,
+                f"[CDN] WARNING: Res.dat lookup resolved 0 matching CDN .blk(s) "
+                f"(want_names={len(want_names)}, path_hashes={len(path_hashes)}, "
+                f"bundle_hashes={len(bundle_hashes)}, cdn_blk_set={len(cdn_blk_set)}).",
+            )
 
     missing_to_pull = [b for b in resolved_names if cfg.resolve_blk_path(dest_root, b) is None]
     if missing_to_pull:

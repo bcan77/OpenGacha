@@ -57,9 +57,9 @@ def _is_black_bg_opaque_png(path: Path) -> bool:
     except Exception:
         return False
 
-# Caches keyed by oz_index_records.jsonl size/mtime
-_EFF_PREFAB_CACHE: tuple[tuple[int, int], list[dict]] | None = None
-_EVPAT_CACHE: tuple[tuple[int, int], list[dict]] | None = None
+# Caches keyed by (oz_index_records.jsonl path, mtime_ns, size)
+_EFF_PREFAB_CACHE: tuple[tuple[str, int, int], list[dict]] | None = None
+_EVPAT_CACHE: tuple[tuple[str, int, int], list[dict]] | None = None
 
 
 def _emit(log_cb: LogCb | None, msg: str) -> None:
@@ -774,34 +774,36 @@ def parse_vfx_material_json(mat_json: dict, mat_name: str = "") -> dict:
 # ZZZ VFX Index Queries & Dependency Bundle Resolution
 # ---------------------------------------------------------------------------
 
-def _index_jsonl_stat() -> tuple[int, int] | None:
-    p = cfg.CACHE_DIR / "asset_map" / "oz_index_records.jsonl"
+def _index_jsonl_stat(game_root: Path | None = None) -> tuple[Path, tuple[str, int, int]] | None:
+    p = indexer.active_index_records_path(game_root)
+    if p is None:
+        return None
     try:
         st = p.stat()
-        return (st.st_mtime_ns, st.st_size)
+        return p, (str(p), st.st_mtime_ns, st.st_size)
     except OSError:
         return None
 
 
-def _scan_eff_and_evpat_index() -> tuple[list[dict], list[dict]]:
+def _scan_eff_and_evpat_index(game_root: Path | None = None) -> tuple[list[dict], list[dict]]:
     global _EFF_PREFAB_CACHE, _EVPAT_CACHE
-    st_key = _index_jsonl_stat()
+    info = _index_jsonl_stat(game_root)
+    if info is None:
+        return [], []
+    p, st_key = info
     if (
-        st_key is not None
-        and _EFF_PREFAB_CACHE is not None and _EFF_PREFAB_CACHE[0] == st_key
+        _EFF_PREFAB_CACHE is not None and _EFF_PREFAB_CACHE[0] == st_key
         and _EVPAT_CACHE is not None and _EVPAT_CACHE[0] == st_key
     ):
         return _EFF_PREFAB_CACHE[1], _EVPAT_CACHE[1]
 
-    p = cfg.CACHE_DIR / "asset_map" / "oz_index_records.jsonl"
     if not p.is_file():
         return [], []
     fast_scan = rust_bridge.scan_vfx_index_fast(p)
     if fast_scan is not None:
         eff_list, ev_list = fast_scan
-        if st_key is not None:
-            _EFF_PREFAB_CACHE = (st_key, eff_list)
-            _EVPAT_CACHE = (st_key, ev_list)
+        _EFF_PREFAB_CACHE = (st_key, eff_list)
+        _EVPAT_CACHE = (st_key, ev_list)
         return eff_list, ev_list
     eff_best: dict[str, dict] = {}
     evpats: list[dict] = []
@@ -839,9 +841,8 @@ def _scan_eff_and_evpat_index() -> tuple[list[dict], list[dict]]:
 
     eff_list = sorted(eff_best.values(), key=lambda x: x["name"])
     ev_list = sorted(evpats, key=lambda x: x["name"])
-    if st_key is not None:
-        _EFF_PREFAB_CACHE = (st_key, eff_list)
-        _EVPAT_CACHE = (st_key, ev_list)
+    _EFF_PREFAB_CACHE = (st_key, eff_list)
+    _EVPAT_CACHE = (st_key, ev_list)
     return eff_list, ev_list
 
 
@@ -1058,13 +1059,14 @@ def _parse_obj_bounds(obj_path: Path) -> tuple[float, tuple[float, float, float]
 def _map_bhashes_to_asset_names(
     graph: dict | None,
     target_bhashes: set[str],
+    game_root: Path | None = None,
 ) -> dict[str, set[str]]:
     """Map dependency bundle hashes to lowercase Texture2D/Mesh/AnimationClip asset names."""
     out: dict[str, set[str]] = {}
     if not target_bhashes:
         return out
-    idx_jsonl = cfg.CACHE_DIR / "asset_map" / "oz_index_records.jsonl"
-    if not idx_jsonl.is_file():
+    idx_jsonl = indexer.active_index_records_path(game_root)
+    if idx_jsonl is None or not idx_jsonl.is_file():
         return out
     ph_to_b = graph["ph_to_bundle"] if graph else {}
     meta = graph["bundle_meta"] if graph else ()
@@ -1552,7 +1554,7 @@ def export_vfx_batch(
                 )
 
         # 3. Map each bundle hash to its own asset names & pre-parse shared Material JSONs once
-        bh_to_names = _map_bhashes_to_asset_names(graph, dep_bhashes_all) if dep_bhashes_all else {}
+        bh_to_names = _map_bhashes_to_asset_names(graph, dep_bhashes_all, game_root=root) if dep_bhashes_all else {}
         preparsed_dep_mats = _collect_dir_materials(shared_dep_dir)
 
         for rec in todo:
@@ -1611,7 +1613,15 @@ def export_character_effects(
     files_root = cfg.resolve_files_root(root)
     patterns = find_character_effect_patterns(char_name)
     if not patterns:
-        _emit(log_cb, f"No AnimatorEventPattern_*_Effect entries indexed for {char_name}")
+        if cfg.is_cdn_workspace_root(root):
+            _emit(
+                log_cb,
+                f"No AnimatorEventPattern_*_Effect entries indexed for {char_name} "
+                "(On-Demand CDN workspaces only index downloaded character .blks; "
+                "VFX event patterns require a full local ZZZ install or indexing the game's VFX blocks).",
+            )
+        else:
+            _emit(log_cb, f"No AnimatorEventPattern_*_Effect entries indexed for {char_name}")
         return None
 
     char_dir = Path(char_dir)

@@ -21,6 +21,7 @@ from .containers import extract_bnk_wems, parse_akpk
 from .indexer import (
     _emit,
     _retarget_cab_map_base,
+    active_index_records_path,
     extract_english_textmap,
     find_english_textmap_blk,
     load_blk_bundle_hashes,
@@ -1155,6 +1156,7 @@ def _export_oz_entry_rust(
     entity_category: str = "",
     export_shaders: bool = False,
     blender_toon_shader: bool = True,
+    extra_blks: Sequence[Path] = (),
     log_cb=None,
 ) -> int:
     """Export an OZ-indexed character/entity via native `opengacha-rs` (zero .NET/Wine)."""
@@ -1188,6 +1190,24 @@ def _export_oz_entry_rust(
             p_keys.extend(str(k) for k in (wpn_entry.get("bundle_hashes") or ()) if k)
 
     resolved_blks = _resolve_unique_blks(root, blk_refs)
+    if extra_blks:
+        seen_rb: set[Path] = set()
+        for p in resolved_blks:
+            try:
+                seen_rb.add(p.resolve())
+            except Exception:
+                seen_rb.add(p)
+        for ep in extra_blks:
+            if not ep or not Path(ep).is_file():
+                continue
+            epp = Path(ep)
+            try:
+                rep = epp.resolve()
+            except Exception:
+                rep = epp
+            if rep not in seen_rb:
+                seen_rb.add(rep)
+                resolved_blks.append(epp)
     if not resolved_blks:
         _emit(log_cb, f"ERROR: No .blk files resolved for {matched_name} under {root}")
         return 1
@@ -1256,6 +1276,7 @@ def _export_oz_map_rust(
     dest: Path,
     *,
     export_shaders: bool = False,
+    extra_blks: Sequence[Path] = (),
     log_cb=None,
 ) -> int:
     """Export an OZ-indexed map into `<dest>/<sname>.glb` + `scene_lights.json` via native Rust."""
@@ -1325,6 +1346,19 @@ def _export_oz_map_rust(
                     if hf_path is not None:
                         hf_path.unlink(missing_ok=True)
 
+        if not part_glbs and extra_blks:
+            fallback_blks = [Path(p) for p in extra_blks if p and Path(p).is_file()]
+            if fallback_blks:
+                p_out = parts_dir / "resolved_fallback.glb"
+                _emit(log_cb, f"[Rust] Exporting {sname} from {len(fallback_blks)} resolved .blk(s)...")
+                res = rust_bridge.export_scene_glb_fast(
+                    fallback_blks, p_out,
+                    skip_proxies=True, include_animations=False,
+                    sidecar_types=sidecars, log_cb=log_cb, timeout=360,
+                )
+                if res is not None and res.is_file() and res.stat().st_size > 16:
+                    part_glbs.append(res)
+
         if not part_glbs:
             return 1
         final_glb = dest / f"{sname}.glb"
@@ -1367,8 +1401,22 @@ def _export_oz_entry(
     req_blks = collect_entry_required_blks(entry, include_anims=True, include_deps=True)
     p_hashes = [h for h in [entry.get("prefab_key"), *(entry.get("anim_keys") or ())] if h]
     b_hashes = list(entry.get("bundle_hashes") or ())
+    if not entity_category:
+        sib_wpn_pre = _find_sibling_weapon_entry(matched_name, all_entries)
+        if sib_wpn_pre is not None:
+            _wpn_id_pre, wpn_entry_pre = sib_wpn_pre
+            req_blks = list(dict.fromkeys([
+                *req_blks,
+                *collect_entry_required_blks(wpn_entry_pre, include_anims=False, include_deps=True),
+            ]))
+            if wpn_entry_pre.get("prefab_key"):
+                p_hashes.append(wpn_entry_pre["prefab_key"])
+            b_hashes.extend(wpn_entry_pre.get("bundle_hashes") or ())
+    p_hashes = list(dict.fromkeys(p_hashes))
+    b_hashes = list(dict.fromkeys(b_hashes))
+    pulled_blks: list[Path] = []
     if req_blks or p_hashes or b_hashes:
-        ensure_required_blks(
+        pulled_blks = ensure_required_blks(
             root,
             req_blks,
             path_hashes=p_hashes,
@@ -1409,6 +1457,7 @@ def _export_oz_entry(
             entity_category=entity_category,
             export_shaders=export_shaders,
             blender_toon_shader=blender_toon_shader,
+            extra_blks=pulled_blks,
             log_cb=log_cb,
         )
         if rc_rs == 0:
@@ -1994,8 +2043,9 @@ def export_scene_map(
                                 if bhs and bhs not in seen_bh:
                                     seen_bh.add(bhs)
                                     b_hashes.append(bhs)
+                pulled_map_blks: list[Path] = []
                 if req_blks or p_hashes or b_hashes:
-                    ensure_required_blks(
+                    pulled_map_blks = ensure_required_blks(
                         root,
                         req_blks,
                         path_hashes=p_hashes,
@@ -2018,7 +2068,7 @@ def export_scene_map(
                 ):
                     rc_rs = _export_oz_map_rust(
                         sname, entry, root, dest,
-                        export_shaders=export_shaders, log_cb=_safe_log,
+                        export_shaders=export_shaders, extra_blks=pulled_map_blks, log_cb=_safe_log,
                     )
                     if rc_rs == 0:
                         return 0
@@ -3282,8 +3332,8 @@ def export_game_shaders(
         )
     root = Path(game_root) if game_root else cfg.GAME_ROOT
     blk_refs: list[str] = list(load_shader_blocks())
-    rec_p = cfg.CACHE_DIR / "asset_map" / "oz_index_records.jsonl"
-    if rec_p.is_file():
+    rec_p = active_index_records_path(root)
+    if rec_p is not None and rec_p.is_file():
         try:
             with rec_p.open("r", encoding="utf-8", errors="ignore") as f:
                 for line in f:

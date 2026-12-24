@@ -138,7 +138,7 @@ pub fn scan_blocks_dir_for(
                     if base.ends_with(".ress") || base.ends_with(".resource") {
                         continue;
                     }
-                    let Ok(sf) = SerializedFile::parse(&entry.data) else {
+                    let Ok(sf) = SerializedFile::parse_with_profile(&entry.data, profile) else {
                         continue;
                     };
                     out.cabs += 1;
@@ -349,7 +349,7 @@ fn index_single_bundle_to_jsonl(
             if cab_lower.ends_with(".ress") || cab_lower.ends_with(".resource") {
                 continue;
             }
-            let Ok(sf) = SerializedFile::parse(&entry.data) else {
+            let Ok(sf) = SerializedFile::parse_with_profile(&entry.data, profile) else {
                 continue;
             };
             let mut info_by_id = HashMap::with_capacity(sf.objects.len());

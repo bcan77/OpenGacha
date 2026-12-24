@@ -807,12 +807,16 @@ fn cmd_audio_map(args: &[String]) -> Result<()> {
 
 fn cmd_res_dat(args: &[String]) -> Result<()> {
     let mut file: Option<PathBuf> = None;
+    let mut extract_out: Option<PathBuf> = None;
     let mut resolve_paths: Vec<u64> = Vec::new();
     let mut resolve_bundles: Vec<u64> = Vec::new();
     let mut include_deps = true;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--extract-out" => {
+                extract_out = Some(PathBuf::from(require_arg(args, &mut i, "--extract-out")?))
+            }
             "--resolve-path" => {
                 resolve_paths.push(parse_u64_id(require_arg(args, &mut i, "--resolve-path")?)?)
             }
@@ -837,19 +841,87 @@ fn cmd_res_dat(args: &[String]) -> Result<()> {
         i += 1;
     }
 
-    let path = file.ok_or_else(|| OzError::InvalidFormat("res-dat requires <file.dat>".into()))?;
+    let path = file.ok_or_else(|| OzError::InvalidFormat("res-dat requires <file.dat|.blk>".into()))?;
     let raw = fs::read(&path)?;
     let t0 = Instant::now();
-    let res = NapResDat::parse(&raw)?;
+    let (res, extracted_slice): (NapResDat, Vec<u8>) = match NapResDat::parse(&raw) {
+        Ok(parsed) => (parsed, raw),
+        Err(direct_err) => {
+            let bundles = parse_any_bundle(&raw, GameProfile::ZenlessZoneZero).map_err(|_| direct_err)?;
+            let mut found: Option<(NapResDat, Vec<u8>)> = None;
+            'outer: for bundle in &bundles {
+                for entry in &bundle.files {
+                    let Ok(sf) = SerializedFile::parse_with_profile(&entry.data, GameProfile::ZenlessZoneZero) else {
+                        continue;
+                    };
+                    let mut objs: Vec<_> = sf.objects.iter().collect();
+                    objs.sort_unstable_by(|a, b| b.byte_size.cmp(&a.byte_size));
+                    for obj in objs {
+                        if obj.byte_size < 16 {
+                            break;
+                        }
+                        let Some(slice) = sf.object_slice(&entry.data, obj) else {
+                            continue;
+                        };
+                        if let Ok(parsed) = NapResDat::parse(slice) {
+                            found = Some((parsed, slice.to_vec()));
+                            break 'outer;
+                        }
+                        if slice.len() > 20 {
+                            let name_len =
+                                i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+                            if name_len >= 0 && name_len <= 128 {
+                                // Skip Unity NamedObject header + aligned name + raw byte array if wrapped as TextAsset
+                                let mut cur = (4 + name_len as usize + 3) & !3;
+                                if cur + 4 <= slice.len() {
+                                    let blen = u32::from_le_bytes([
+                                        slice[cur],
+                                        slice[cur + 1],
+                                        slice[cur + 2],
+                                        slice[cur + 3],
+                                    ]) as usize;
+                                    cur += 4;
+                                    if blen >= 16 && cur + blen <= slice.len() {
+                                        let inner = &slice[cur..cur + blen];
+                                        if let Ok(parsed) = NapResDat::parse(inner) {
+                                            found = Some((parsed, inner.to_vec()));
+                                            break 'outer;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            found.ok_or_else(|| {
+                OzError::InvalidFormat(format!(
+                    "No valid NapAssetBundleIndexAsset (Res.dat) object found inside {}",
+                    path.display()
+                ))
+            })?
+        }
+    };
+    if let Some(dest) = extract_out {
+        if let Some(par) = dest.parent() {
+            if !par.as_os_str().is_empty() {
+                fs::create_dir_all(par)?;
+            }
+        }
+        let tmp_dest = dest.with_extension("dat.tmp");
+        fs::write(&tmp_dest, &extracted_slice)?;
+        og_core::atomic_replace_file(&tmp_dest, &dest)?;
+    }
     let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "Res.dat {}: stride={} assets={} bundles={} blocks={} children={} (parsed in {parse_ms:.2} ms)",
+        "Res.dat {}: stride={} assets={} bundles={} blocks={} children={} bytes={} (parsed in {parse_ms:.2} ms)",
         path.display(),
         res.bundle_stride,
         res.n_assets,
         res.n_bundles,
         res.n_blocks,
-        res.n_children
+        res.n_children,
+        extracted_slice.len()
     );
 
     if !resolve_paths.is_empty() || !resolve_bundles.is_empty() {
@@ -913,7 +985,7 @@ fn cmd_textmap(args: &[String], profile: GameProfile) -> Result<()> {
                 if f.path.ends_with(".resS") || f.path.ends_with(".resource") {
                     continue;
                 }
-                let Ok(sf) = SerializedFile::parse(&f.data) else {
+                let Ok(sf) = SerializedFile::parse_with_profile(&f.data, profile) else {
                     continue;
                 };
                 for ta in sf.extract_text_assets(&f.data) {
@@ -1177,7 +1249,7 @@ fn cmd_blk_list(args: &[String], profile: GameProfile) -> Result<()> {
         for f in &b.files {
             println!("    - {} ({})", f.path, human_size(f.data.len() as u64));
             if show_objects && !f.path.ends_with(".resS") && !f.path.ends_with(".resource") {
-                match SerializedFile::parse(&f.data) {
+                match SerializedFile::parse_with_profile(&f.data, profile) {
                     Ok(sf) => {
                         println!(
                             "      SerializedFile v{} ({}, {} objects, {} externals)",
@@ -1259,7 +1331,7 @@ fn cmd_blk_unpack(args: &[String], profile: GameProfile) -> Result<()> {
                 if f.path.ends_with(".resS") || f.path.ends_with(".resource") {
                     continue;
                 }
-                let Ok(sf) = SerializedFile::parse(&f.data) else {
+                let Ok(sf) = SerializedFile::parse_with_profile(&f.data, profile) else {
                     continue;
                 };
                 for ta in sf.extract_text_assets(&f.data) {
@@ -1506,7 +1578,7 @@ fn export_object_json_doc(
     doc
 }
 
-fn cmd_export(args: &[String]) -> Result<()> {
+fn cmd_export(args: &[String], profile: GameProfile) -> Result<()> {
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut out_dir: Option<PathBuf> = None;
     let mut types_csv = "Texture2D,Mesh,Sprite,Material,TextAsset,AnimationClip".to_string();
@@ -1670,7 +1742,7 @@ fn cmd_export(args: &[String]) -> Result<()> {
             "No .blk files found in inputs".into(),
         ));
     }
-    let ws = UnityWorkspace::load_blk_paths(&blks)?;
+    let ws = UnityWorkspace::load_blk_paths_with_profile(&blks, profile)?;
     fs::create_dir_all(&out)?;
     let run_individual = !no_individual && (!wants_scene || types_explicit);
     let anim_tos = (run_individual && mode == ExportMode::Convert && type_set.contains(&74))
@@ -2041,7 +2113,7 @@ fn parse_target_spec(spec: &str) -> (PathBuf, String) {
     }
 }
 
-fn cmd_extract_lights(args: &[String]) -> Result<()> {
+fn cmd_extract_lights(args: &[String], profile: GameProfile) -> Result<()> {
     let mut map_name = String::new();
     let mut out_json: Option<PathBuf> = None;
     let mut max_lights: usize = 512;
@@ -2110,7 +2182,7 @@ fn cmd_extract_lights(args: &[String]) -> Result<()> {
             .collect()
     };
 
-    let ws = UnityWorkspace::load_blk_paths(&blk_paths)?;
+    let ws = UnityWorkspace::load_blk_paths_with_profile(&blk_paths, profile)?;
     let doc = extract_scene_lights(&map_name, &ws, &cab_filters, max_lights)?;
     if let Some(par) = out_p.parent() {
         fs::create_dir_all(par)?;
@@ -2668,8 +2740,8 @@ fn run(args: &[String]) -> Result<()> {
         "decode-glb" => cmd_decode_glb(rest),
         "diff-res-dat" => cmd_diff_res_dat(rest),
         "scan-vfx" => cmd_scan_vfx(rest),
-        "export" => cmd_export(rest),
-        "extract-lights" => cmd_extract_lights(rest),
+        "export" => cmd_export(rest, profile),
+        "extract-lights" => cmd_extract_lights(rest, profile),
         "scan-blks" => cmd_scan_blks(rest, profile),
         "pck-list" => cmd_pck_list(rest),
         "pck-extract" => cmd_pck_extract(rest),

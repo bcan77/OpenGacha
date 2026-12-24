@@ -231,6 +231,17 @@ def _prune_old_reports(out_dir: Path, max_reports: int = MAX_SAVED_REPORTS) -> N
         pass
 
 
+def _truncate_head_tail(text: str, max_len: int = 12000, head_len: int = 3000) -> str:
+    """Keep both initial context and final error lines when trimming verbose logs."""
+    raw = str(text or "")
+    if len(raw) <= max_len:
+        return raw
+    removed = len(raw) - max_len
+    marker = f"\n... [truncated {removed} chars] ...\n"
+    tail_len = max(256, max_len - head_len - len(marker))
+    return raw[:head_len] + marker + raw[-tail_len:]
+
+
 def capture_error_report(
     *,
     exc_info=None,
@@ -261,7 +272,7 @@ def capture_error_report(
 
     clean_title = sanitize_text(title or exc_title or "Unexpected Error").splitlines()[0][:160]
     clean_msg = sanitize_text(message or exc_msg or clean_title)
-    clean_tb = sanitize_text(details or tb_raw)
+    clean_tb = _truncate_head_tail(sanitize_text(details or tb_raw))
     fp = _compute_fingerprint(context, clean_title, clean_tb or clean_msg)
 
     now_mono = time.monotonic()

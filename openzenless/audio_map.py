@@ -554,8 +554,10 @@ def find_voicedata_blks(game_root: Path | None = None) -> list[Path]:
         except Exception:
             pass
 
-    rec_p = cfg.CACHE_DIR / "asset_map" / "oz_index_records.jsonl"
-    if not refs and rec_p.is_file():
+    from . import indexer
+
+    rec_p = indexer.active_index_records_path(groot)
+    if not refs and rec_p is not None and rec_p.is_file():
         try:
             with rec_p.open("r", encoding="utf-8", errors="ignore") as fh:
                 for line in fh:

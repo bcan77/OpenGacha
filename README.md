@@ -15,7 +15,7 @@
 
   <p>
     <a href="https://github.com/bcan77/OpenGacha/releases">
-      <img src="https://img.shields.io/badge/Version-v2.4.0-F5D800?style=for-the-badge&labelColor=0B0C0F" alt="Version v2.4.0" />
+      <img src="https://img.shields.io/badge/Version-v2.4.1-F5D800?style=for-the-badge&labelColor=0B0C0F" alt="Version v2.4.1" />
     </a>
     <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows-111318?style=for-the-badge" alt="Platforms Linux and Windows" />
     <img src="https://img.shields.io/badge/Rust%20Engine-Phases%201%E2%80%9310-DEA584?style=for-the-badge&logo=rust&logoColor=white" alt="Rust Engine Phases 1 to 10" />
@@ -292,7 +292,7 @@ Full CLI reference: [docs/CLI.md](docs/CLI.md).
 
 ### Prebuilt Releases
 
-- **Windows** — download `OpenGacha-2.4.0-x86_64.exe` from [Releases](https://github.com/bcan77/OpenGacha/releases), or run `run.bat` from source. The cross-compiled `opengacha-rs.exe` statically links C++/pthread runtimes with **0 MinGW DLL dependencies** (system/UCRT DLLs only).
+- **Windows** — download `OpenGacha-2.4.1-x86_64.exe` from [Releases](https://github.com/bcan77/OpenGacha/releases), or run `run.bat` from source. The cross-compiled `opengacha-rs.exe` statically links C++/pthread runtimes with **0 MinGW DLL dependencies** (system/UCRT DLLs only).
 - **Linux** — run the AppImage from Releases, or launch directly from source:
 
 ```bash
@@ -311,8 +311,8 @@ cargo build --release -p og-cli
 cargo build --release --target x86_64-pc-windows-gnu -p og-cli
 
 # Build release packages
-./packaging/build_appimage.sh 2.4.0
-./packaging/build_windows_exe.sh 2.4.0
+./packaging/build_appimage.sh 2.4.1
+./packaging/build_windows_exe.sh 2.4.1
 ```
 
 ---
@@ -323,7 +323,7 @@ cargo build --release --target x86_64-pc-windows-gnu -p og-cli
 - [CLI Reference](docs/CLI.md) — Python & Rust command options
 - [Branch Topology](docs/BRANCHES.md) — `MainLauncher`, `ZenlessZoneZero`, `HonkaiStarRail` ownership
 - [Windows Code Signing](docs/WINDOWS_CODE_SIGNING.md) — Authenticode & packaging notes
-- [Changelogs](docs/changelogs/) — release notes (`v2.0.0`–`v2.4.0`, latest: [v2.4.0](docs/changelogs/PATCH_NOTES_v2.4.0.md))
+- [Changelogs](docs/changelogs/) — release notes (`v2.0.0`–`v2.4.1`, latest: [v2.4.1](docs/changelogs/PATCH_NOTES_v2.4.1.md))
 
 ---
 

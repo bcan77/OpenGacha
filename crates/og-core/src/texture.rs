@@ -88,9 +88,9 @@ impl UnityTexture2D {
         if ver[0] > 2018 || (ver[0] == 2018 && ver[1] >= 2) {
             let _streaming_mipmaps_priority = r.read_i32()?;
         }
-        // ZZZ (Unity 2022+) serializes m_IsCompressed before m_ImageCount;
-        // standard Unity / HSR (2019.4) goes straight to m_ImageCount.
-        if ver[0] >= 2020 {
+        // ZZZ (2019.4.40f1 custom fork) serializes m_IsCompressed before m_ImageCount;
+        // standard Unity / HSR (2019.4.34f1) goes straight to m_ImageCount.
+        if sf.is_zzz() {
             let _is_compressed = r.read_bool()?;
             r.align4();
         }
@@ -870,5 +870,71 @@ mod tests {
         };
         let decoded = decode_texture_rgba(&tex, None).unwrap();
         assert_eq!(decoded.rgba.len(), 4 * 4 * 4);
+    }
+
+    #[test]
+    fn parses_zzz_2019_4_40_and_hsr_2019_4_34_texture_headers() {
+        use crate::game::GameProfile;
+
+        let build_tex_raw = |include_is_compressed: bool, include_ext_mip_idx: bool, path: &str| -> Vec<u8> {
+            let mut b = Vec::new();
+            let nm = "T_Test";
+            b.extend_from_slice(&(nm.len() as u32).to_le_bytes());
+            b.extend_from_slice(nm.as_bytes());
+            while b.len() % 4 != 0 {
+                b.push(0);
+            }
+            b.extend_from_slice(&4i32.to_le_bytes()); // forced_fallback_format
+            b.extend_from_slice(&[0, 0, 0, 0]); // downscale_fallback + align4
+            b.extend_from_slice(&512i32.to_le_bytes()); // width
+            b.extend_from_slice(&256i32.to_le_bytes()); // height
+            b.extend_from_slice(&0x1000i32.to_le_bytes()); // complete_image_size
+            b.extend_from_slice(&25i32.to_le_bytes()); // format (BC7)
+            b.extend_from_slice(&4i32.to_le_bytes()); // mip_count
+            b.extend_from_slice(&[0, 0, 0, 1]); // is_readable, is_preprocessed, ignore_master_limit, streaming_mipmaps
+            b.extend_from_slice(&0i32.to_le_bytes()); // streaming_mipmaps_priority
+            if include_is_compressed {
+                b.extend_from_slice(&[0, 0, 0, 0]); // ZZZ m_IsCompressed + align4
+            }
+            b.extend_from_slice(&1i32.to_le_bytes()); // image_count
+            b.extend_from_slice(&2i32.to_le_bytes()); // texture_dimension
+            b.extend_from_slice(&1i32.to_le_bytes()); // filter_mode
+            b.extend_from_slice(&1i32.to_le_bytes()); // aniso
+            b.extend_from_slice(&0.0f32.to_le_bytes()); // mip_bias
+            b.extend_from_slice(&0i32.to_le_bytes()); // wrap_u
+            b.extend_from_slice(&0i32.to_le_bytes()); // wrap_v
+            b.extend_from_slice(&0i32.to_le_bytes()); // wrap_w
+            b.extend_from_slice(&0i32.to_le_bytes()); // lightmap_format
+            b.extend_from_slice(&1i32.to_le_bytes()); // color_space
+            b.extend_from_slice(&0i32.to_le_bytes()); // image_data_size = 0 (streamed)
+            if include_ext_mip_idx {
+                b.extend_from_slice(&0u32.to_le_bytes()); // ZZZ m_ExternalMipRelativeIndex
+            }
+            b.extend_from_slice(&64u32.to_le_bytes()); // stream offset (u32 for 2019.4)
+            b.extend_from_slice(&0x1000u32.to_le_bytes()); // stream size
+            b.extend_from_slice(&(path.len() as u32).to_le_bytes());
+            b.extend_from_slice(path.as_bytes());
+            while b.len() % 4 != 0 {
+                b.push(0);
+            }
+            b
+        };
+
+        let z_raw = build_tex_raw(true, true, "archive:/CAB-z/CAB-z.resS");
+        let z_sf = SerializedFile::for_unit_test(21, [2019, 4, 40, 1], GameProfile::Auto, 28, z_raw.len());
+        let z_tex = UnityTexture2D::parse(&z_sf, &z_raw, &z_sf.objects[0]).unwrap();
+        assert_eq!(z_tex.width, 512);
+        assert_eq!(z_tex.height, 256);
+        assert_eq!(z_tex.stream_data.offset, 64);
+        assert_eq!(z_tex.stream_data.size, 0x1000);
+        assert_eq!(z_tex.stream_data.path, "archive:/CAB-z/CAB-z.resS");
+
+        let h_raw = build_tex_raw(false, false, "archive:/CAB-h/CAB-h.resS");
+        let h_sf = SerializedFile::for_unit_test(21, [2019, 4, 34, 1], GameProfile::HonkaiStarRail, 28, h_raw.len());
+        let h_tex = UnityTexture2D::parse(&h_sf, &h_raw, &h_sf.objects[0]).unwrap();
+        assert_eq!(h_tex.width, 512);
+        assert_eq!(h_tex.stream_data.offset, 64);
+        assert_eq!(h_tex.stream_data.size, 0x1000);
+        assert_eq!(h_tex.stream_data.path, "archive:/CAB-h/CAB-h.resS");
     }
 }

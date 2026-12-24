@@ -90,7 +90,7 @@ def send_daily_active_ping(
         method="POST",
         headers={
             "Content-Type": "application/json",
-            "User-Agent": f"OpenZenless/{ver or '0'}",
+            "User-Agent": f"OpenGacha/{ver or '0'}",
         },
     )
     try:
@@ -116,7 +116,7 @@ def fetch_daily_stats(*, endpoint: str | None = None, timeout: float = 10.0) -> 
     ver = str(_default_version()).strip().lstrip("vV")[:24]
     req = urllib.request.Request(
         f"{base}/stats",
-        headers={"Accept": "application/json", "User-Agent": f"OpenZenless/{ver or '0'}"},
+        headers={"Accept": "application/json", "User-Agent": f"OpenGacha/{ver or '0'}"},
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -163,7 +163,7 @@ def _post_telemetry_json(
         method="POST",
         headers={
             "Content-Type": "application/json",
-            "User-Agent": f"OpenZenless/{ver or '0'}",
+            "User-Agent": f"OpenGacha/{ver or '0'}",
         },
     )
     try:
@@ -183,6 +183,11 @@ def send_export_telemetry(
     duration_ms: int,
     item_count: int = 1,
     error_code: str = "",
+    game: str = "zzz",
+    item_name: str = "",
+    engine: str = "",
+    source_kind: str = "",
+    log_tail: str = "",
     app_version: str | None = None,
     endpoint: str | None = None,
     force: bool = False,
@@ -194,16 +199,26 @@ def send_export_telemetry(
     day = utc_today_str()
     ver = str(app_version or _default_version()).strip().lstrip("vV")[:24]
     salt = cfg.get_or_create_anonymous_salt()
+    safe_log_tail = ""
+    if log_tail:
+        from . import error_reporting
+
+        safe_log_tail = error_reporting.sanitize_text(str(log_tail))[-2500:]
     payload = {
         "client_id": compute_daily_client_id(salt, day),
         "day": day,
         "version": ver,
         "os": normalize_os_name(),
+        "game": str(game or "zzz").strip().lower()[:16],
+        "item_name": str(item_name or "").strip()[:120],
+        "engine": str(engine or "").strip().lower()[:24],
+        "source_kind": str(source_kind or "").strip().lower()[:24],
         "category": str(category or "general")[:48],
         "status": str(status or "done")[:24],
         "duration_ms": max(0, int(duration_ms or 0)),
         "item_count": max(1, int(item_count or 1)),
         "error_code": str(error_code or "")[:500],
+        "log_tail": safe_log_tail,
     }
     return _post_telemetry_json("/telemetry/export", payload, ver=ver, endpoint=endpoint, timeout=timeout)
 

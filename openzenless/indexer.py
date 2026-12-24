@@ -1683,7 +1683,12 @@ def extract_nap_res_dat(blk_path: Path, cache_file: Path | None = None) -> bytes
                 return cache_file.read_bytes()
         except OSError:
             return cache_file.read_bytes()
-    if not blk_path.is_file() or not cfg.can_run_cli():
+    if not blk_path.is_file():
+        return None
+    raw_rs = rust_bridge.extract_nap_res_dat_fast(blk_path, out_dat=cache_file)
+    if raw_rs and len(raw_rs) > 1_000_000:
+        return raw_rs
+    if not cfg.can_run_cli():
         return None
     tmp_dir = Path(tempfile.mkdtemp(prefix="oz_res_dat_"))
     try:
@@ -2883,6 +2888,97 @@ def _build_oz_indexes_from_jsonl(
         sort_blk_fn=lambda b: (_blk_prio(b), b)
     )
 
+    def _merge_prebuilt_entry(cur: dict, pre: dict) -> dict:
+        """Preserve prebuilt metadata during partial CDN scans without polluting complete PC entries."""
+        cur_cabs_before = set(cur.get("extra_cabs") or ())
+        pre_cabs = set(pre.get("extra_cabs") or ())
+        cur_anim_keys_before = set(cur.get("anim_keys") or ())
+        pre_anim_keys = set(pre.get("anim_keys") or ())
+
+        # Platform-independent hashes/CAB IDs are always safe to preserve.
+        for list_k in ("extra_cabs", "anim_keys", "bundle_hashes"):
+            pre_vals = pre.get(list_k)
+            if not isinstance(pre_vals, list) or not pre_vals:
+                continue
+            cur_vals = cur.get(list_k) if isinstance(cur.get(list_k), list) else []
+            cur[list_k] = list(dict.fromkeys([*cur_vals, *pre_vals]))
+
+        cur_has_meshes = bool(cur.get("mesh_blks")) or bool(cur_cabs_before) or int(cur.get("embedded_meshes") or 0) > 0
+        cabs_incomplete = bool(pre_cabs) and len(cur_cabs_before) < len(pre_cabs)
+        if not cur_has_meshes or (not cur.get("mesh_blks") and int(cur.get("embedded_meshes") or 0) == 0) or cabs_incomplete:
+            for list_k in ("mesh_blks", "dep_blks", "blocks"):
+                pre_vals = pre.get(list_k)
+                if not isinstance(pre_vals, list) or not pre_vals:
+                    continue
+                cur_vals = cur.get(list_k) if isinstance(cur.get(list_k), list) else []
+                cur[list_k] = list(dict.fromkeys([*cur_vals, *pre_vals]))
+
+        anims_incomplete = (not cur.get("anim_blks")) or (bool(pre_anim_keys) and len(cur_anim_keys_before) < len(pre_anim_keys))
+        if anims_incomplete and isinstance(pre.get("anim_blks"), list) and pre["anim_blks"]:
+            cur_ab = cur.get("anim_blks") if isinstance(cur.get("anim_blks"), list) else []
+            cur["anim_blks"] = list(dict.fromkeys([*cur_ab, *pre["anim_blks"]]))
+
+        if not cur_has_meshes:
+            for fk in ("prefab_blk", "prefab_cab", "prefab_key", "prefab_name"):
+                if not cur.get(fk) and pre.get(fk):
+                    cur[fk] = pre[fk]
+        elif not cur.get("prefab_key") and pre.get("prefab_key"):
+            cur["prefab_key"] = pre["prefab_key"]
+        return cur
+
+    def _merge_prebuilt_map_entry(cur: dict, pre: dict) -> dict:
+        """Preserve prebuilt map scenes/streaming metadata during partial CDN scans."""
+        pre_bhs = pre.get("bundle_hashes")
+        if isinstance(pre_bhs, list) and pre_bhs:
+            cur_bhs = cur.get("bundle_hashes") if isinstance(cur.get("bundle_hashes"), list) else []
+            cur["bundle_hashes"] = list(dict.fromkeys([*cur_bhs, *pre_bhs]))
+
+        if not cur.get("base_scene") and pre.get("base_scene"):
+            cur["base_scene"] = pre["base_scene"]
+
+        pre_extras = pre.get("extra_scenes")
+        cur_extras = cur.get("extra_scenes") if isinstance(cur.get("extra_scenes"), list) else []
+        if isinstance(pre_extras, list) and len(cur_extras) < len(pre_extras):
+            seen_es = {
+                (e.get("blk", ""), e.get("cab", ""))
+                for e in cur_extras
+                if isinstance(e, dict)
+            }
+            merged_es = list(cur_extras)
+            for pe in pre_extras:
+                if isinstance(pe, dict):
+                    key = (pe.get("blk", ""), pe.get("cab", ""))
+                    if key not in seen_es:
+                        seen_es.add(key)
+                        merged_es.append(pe)
+            cur["extra_scenes"] = merged_es
+
+        pre_st = pre.get("streaming")
+        cur_st = cur.get("streaming")
+        pre_st_blks = list(pre_st.get("blks") or ()) if isinstance(pre_st, dict) else []
+        cur_st_blks = list(cur_st.get("blks") or ()) if isinstance(cur_st, dict) else []
+        pre_st_res = int(pre_st.get("resolved_count") or len(pre_st.get("hashes") or ())) if isinstance(pre_st, dict) else 0
+        cur_st_res = int(cur_st.get("resolved_count") or len(cur_st.get("hashes") or ())) if isinstance(cur_st, dict) else 0
+        if isinstance(pre_st, dict) and (not isinstance(cur_st, dict) or cur_st_res < pre_st_res):
+            merged_st = dict(pre_st)
+            if isinstance(cur_st, dict):
+                if cur_st.get("manifest_blk"):
+                    merged_st["manifest_blk"] = cur_st["manifest_blk"]
+                if cur_st.get("manifest_cab"):
+                    merged_st["manifest_cab"] = cur_st["manifest_cab"]
+                for sk in ("blks", "cabs", "hashes"):
+                    cv = cur_st.get(sk) if isinstance(cur_st.get(sk), list) else []
+                    pv = pre_st.get(sk) if isinstance(pre_st.get(sk), list) else []
+                    merged_st[sk] = list(dict.fromkeys([*cv, *pv]))
+                merged_st["resolved_count"] = max(cur_st_res, pre_st_res, len(merged_st.get("hashes") or ()))
+            cur["streaming"] = merged_st
+
+        incomplete_map = (not cur.get("base_scene")) or (bool(pre_st_blks) and len(cur_st_blks) < len(pre_st_blks))
+        if incomplete_map and isinstance(pre.get("dep_blks"), list) and pre["dep_blks"]:
+            cur_db = cur.get("dep_blks") if isinstance(cur.get("dep_blks"), list) else []
+            cur["dep_blks"] = list(dict.fromkeys([*cur_db, *pre["dep_blks"]]))
+        return cur
+
     if merge_prebuilt and PREBUILT_INDEX_ZIP.is_file():
         pre_maps = (_read_prebuilt_json("oz_maps_index.json").get("maps") or {})
         for mk, mv in pre_maps.items():
@@ -2890,8 +2986,8 @@ def _build_oz_indexes_from_jsonl(
                 continue
             if mk not in maps_dict:
                 maps_dict[mk] = mv
-            elif mv.get("bundle_hashes") and not maps_dict[mk].get("bundle_hashes"):
-                maps_dict[mk]["bundle_hashes"] = mv["bundle_hashes"]
+            else:
+                _merge_prebuilt_map_entry(maps_dict[mk], mv)
 
         pre_chars = (_read_prebuilt_json("oz_characters_index.json").get("characters") or {})
         for ck, cv in pre_chars.items():
@@ -2899,8 +2995,8 @@ def _build_oz_indexes_from_jsonl(
                 continue
             if ck not in chars_dict:
                 chars_dict[ck] = cv
-            elif cv.get("bundle_hashes") and not chars_dict[ck].get("bundle_hashes"):
-                chars_dict[ck]["bundle_hashes"] = cv["bundle_hashes"]
+            else:
+                _merge_prebuilt_entry(chars_dict[ck], cv)
 
         pre_ents = _read_prebuilt_json("oz_entities_index.json")
         for cat_k, dst_cat in entities_out.items():
@@ -2912,8 +3008,8 @@ def _build_oz_indexes_from_jsonl(
                     continue
                 if ek not in dst_cat:
                     dst_cat[ek] = ev
-                elif ev.get("bundle_hashes") and not dst_cat[ek].get("bundle_hashes"):
-                    dst_cat[ek]["bundle_hashes"] = ev["bundle_hashes"]
+                else:
+                    _merge_prebuilt_entry(dst_cat[ek], ev)
 
         pre_media = _read_prebuilt_json("oz_media_index.json")
         if isinstance(pre_media, dict):
@@ -3899,6 +3995,34 @@ def build_asset_map(
         f"{auto_chars or len(chars_fallback)} characters, {auto_stages or len(stages_fallback)} stages",
     )
     return manifest
+
+
+def active_index_records_path(game_root: Path | None = None) -> Path | None:
+    """Return the active `oz_index_records.jsonl` for `game_root` (checking CDN/alternate workspaces too)."""
+    main_rec = cfg.CACHE_DIR / "asset_map" / "oz_index_records.jsonl"
+    main_state = cfg.CACHE_DIR / "asset_map" / "oz_index_blk_state.json"
+    groot = Path(game_root) if game_root is not None else cfg.GAME_ROOT
+    ws_rec: Path | None = None
+    if groot:
+        try:
+            files_root = cfg.resolve_files_root(groot)
+        except Exception:
+            files_root = groot
+        if main_rec.is_file() and main_state.is_file():
+            try:
+                st_doc = json.loads(main_state.read_text(encoding="utf-8", errors="ignore"))
+                if st_doc.get("files_root") == str(files_root):
+                    return main_rec
+            except Exception:
+                pass
+        cand_ws = cfg.CACHE_DIR / "workspaces" / _ws_hash(files_root) / "oz_index_records.jsonl"
+        if cand_ws.is_file():
+            ws_rec = cand_ws
+    if ws_rec is not None:
+        return ws_rec
+    if main_rec.is_file():
+        return main_rec
+    return None
 
 
 def sync_ondemand_blks_index(

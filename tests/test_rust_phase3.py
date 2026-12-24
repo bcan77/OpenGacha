@@ -192,13 +192,15 @@ class RustBridgePhase3UnitTests(unittest.TestCase):
             scene_glb = root / "scene.glb"
             tsv_contents: list[str] = []
 
+            seen_cmds: list[list[str]] = []
+
             def fake_run(cmd, **_kw):
-                sub = cmd[1]
-                if sub == "extract-lights":
+                seen_cmds.append(list(cmd))
+                if "extract-lights" in cmd:
                     tp = Path(cmd[cmd.index("--targets-file") + 1])
                     tsv_contents.append(tp.read_text(encoding="utf-8"))
                     Path(cmd[cmd.index("--out") + 1]).write_text('{"map":"MainCityStreet","lights":[]}', encoding="utf-8")
-                elif sub == "export":
+                elif "export" in cmd:
                     Path(cmd[cmd.index("--scene-out") + 1]).write_bytes(b"glTF" + b"\x00" * 16)
                 return _fake_completed(0)
 
@@ -214,6 +216,9 @@ class RustBridgePhase3UnitTests(unittest.TestCase):
             self.assertEqual(got_lights, out_lights)
             self.assertEqual(tsv_contents[0], f"{b1}\tCAB-abcd\n")
             self.assertEqual(got_glb, scene_glb)
+            for c in seen_cmds:
+                self.assertIn("--game", c)
+                self.assertEqual(c[c.index("--game") + 1], "zzz")
 
 
 class ZeroWineZeroVgmstreamRoutingTests(unittest.TestCase):

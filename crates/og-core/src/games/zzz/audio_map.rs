@@ -956,7 +956,7 @@ pub fn extract_voicedata_from_blk(blk_path: &Path) -> Result<Vec<(String, Vec<u8
             if entry.path.ends_with(".resS") || entry.path.ends_with(".resource") {
                 continue;
             }
-            let Ok(sf) = SerializedFile::parse(&entry.data) else {
+            let Ok(sf) = SerializedFile::parse_with_profile(&entry.data, GameProfile::ZenlessZoneZero) else {
                 continue;
             };
             for ta in sf.extract_text_assets(&entry.data) {

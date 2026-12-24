@@ -1344,7 +1344,7 @@ fn scan_one_block(path: &Path, build_jsonl: bool) -> BlkScanRec {
             if entry.path.ends_with(".resS") || entry.path.ends_with(".resource") {
                 continue;
             }
-            let Ok(sf) = SerializedFile::parse(&entry.data) else {
+            let Ok(sf) = SerializedFile::parse_with_profile(&entry.data, GameProfile::HonkaiStarRail) else {
                 continue;
             };
             out.cabs += 1;

@@ -27,11 +27,11 @@ RUST_NATIVE_CONVERT_TYPES = frozenset({
 _RUST_INFO_CACHE: dict[tuple[str, int, int], dict | None] = {}
 
 
-def _emit_lines(text: str, log_cb) -> None:
+def _emit_lines(text: str, log_cb, prefix: str = "[rust]") -> None:
     if text and log_cb is not None:
         for line in text.splitlines():
             if line.strip():
-                log_cb(f"[rust] {line.strip()}")
+                log_cb(f"{prefix} {line.strip()}")
 
 
 def _run_rust(args: list[str], *, timeout: int = 120) -> subprocess.CompletedProcess[str] | None:
@@ -219,7 +219,7 @@ def dump_oz_index_fast(
         _emit_lines(proc.stdout, log_cb)
         if proc.returncode != 0:
             if proc.stderr:
-                _emit_lines(proc.stderr, log_cb)
+                _emit_lines(proc.stderr, log_cb, prefix="[rust:err]")
             return False
         return out_p.is_file() and out_p.stat().st_size > 0
     except Exception as exc:
@@ -528,7 +528,7 @@ def export_blks_fast(
     blk_list_path: Path | None = None
     try:
         args: list[str] = []
-        if game and game.lower() != "zzz":
+        if game:
             args.extend(["--game", game.lower()])
         args.append("export")
         if len(blk_paths) == 1:
@@ -568,7 +568,7 @@ def export_blks_fast(
             return None
         _emit_lines(proc.stdout, log_cb)
         if proc.returncode != 0 and proc.stderr:
-            _emit_lines(proc.stderr, log_cb)
+            _emit_lines(proc.stderr, log_cb, prefix="[rust:err]")
         return proc.returncode
     finally:
         if blk_list_path is not None:
@@ -595,6 +595,8 @@ def extract_map_lights_fast(
     try:
         proc = _run_rust(
             [
+                "--game",
+                "zzz",
                 "extract-lights",
                 "--map-name",
                 str(map_name),
@@ -612,6 +614,8 @@ def extract_map_lights_fast(
         _emit_lines(proc.stdout, log_cb)
         if proc.returncode == 0 and out_p.is_file() and out_p.stat().st_size > 16:
             return out_p
+        if proc.returncode != 0 and proc.stderr:
+            _emit_lines(proc.stderr, log_cb, prefix="[rust:err]")
         return None
     finally:
         tsv_path.unlink(missing_ok=True)
@@ -628,6 +632,7 @@ def export_scene_glb_fast(
     skip_proxies: bool = False,
     include_animations: bool = True,
     sidecar_types: list[str] | None = None,
+    game: str = "zzz",
     log_cb=None,
     timeout: int = 360,
 ) -> Path | None:
@@ -638,7 +643,10 @@ def export_scene_glb_fast(
     out_file.parent.mkdir(parents=True, exist_ok=True)
     blk_list_path: Path | None = None
     try:
-        args: list[str] = ["export"]
+        args: list[str] = []
+        if game:
+            args.extend(["--game", game.lower()])
+        args.append("export")
         if len(blk_paths) == 1:
             args.append(str(Path(blk_paths[0])))
         else:
@@ -672,10 +680,47 @@ def export_scene_glb_fast(
         _emit_lines(proc.stdout, log_cb)
         if proc.returncode == 0 and out_file.is_file() and out_file.stat().st_size > 0:
             return out_file
+        if proc.returncode != 0 and proc.stderr:
+            _emit_lines(proc.stderr, log_cb, prefix="[rust:err]")
         return None
     finally:
         if blk_list_path is not None:
             blk_list_path.unlink(missing_ok=True)
+
+
+def extract_nap_res_dat_fast(
+    blk_path: Path,
+    out_dat: Path | None = None,
+    *,
+    timeout: int = 90,
+) -> bytes | None:
+    """Extract raw ZZZ `NapAssetBundleIndexAsset` (`Res.dat`) bytes natively via `opengacha-rs`."""
+    bin_p = find_rust_bin()
+    src = Path(blk_path)
+    if bin_p is None or not src.is_file():
+        return None
+    tmp_out: Path | None = None
+    target = Path(out_dat) if out_dat is not None else None
+    try:
+        if target is None:
+            with tempfile.NamedTemporaryFile(suffix=".dat", delete=False) as tf:
+                tmp_out = Path(tf.name)
+            target = tmp_out
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        proc = _run_rust(
+            ["--game", "zzz", "res-dat", str(src), "--extract-out", str(target)],
+            timeout=max(30, int(timeout)),
+        )
+        if proc is None or proc.returncode != 0 or not target.is_file():
+            return None
+        raw = target.read_bytes()
+        return raw if len(raw) > 16 else None
+    except Exception:
+        return None
+    finally:
+        if tmp_out is not None:
+            tmp_out.unlink(missing_ok=True)
 
 
 _OGANIM_MAGIC = b"OGANIM01"

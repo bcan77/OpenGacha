@@ -194,6 +194,157 @@ class TestIndexer(unittest.TestCase):
                 retargeted, _ = indexer._read_csharp_str(cab_bin.read_bytes(), 0)
                 self.assertEqual(retargeted, indexer.cfg.to_cli_path(common_base))
 
+    def test_active_index_records_path_finds_workspace_jsonl(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cache_dir = tmp / "cache"
+            game_root = tmp / "cdn_game"
+            blocks_dir = game_root / "ZenlessZoneZero_Data" / "StreamingAssets" / "Blocks"
+            blocks_dir.mkdir(parents=True)
+            files_root = indexer.cfg.resolve_files_root(game_root)
+            ws_dir = cache_dir / "workspaces" / indexer._ws_hash(files_root)
+            ws_dir.mkdir(parents=True)
+            ws_rec = ws_dir / "oz_index_records.jsonl"
+            ws_rec.write_text("{}\n", encoding="utf-8")
+
+            with mock.patch.object(indexer.cfg, "CACHE_DIR", cache_dir):
+                found = indexer.active_index_records_path(game_root)
+                self.assertEqual(found, ws_rec)
+
+    def test_merge_prebuilt_skips_stale_dep_blks_when_complete_and_merges_maps(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            map_dir = tmp / "asset_map"
+            map_dir.mkdir(parents=True)
+            rec = tmp / "recs.jsonl"
+            rows = [
+                {"k": "cab", "blk": "Blocks/pc_prefab.blk", "cab": "CAB-hero", "off": 0, "meshes": 0, "deps": ["cab-mesh1", "cab-mesh2"]},
+                {"k": "cab", "blk": "Blocks/pc_mesh.blk", "cab": "CAB-mesh1", "off": 0, "meshes": 1, "deps": []},
+                {"k": "cab", "blk": "Blocks/pc_mesh.blk", "cab": "CAB-mesh2", "off": 0, "meshes": 1, "deps": []},
+                {"k": "ab", "blk": "Blocks/pc_prefab.blk", "cab": "CAB-hero", "key": "111", "type": "GameObject", "name": "Monster_TestBoss"},
+                {"k": "ab", "blk": "Blocks/pc_mesh.blk", "cab": "CAB-mesh1", "key": "222", "type": "Mesh", "name": "SeparateMesh_Monster_TestBoss_Body"},
+                {"k": "ab", "blk": "Blocks/pc_mesh.blk", "cab": "CAB-mesh2", "key": "333", "type": "Mesh", "name": "SeparateMesh_Monster_TestBoss_Head"},
+                {"k": "lod", "blk": "Blocks/pc_prefab.blk", "cab": "CAB-hero", "go": "Body", "mesh_path": "Assets/SeparateMesh_Monster_TestBoss_Body.mesh"},
+                {"k": "lod", "blk": "Blocks/pc_prefab.blk", "cab": "CAB-hero", "go": "Head", "mesh_path": "Assets/SeparateMesh_Monster_TestBoss_Head.mesh"},
+                {"k": "scene", "blk": "Blocks/pc_map.blk", "cab": "BuildPlayer-Stage_TestMap"},
+            ]
+            rec.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            fake_ents = {
+                "monsters": {
+                    "Monster_TestBoss": {
+                        "prefab_blk": "Blocks/android_old.blk",
+                        "prefab_cab": "CAB-hero",
+                        "prefab_key": "111",
+                        "extra_cabs": ["CAB-mesh1", "CAB-mesh2"],
+                        "mesh_blks": ["Blocks/android_mesh.blk"],
+                        "dep_blks": ["android_dep.blk"],
+                        "bundle_hashes": ["999"],
+                    },
+                    "Monster_Incomplete": {
+                        "prefab_blk": "Blocks/android_inc.blk",
+                        "prefab_cab": "CAB-inc",
+                        "prefab_key": "444",
+                        "extra_cabs": ["CAB-inc-m1"],
+                        "mesh_blks": ["Blocks/android_inc_m.blk"],
+                        "dep_blks": ["android_inc_dep.blk"],
+                        "bundle_hashes": ["888"],
+                    },
+                }
+            }
+            fake_maps = {
+                "maps": {
+                    "Stage_TestMap": {
+                        "base_scene": {"blk": "Blocks/android_map.blk", "cab": "BuildPlayer-Stage_TestMap"},
+                        "streaming": {"manifest_blk": "Blocks/st.blk", "blks": ["Blocks/st1.blk"], "cabs": ["CAB-s1"], "hashes": ["555"], "resolved_count": 1},
+                        "dep_blks": ["android_map_dep.blk"],
+                        "bundle_hashes": ["777"],
+                    }
+                }
+            }
+            fake_prebuilt = {
+                "oz_entities_index.json": fake_ents,
+                "oz_maps_index.json": fake_maps,
+                "oz_characters_index.json": {"characters": {}},
+                "oz_media_index.json": {},
+                "fonts_index_auto.json": {"blocks": []},
+                "shaders_index_auto.json": {"blocks": []},
+            }
+            with (
+                mock.patch.object(indexer, "PREBUILT_INDEX_ZIP", rec),
+                mock.patch.object(indexer, "_read_prebuilt_json", side_effect=lambda fn: fake_prebuilt.get(fn, {})),
+                mock.patch.object(indexer, "validate_and_repair_indexes"),
+                mock.patch.object(indexer.cfg, "CACHE_DIR", tmp),
+            ):
+                indexer._build_oz_indexes_from_jsonl(
+                    rec, map_dir, tmp, write_cab_map=False, merge_prebuilt=True
+                )
+
+            ents = json.loads((map_dir / "oz_entities_index.json").read_text(encoding="utf-8"))
+            boss = ents["monsters"]["Monster_TestBoss"]
+            self.assertNotIn("android_dep.blk", boss["dep_blks"])
+            self.assertNotIn("Blocks/android_mesh.blk", boss["mesh_blks"])
+            self.assertIn("999", boss["bundle_hashes"])
+            inc = ents["monsters"]["Monster_Incomplete"]
+            self.assertIn("android_inc_dep.blk", inc["dep_blks"])
+
+            maps = json.loads((map_dir / "oz_maps_index.json").read_text(encoding="utf-8"))
+            st_map = maps["maps"]["Stage_TestMap"]
+            self.assertEqual(st_map["base_scene"]["blk"], "Blocks/pc_map.blk")
+            self.assertEqual(st_map["streaming"]["blks"], ["Blocks/st1.blk"])
+            self.assertIn("777", st_map["bundle_hashes"])
+            self.assertIn("android_map_dep.blk", st_map["dep_blks"])
+
+    def test_export_oz_entry_forwards_pulled_blks_and_sibling_weapon_refs(self):
+        from openzenless import exporters
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pulled_blk = tmp / "pc_resolved.blk"
+            pulled_blk.write_bytes(b"blk")
+            captured: dict = {}
+
+            def fake_ensure(_root, req_blks, path_hashes=(), bundle_hashes=(), **_kw):
+                captured["req_blks"] = list(req_blks)
+                captured["path_hashes"] = list(path_hashes)
+                captured["bundle_hashes"] = list(bundle_hashes)
+                return [pulled_blk]
+
+            def fake_rust(*_args, extra_blks=(), **_kw):
+                captured["extra_blks"] = list(extra_blks)
+                return 0
+
+            entries = {
+                "Avatar_Female_Size02_Anbi": {
+                    "prefab_blk": "Blocks/old_anbi.blk",
+                    "prefab_key": "101",
+                    "bundle_hashes": ["201"],
+                },
+                "Avatar_Female_Size02_Anbi_Weapon": {
+                    "prefab_blk": "Blocks/old_wpn.blk",
+                    "prefab_key": "102",
+                    "bundle_hashes": ["202"],
+                },
+            }
+            with (
+                mock.patch.object(exporters, "ensure_required_blks", side_effect=fake_ensure),
+                mock.patch.object(exporters, "load_oz_character_index", return_value=entries),
+                mock.patch.object(exporters.rust_bridge, "is_rust_accelerator_available", return_value=True),
+                mock.patch.object(exporters, "_export_oz_entry_rust", side_effect=fake_rust),
+            ):
+                rc = exporters._export_oz_entry(
+                    "Avatar_Female_Size02_Anbi",
+                    entries["Avatar_Female_Size02_Anbi"],
+                    entries,
+                    out_dir=tmp / "out",
+                    game_root=tmp,
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("old_wpn.blk", captured["req_blks"])
+            self.assertIn("102", captured["path_hashes"])
+            self.assertIn("202", captured["bundle_hashes"])
+            self.assertEqual(captured["extra_blks"], [pulled_blk])
+
 
 if __name__ == "__main__":
     unittest.main()

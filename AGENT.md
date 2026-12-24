@@ -1,6 +1,6 @@
 # AGENT.md — OpenGacha Engineering Guide
 
-Authoritative guide for coding agents working in **OpenGacha** (`bcan77/OpenGacha`, v2.4.0).
+Authoritative guide for coding agents working in **OpenGacha** (`bcan77/OpenGacha`, v2.4.1).
 
 ## 1. Architecture Overview
 
@@ -67,7 +67,7 @@ cargo build --release --target x86_64-pc-windows-gnu -p og-cli
 x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/opengacha-rs.exe | grep -i "DLL Name"
 
 # Package Windows portable launcher (.exe)
-bash packaging/build_windows_exe.sh 2.4.0
+bash packaging/build_windows_exe.sh 2.4.1
 
 # Python offline unit & parity tests
 python3 -m unittest discover -s tests -p "test_*.py"

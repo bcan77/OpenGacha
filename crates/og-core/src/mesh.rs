@@ -1884,14 +1884,15 @@ pub fn export_scene_glb_with_options(
                         if let Ok(mb) = UnityMonoBehaviourHeader::parse(&cab.sf, &cab.raw, obj) {
                             let raw_tail = mb.raw_payload(&cab.sf, &cab.raw, obj);
                             if !raw_tail.is_empty() {
-                                if let Some(mname) = extract_nap_lod_mesh_name(raw_tail) {
+                                let mnames = extract_nap_lod_mesh_names(raw_tail);
+                                if !mnames.is_empty() {
                                     if let Some((t_ci, go_obj)) =
                                         ws.resolve_pptr(ci, mb.game_object)
                                     {
                                         lod_mesh_names_by_go
                                             .entry((t_ci, go_obj.path_id))
                                             .or_default()
-                                            .push(mname);
+                                            .extend(mnames);
                                     }
                                 }
                             }
@@ -2007,6 +2008,10 @@ pub fn export_scene_glb_with_options(
             roots = filtered;
         }
     }
+
+    // Deduplicate identical CAB roots when the same CAB appears in multiple .blk containers.
+    let mut seen_root_cabs: HashSet<(&str, i64)> = HashSet::new();
+    roots.retain(|&(ci, pid)| seen_root_cabs.insert((ws.files[ci].name_lower.as_str(), pid)));
 
     let mut b = GlbBuilder::default();
     let mut tr_to_node: HashMap<(usize, i64), usize> = HashMap::new();
@@ -2397,12 +2402,22 @@ pub fn export_scene_glb_with_options(
                     }
                 }
             }
-        } else if let Some((mf_ci, mesh_pptr)) = mf_by_go
-            .get(&go_key)
-            .filter(|(_, mp)| !mp.is_null())
-            .or_else(|| nap_mesh_by_go.get(&go_key))
-        {
-            if let Some((m_ci, m_obj)) = ws.resolve_pptr(*mf_ci, *mesh_pptr) {
+        } else {
+            let mf_resolved = mf_by_go
+                .get(&go_key)
+                .filter(|(_, mp)| !mp.is_null())
+                .or_else(|| nap_mesh_by_go.get(&go_key))
+                .and_then(|&(mf_ci, mp)| ws.resolve_pptr(mf_ci, mp))
+                .or_else(|| {
+                    lod_mesh_names_by_go.get(&go_key).and_then(|cands| {
+                        cands.iter().find_map(|cand| {
+                            mesh_by_name_lc
+                                .get(cand)
+                                .map(|&(mc, mo)| (mc, &ws.files[mc].sf.objects[mo]))
+                        })
+                    })
+                });
+            if let Some((m_ci, m_obj)) = mf_resolved {
                 if seen_mesh_keys.insert((m_ci, m_obj.path_id)) {
                     unique_mesh_keys.push((m_ci, m_obj.path_id));
                 }
@@ -2627,14 +2642,22 @@ pub fn export_scene_glb_with_options(
                     b.nodes[node_idx]["skin"] = json!(skin_idx);
                 }
             }
-        } else if let Some((mf_ci, mesh_pptr)) = mf_by_go
-            .get(&go_key)
-            .filter(|(_, mp)| !mp.is_null())
-            .or_else(|| nap_mesh_by_go.get(&go_key))
-        {
-            let Some((m_ci, m_obj)) = ws.resolve_pptr(*mf_ci, *mesh_pptr) else {
-                continue;
-            };
+        } else {
+            let mf_resolved = mf_by_go
+                .get(&go_key)
+                .filter(|(_, mp)| !mp.is_null())
+                .or_else(|| nap_mesh_by_go.get(&go_key))
+                .and_then(|&(mf_ci, mp)| ws.resolve_pptr(mf_ci, mp))
+                .or_else(|| {
+                    lod_mesh_names_by_go.get(&go_key).and_then(|cands| {
+                        cands.iter().find_map(|cand| {
+                            mesh_by_name_lc
+                                .get(cand)
+                                .map(|&(mc, mo)| (mc, &ws.files[mc].sf.objects[mo]))
+                        })
+                    })
+                });
+            if let Some((m_ci, m_obj)) = mf_resolved {
             let mat_idxs: Vec<Option<usize>> = mr_by_go
                 .get(&go_key)
                 .map(|(mr_ci, mr)| {
@@ -2665,6 +2688,7 @@ pub fn export_scene_glb_with_options(
                     node_morphs.insert(node_idx, mm.clone());
                 }
             }
+            }
         }
     }
 
@@ -2683,6 +2707,7 @@ pub fn export_scene_glb_with_options(
     if has_anim_objs {
         let tos = build_workspace_tos(ws, false);
         let mut anim_jobs: Vec<(usize, usize)> = Vec::new();
+        let mut seen_anim_cabs: HashSet<(&str, i64)> = HashSet::new();
         for (ci, cab) in ws.files.iter().enumerate() {
             let cab_anim_ok = match &opts.anim_hash_filter {
                 None => true,
@@ -2700,7 +2725,9 @@ pub fn export_scene_glb_with_options(
                             }
                         }
                     }
-                    anim_jobs.push((ci, oi));
+                    if seen_anim_cabs.insert((cab.name_lower.as_str(), obj.path_id)) {
+                        anim_jobs.push((ci, oi));
+                    }
                 }
             }
         }
@@ -2760,23 +2787,40 @@ pub fn export_scene_glb_with_options(
     })
 }
 
-/// Extract the lowercase mesh stem from a ZZZ `NapLodController` MonoBehaviour raw payload
-/// containing a path like `Assets/.../<MeshName>.mesh`.
-fn extract_nap_lod_mesh_name(raw: &[u8]) -> Option<String> {
+/// Extract all unique lowercase mesh stems from a ZZZ `NapLodController` MonoBehaviour payload,
+/// skipping `hairshadow` entries and prioritizing LOD0 (non-`_lod1`/`_lod2`/`_lod3`) stems first.
+fn extract_nap_lod_mesh_names(raw: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(raw);
-    let mesh_pos = text.to_ascii_lowercase().find(".mesh")?;
-    let before = &text[..mesh_pos];
-    let after_assets = before.rfind("Assets").map(|i| &before[i..]).unwrap_or(before);
-    let stem = after_assets
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.');
-    if stem.len() >= 2 {
-        Some(stem.to_ascii_lowercase())
-    } else {
-        None
+    let text_lc = text.to_ascii_lowercase();
+    let mut lod0: Vec<String> = Vec::new();
+    let mut lod_fallback: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = text_lc[search_from..].find(".mesh") {
+        let mesh_pos = search_from + rel;
+        search_from = mesh_pos + 5;
+        let before = &text[..mesh_pos];
+        let after_assets = before.rfind("Assets").map(|i| &before[i..]).unwrap_or(before);
+        let stem = after_assets
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.');
+        if stem.len() < 2 {
+            continue;
+        }
+        let stem_lc = stem.to_ascii_lowercase();
+        if stem_lc.contains("hairshadow") || !seen.insert(stem_lc.clone()) {
+            continue;
+        }
+        if stem_lc.ends_with("_lod1") || stem_lc.ends_with("_lod2") || stem_lc.ends_with("_lod3") {
+            lod_fallback.push(stem_lc);
+        } else {
+            lod0.push(stem_lc);
+        }
     }
+    lod0.extend(lod_fallback);
+    lod0
 }
 
 fn resolve_anim_node(idx: &NodePathIndex, root_nodes: &[usize], path_hash: u32) -> Option<usize> {

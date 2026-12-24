@@ -1,4 +1,4 @@
--- Cloudflare D1 (SQLite) schema for OpenZenless opt-in telemetry & private admin dashboard.
+-- Cloudflare D1 (SQLite) schema for OpenGacha opt-in telemetry & private admin console.
 
 CREATE TABLE IF NOT EXISTS daily_pings (
     day TEXT NOT NULL,
@@ -17,11 +17,16 @@ CREATE TABLE IF NOT EXISTS export_events (
     client_hash TEXT NOT NULL,
     os TEXT NOT NULL DEFAULT 'other',
     version TEXT NOT NULL DEFAULT '',
+    game TEXT NOT NULL DEFAULT 'zzz',
+    item_name TEXT NOT NULL DEFAULT '',
+    engine TEXT NOT NULL DEFAULT '',
+    source_kind TEXT NOT NULL DEFAULT '',
     category TEXT NOT NULL DEFAULT 'general',
     status TEXT NOT NULL DEFAULT 'done',
     duration_ms INTEGER NOT NULL DEFAULT 0,
     item_count INTEGER NOT NULL DEFAULT 1,
     error_code TEXT NOT NULL DEFAULT '',
+    log_tail TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
 
@@ -50,4 +55,12 @@ CREATE TABLE IF NOT EXISTS rate_limits (
     client_hash TEXT NOT NULL,
     event_count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (day, client_hash)
+);
+
+CREATE TABLE IF NOT EXISTS admin_sessions (
+    token_hash TEXT PRIMARY KEY,
+    label TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER NOT NULL
 );

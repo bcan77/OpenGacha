@@ -140,6 +140,7 @@ pub struct SerializedFile {
     pub version: u32,
     pub unity_version: String,
     pub version_tuple: [u32; 4],
+    pub game_profile: GameProfile,
     pub target_platform: i32,
     pub little_endian: bool,
     pub data_offset: u64,
@@ -654,6 +655,11 @@ pub fn class_id_from_name(name: &str) -> Option<i32> {
 impl SerializedFile {
     /// Parse a decompressed Unity `SerializedFile` (`CAB-*`) table of contents.
     pub fn parse(raw: &[u8]) -> Result<Self> {
+        Self::parse_with_profile(raw, GameProfile::Auto)
+    }
+
+    /// Parse a decompressed Unity `SerializedFile` (`CAB-*`) tagged with its `GameProfile`.
+    pub fn parse_with_profile(raw: &[u8], game_profile: GameProfile) -> Result<Self> {
         let mut cur = BinReader::new(raw, false); // Header is big-endian
         let mut metadata_size = cur.read_u32()?;
         let mut file_size = u64::from(cur.read_u32()?);
@@ -837,6 +843,7 @@ impl SerializedFile {
             version,
             unity_version,
             version_tuple,
+            game_profile,
             target_platform,
             little_endian,
             data_offset,
@@ -846,6 +853,74 @@ impl SerializedFile {
             externals,
             object_lookup,
         })
+    }
+
+    /// Returns true when this `SerializedFile` uses Zenless Zone Zero's Unity 2019.4.40f1+ layout.
+    #[inline]
+    pub fn is_zzz(&self) -> bool {
+        match self.game_profile {
+            GameProfile::ZenlessZoneZero => true,
+            GameProfile::HonkaiStarRail
+            | GameProfile::GenshinImpact
+            | GameProfile::HonkaiImpact3
+            | GameProfile::UnityGeneric => false,
+            GameProfile::Auto => {
+                self.version_tuple[0] >= 2020
+                    || (self.version_tuple[0] == 2019
+                        && self.version_tuple[1] == 4
+                        && self.version_tuple[2] >= 40)
+            }
+        }
+    }
+
+    /// Returns true when this `SerializedFile` uses Honkai: Star Rail's Unity 2019.4.34f1 layout.
+    #[inline]
+    pub fn is_hsr(&self) -> bool {
+        match self.game_profile {
+            GameProfile::HonkaiStarRail => true,
+            GameProfile::ZenlessZoneZero
+            | GameProfile::GenshinImpact
+            | GameProfile::HonkaiImpact3
+            | GameProfile::UnityGeneric => false,
+            GameProfile::Auto => {
+                self.version_tuple[0] == 2019
+                    && self.version_tuple[1] == 4
+                    && self.version_tuple[2] < 40
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_unit_test(
+        version: u32,
+        version_tuple: [u32; 4],
+        game_profile: GameProfile,
+        class_id: i32,
+        byte_size: usize,
+    ) -> Self {
+        Self {
+            version,
+            unity_version: format!(
+                "{}.{}.{}f1",
+                version_tuple[0], version_tuple[1], version_tuple[2]
+            ),
+            version_tuple,
+            game_profile,
+            target_platform: 19,
+            little_endian: true,
+            data_offset: 0,
+            types: Vec::new(),
+            class_ids: vec![class_id],
+            objects: vec![UnityObjectInfo {
+                path_id: 1,
+                byte_start: 0,
+                byte_size: byte_size as u32,
+                type_id: 0,
+                class_id,
+            }],
+            externals: Vec::new(),
+            object_lookup: HashMap::from([(1, 0)]),
+        }
     }
 
     #[inline]
@@ -1266,8 +1341,8 @@ fn read_renderer_base(
         if ver[0] > 2019 || (ver[0] == 2019 && ver[1] >= 3) {
             let _ray_tracing_mode = r.read_u8()?;
         }
-        // ZZZ (Unity 2020+) always serializes m_RayTraceProcedural
-        if ver[0] >= 2020 {
+        // ZZZ (2019.4.40f1 custom fork) and Unity 2020+ always serialize m_RayTraceProcedural
+        if sf.is_zzz() || ver[0] >= 2020 {
             let _ray_trace_procedural = r.read_u8()?;
         }
         if ver[0] > 2023 || (ver[0] == 2023 && ver[1] >= 2) {
@@ -1345,16 +1420,18 @@ fn read_renderer_base(
         let _sorting_layer2 = r.read_i16()?;
         let _sorting_order = r.read_i16()?;
         r.align4();
-        // ZZZ flags (4 bytes) / HSR 2019.4 extra renderer trailer (8 bytes)
-        let _need_hiz_culling = r.read_bool()?;
-        let _high_shading_rate = r.read_bool()?;
-        let _ray_tracing_layer_mask = r.read_bool()?;
-        r.align4();
-        if ver[0] < 2020 {
-            let _hsr_extra = r.read_u32()?;
-        }
-        if sf.type_hash_matches(obj, &["BFA28DBFE9993C2ABE21B3408666CFD3"]) {
-            let _culling_distance = r.read_f32()?;
+        if sf.is_zzz() {
+            let _need_hiz_culling = r.read_bool()?;
+            let _high_shading_rate = r.read_bool()?;
+            let _ray_tracing_layer_mask = r.read_bool()?;
+            r.align4();
+            if sf.type_hash_matches(obj, &["BFA28DBFE9993C2ABE21B3408666CFD3"]) {
+                let _culling_distance = r.read_f32()?;
+            }
+        } else if sf.is_hsr() {
+            // HSR 2019.4.34f1 8-byte extra renderer trailer
+            let _hsr_extra_0 = r.read_u32()?;
+            let _hsr_extra_1 = r.read_u32()?;
         }
     }
 
@@ -1428,8 +1505,8 @@ impl UnitySkinnedMeshRenderer {
             bones.push(r.read_pptr(sf.version)?);
         }
 
-        // ZZZ (Unity 2020+) field before blend shape weights
-        if sf.version_tuple[0] >= 2020 {
+        // ZZZ (2019.4.40f1 custom fork) field before blend shape weights
+        if sf.is_zzz() {
             let _sorting_fudge = r.read_f32()?;
         }
         let blend_shape_weights =
@@ -1989,6 +2066,14 @@ pub struct UnityWorkspace {
 impl UnityWorkspace {
     /// Decrypt `.blk` files in parallel via Rayon and build an interconnected workspace.
     pub fn load_blk_paths(blk_paths: &[PathBuf]) -> Result<Self> {
+        Self::load_blk_paths_with_profile(blk_paths, GameProfile::Auto)
+    }
+
+    /// Decrypt `.blk` files in parallel with an explicit `GameProfile` for parser dispatch.
+    pub fn load_blk_paths_with_profile(
+        blk_paths: &[PathBuf],
+        profile: GameProfile,
+    ) -> Result<Self> {
         let mut unique_paths: Vec<PathBuf> = Vec::with_capacity(blk_paths.len());
         let mut seen = HashMap::new();
         for p in blk_paths {
@@ -2006,7 +2091,7 @@ impl UnityWorkspace {
             .par_iter()
             .map(|p| {
                 let raw = fs::read(p)?;
-                let bundles = parse_any_bundle(&raw, GameProfile::Auto)?;
+                let bundles = parse_any_bundle(&raw, profile)?;
                 let bname = p
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -2032,7 +2117,7 @@ impl UnityWorkspace {
                         res_map.entry(base).or_insert(entry.data);
                         continue;
                     }
-                    let Ok(sf) = SerializedFile::parse(&entry.data) else {
+                    let Ok(sf) = SerializedFile::parse_with_profile(&entry.data, profile) else {
                         continue;
                     };
                     cab_entries.push((entry.path, base, entry.data, sf));
@@ -2319,6 +2404,7 @@ mod tests {
             version: 22,
             unity_version: "2022.3.20f1".into(),
             version_tuple: [2022, 3, 20, 1],
+            game_profile: GameProfile::Auto,
             target_platform: 13,
             little_endian: true,
             data_offset: 0,
@@ -2342,5 +2428,138 @@ mod tests {
         assert!(text.contains("Shader \"ZZZ/ToonCharacter\""));
         assert!(text.contains("_MainTex (\"Base Map\", 2D) = \"white\" {}"));
         assert!(text.contains("Pass { Name \"ShadowCaster\" }"));
+    }
+
+    fn make_test_sf(version_tuple: [u32; 4], profile: GameProfile, class_id: i32, old_hash: [u8; 16], len: usize) -> SerializedFile {
+        SerializedFile {
+            version: 21,
+            unity_version: format!("{}.{}.{}f1", version_tuple[0], version_tuple[1], version_tuple[2]),
+            version_tuple,
+            game_profile: profile,
+            target_platform: 19,
+            little_endian: true,
+            data_offset: 0,
+            types: vec![SerializedType {
+                class_id,
+                is_stripped: false,
+                script_type_index: -1,
+                script_id: [0; 16],
+                old_type_hash: old_hash,
+            }],
+            class_ids: vec![class_id],
+            objects: vec![UnityObjectInfo {
+                path_id: 1,
+                byte_start: 0,
+                byte_size: len as u32,
+                type_id: 0,
+                class_id,
+            }],
+            externals: Vec::new(),
+            object_lookup: HashMap::from([(1, 0)]),
+        }
+    }
+
+    #[test]
+    fn game_profile_dispatch_distinguishes_zzz_and_hsr_2019_4() {
+        let zzz_auto = make_test_sf([2019, 4, 40, 1], GameProfile::Auto, 137, [0; 16], 0);
+        assert!(zzz_auto.is_zzz());
+        assert!(!zzz_auto.is_hsr());
+        let hsr_auto = make_test_sf([2019, 4, 34, 1], GameProfile::Auto, 137, [0; 16], 0);
+        assert!(!hsr_auto.is_zzz());
+        assert!(hsr_auto.is_hsr());
+        let zzz_explicit = make_test_sf([2019, 4, 34, 1], GameProfile::ZenlessZoneZero, 137, [0; 16], 0);
+        assert!(zzz_explicit.is_zzz());
+        assert!(!zzz_explicit.is_hsr());
+        let hsr_explicit = make_test_sf([2019, 4, 40, 1], GameProfile::HonkaiStarRail, 137, [0; 16], 0);
+        assert!(!hsr_explicit.is_zzz());
+        assert!(hsr_explicit.is_hsr());
+        let u2022_auto = make_test_sf([2022, 3, 20, 1], GameProfile::Auto, 137, [0; 16], 0);
+        assert!(u2022_auto.is_zzz());
+        assert!(!u2022_auto.is_hsr());
+    }
+
+    #[test]
+    fn parses_zzz_2019_4_40_and_hsr_2019_4_34_smr_layouts() {
+        let push_pptr = |b: &mut Vec<u8>, fid: i32, pid: i64| {
+            b.extend_from_slice(&fid.to_le_bytes());
+            b.extend_from_slice(&pid.to_le_bytes());
+        };
+        let bfa2_hash: [u8; 16] = [
+            0xBF, 0xA2, 0x8D, 0xBF, 0xE9, 0x99, 0x3C, 0x2A,
+            0xBE, 0x21, 0xB3, 0x40, 0x86, 0x66, 0xCF, 0xD3,
+        ];
+
+        // Build ZZZ 2019.4.40f1 SMR payload
+        let mut z = Vec::new();
+        push_pptr(&mut z, 0, 100); // game_object
+        z.extend_from_slice(&[1, 1, 1, 1, 1, 1, 1, 3, 0, 0, 0, 0]); // flags + ray_trace_procedural + align4
+        z.extend_from_slice(&1u32.to_le_bytes()); // rendering_layer_mask
+        z.extend_from_slice(&0i32.to_le_bytes()); // renderer_priority
+        z.extend_from_slice(&0xFFFFu16.to_le_bytes()); // lightmap_index
+        z.extend_from_slice(&0xFFFFu16.to_le_bytes()); // lightmap_index_dyn
+        z.extend_from_slice(&[0u8; 32]); // tiling + tiling_dyn
+        z.extend_from_slice(&1i32.to_le_bytes()); // mat_cnt
+        push_pptr(&mut z, 0, 200); // mat[0]
+        z.extend_from_slice(&0u32.to_le_bytes()); // first_submesh + submesh_cnt
+        push_pptr(&mut z, 0, 0); // static_batch_root
+        push_pptr(&mut z, 0, 0); // probe_anchor
+        push_pptr(&mut z, 0, 0); // light_probe_vol_override
+        z.extend_from_slice(&0u32.to_le_bytes()); // sorting_layer_id
+        z.extend_from_slice(&0u32.to_le_bytes()); // sorting_layer2 + sorting_order
+        z.extend_from_slice(&[1, 0, 0xFF, 0]); // ZZZ flags
+        z.extend_from_slice(&0.0f32.to_le_bytes()); // culling_distance (BFA2...)
+        z.extend_from_slice(&0i32.to_le_bytes()); // quality
+        z.extend_from_slice(&[0, 1, 0, 0]); // update_when_offscreen, skin_normals, align4
+        push_pptr(&mut z, 0, 300); // mesh
+        z.extend_from_slice(&1i32.to_le_bytes()); // num_bones
+        push_pptr(&mut z, 0, 400); // bone[0]
+        z.extend_from_slice(&0.0f32.to_le_bytes()); // ZZZ sorting_fudge
+        z.extend_from_slice(&0i32.to_le_bytes()); // blend_shape_weights len
+        push_pptr(&mut z, 0, 500); // root_bone
+
+        let sf_z = make_test_sf([2019, 4, 40, 1], GameProfile::Auto, 137, bfa2_hash, z.len());
+        let smr_z = UnitySkinnedMeshRenderer::parse(&sf_z, &z, &sf_z.objects[0]).unwrap();
+        assert_eq!(smr_z.base.game_object.path_id, 100);
+        assert_eq!(smr_z.base.materials.len(), 1);
+        assert_eq!(smr_z.base.materials[0].path_id, 200);
+        assert_eq!(smr_z.mesh.path_id, 300);
+        assert_eq!(smr_z.bones.len(), 1);
+        assert_eq!(smr_z.bones[0].path_id, 400);
+        assert_eq!(smr_z.root_bone.path_id, 500);
+
+        // Build HSR 2019.4.34f1 SMR payload (no ray_trace_procedural, 8B trailer, no sorting_fudge)
+        let mut h = Vec::new();
+        push_pptr(&mut h, 0, 101);
+        h.extend_from_slice(&[1, 1, 1, 1, 1, 1, 1, 3]); // 8 bytes, no ray_trace_procedural
+        h.extend_from_slice(&1u32.to_le_bytes());
+        h.extend_from_slice(&0i32.to_le_bytes());
+        h.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        h.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        h.extend_from_slice(&[0u8; 32]);
+        h.extend_from_slice(&1i32.to_le_bytes());
+        push_pptr(&mut h, 0, 201);
+        h.extend_from_slice(&0u32.to_le_bytes());
+        push_pptr(&mut h, 0, 0);
+        push_pptr(&mut h, 0, 0);
+        push_pptr(&mut h, 0, 0);
+        h.extend_from_slice(&0u32.to_le_bytes());
+        h.extend_from_slice(&0u32.to_le_bytes());
+        h.extend_from_slice(&0u32.to_le_bytes()); // hsr_extra_0
+        h.extend_from_slice(&0u32.to_le_bytes()); // hsr_extra_1
+        h.extend_from_slice(&0i32.to_le_bytes()); // quality
+        h.extend_from_slice(&[0, 1, 0, 0]);
+        push_pptr(&mut h, 0, 301);
+        h.extend_from_slice(&1i32.to_le_bytes());
+        push_pptr(&mut h, 0, 401);
+        h.extend_from_slice(&0i32.to_le_bytes()); // blend_shape_weights len (no sorting_fudge)
+        push_pptr(&mut h, 0, 501);
+
+        let sf_h = make_test_sf([2019, 4, 34, 1], GameProfile::HonkaiStarRail, 137, [0; 16], h.len());
+        let smr_h = UnitySkinnedMeshRenderer::parse(&sf_h, &h, &sf_h.objects[0]).unwrap();
+        assert_eq!(smr_h.base.game_object.path_id, 101);
+        assert_eq!(smr_h.base.materials[0].path_id, 201);
+        assert_eq!(smr_h.mesh.path_id, 301);
+        assert_eq!(smr_h.bones[0].path_id, 401);
+        assert_eq!(smr_h.root_bone.path_id, 501);
     }
 }
