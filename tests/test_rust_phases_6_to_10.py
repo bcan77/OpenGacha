@@ -9,10 +9,18 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
 
 from openhkrpg import indexer as hsr_idx
-from openzenless import cdn_downloader, diff, rust_bridge, vfx, viewer3d
+from openzenless import cdn_downloader, diff, rust_bridge, vfx
+
+try:
+    from openzenless import viewer3d
+except ImportError:
+    viewer3d = None  # type: ignore[assignment]
 
 
 def _synthetic_res_dat(blocks: list[int], assets: list[tuple[int, int]], bundles: list[tuple[int, int, int, int]]) -> bytes:
@@ -91,6 +99,7 @@ class RustPhases6To9ParityTests(unittest.TestCase):
             py_keys = [(e["category"], e["key"], e["display"], e.get("curated")) for e in py_doc["entries"]]
             self.assertEqual(rs_keys, py_keys)
 
+    @unittest.skipIf(np is None or viewer3d is None, "numpy/viewer3d optional deps not installed")
     def test_phase7_parse_unity_anim_fast_matches_python(self):
         with tempfile.TemporaryDirectory() as td:
             anim_p = Path(td) / "clip.anim"
@@ -211,6 +220,7 @@ class RustPhases6To9ParityTests(unittest.TestCase):
             self.assertEqual(rs_eff, py_eff)
             self.assertEqual(rs_ev, py_ev)
 
+    @unittest.skipIf(np is None or viewer3d is None, "numpy/viewer3d optional deps not installed")
     def test_phase10_decode_glb_scene_fast_matches_python(self):
         import io
         from PIL import Image
