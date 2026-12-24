@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: ["main", "MainLauncher", "ZenlessZoneZero"]
+    branches: ["MainLauncher", "ZenlessZoneZero", "HonkaiStarRail", "main"]
   pull_request:
-    branches: ["main", "MainLauncher", "ZenlessZoneZero"]
+    branches: ["MainLauncher", "ZenlessZoneZero", "HonkaiStarRail", "main"]
 
 jobs:
   verify:

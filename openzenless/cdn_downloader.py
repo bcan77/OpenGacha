@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import Callable, Sequence
 
 from . import config as cfg
+from . import rust_bridge
 
 
 REGIONS: dict[str, dict[str, str]] = {
@@ -326,7 +327,30 @@ def _load_manifest_assets(manifest_meta: dict) -> list[SophonAsset]:
         tmp_c = cache_file.with_suffix(".pb.tmp")
         tmp_c.write_bytes(raw)
         tmp_c.replace(cache_file)
-    assets = _decode_sophon_manifest(raw)
+    assets_json = rust_bridge.decode_sophon_manifest_fast(cache_file)
+    if assets_json is not None:
+        assets = [
+            SophonAsset(
+                name=str(a.get("name") or ""),
+                size=int(a.get("size") or 0),
+                md5=str(a.get("md5") or ""),
+                asset_type=int(a.get("asset_type") or 0),
+                chunks=[
+                    SophonChunk(
+                        name=str(c.get("name") or ""),
+                        decompressed_md5=str(c.get("decompressed_md5") or ""),
+                        offset=int(c.get("offset") or 0),
+                        compressed_size=int(c.get("compressed_size") or 0),
+                        decompressed_size=int(c.get("decompressed_size") or 0),
+                        compressed_md5=str(c.get("compressed_md5") or ""),
+                    )
+                    for c in (a.get("chunks") or ())
+                ],
+            )
+            for a in assets_json
+        ]
+    else:
+        assets = _decode_sophon_manifest(raw)
     _MANIFEST_ASSETS_CACHE[man_id] = assets
     return assets
 
@@ -556,6 +580,7 @@ def download_pc_build(
         return json.dumps(doc, indent=indent)
 
     pending: list[tuple[dict, SophonAsset, Path, str]] = []
+    need_md5: list[tuple[dict, SophonAsset, Path, str]] = []
     total_files = len(selected_jobs)
     total_bytes = sum(a.size for _, a in selected_jobs)
     already_bytes = 0
@@ -572,12 +597,30 @@ def download_pc_build(
                 already_bytes += asset.size
                 done_files += 1
                 continue
-            if not asset.md5 or _file_md5(dst).lower() == asset.md5.lower():
+            if not asset.md5:
                 state_files[rel] = {"size": asset.size, "md5": asset.md5}
                 already_bytes += asset.size
                 done_files += 1
                 continue
+            need_md5.append((man_meta, asset, dst, rel))
+            continue
         pending.append((man_meta, asset, dst, rel))
+
+    if need_md5:
+        verified_rels: set[str] | None = None
+        if len(need_md5) >= 8:
+            verified_rels = rust_bridge.verify_files_md5_fast(
+                dest_root,
+                [(rel, asset.size, asset.md5) for _, asset, _, rel in need_md5],
+            )
+        for man_meta, asset, dst, rel in need_md5:
+            ok = (rel in verified_rels) if verified_rels is not None else (_file_md5(dst).lower() == asset.md5.lower())
+            if ok:
+                state_files[rel] = {"size": asset.size, "md5": asset.md5}
+                already_bytes += asset.size
+                done_files += 1
+            else:
+                pending.append((man_meta, asset, dst, rel))
 
     remaining_bytes = max(0, total_bytes - already_bytes)
     _emit_log(

@@ -410,11 +410,12 @@ impl AudioMap {
         let header_bytes = serde_json::to_vec(&header_val)?;
 
         let tmp_name = format!(
-            "{}.tmp",
+            ".{}.{}.tmp",
             out_path
                 .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or("map.ozam")
+                .unwrap_or("map.ozam"),
+            std::process::id()
         );
         let tmp_path = out_path.with_file_name(tmp_name);
         {
@@ -426,7 +427,7 @@ impl AudioMap {
             w.write_all(&comp_body)?;
             w.flush()?;
         }
-        fs::rename(&tmp_path, out_path)?;
+        crate::atomic_replace_file(&tmp_path, out_path)?;
         Ok(())
     }
 }

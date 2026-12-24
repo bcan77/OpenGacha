@@ -70,6 +70,27 @@ def _remove(path):
         pass
 
 
+def _retry_replace_op(fn, attempts=16, delay=0.5):
+    """Retry transient Windows Defender / handle-teardown sharing violations."""
+    import errno
+    last_exc = None
+    for idx in range(max(1, attempts)):
+        try:
+            return fn()
+        except OSError as exc:
+            last_exc = exc
+            retryable = (
+                isinstance(exc, PermissionError)
+                or getattr(exc, "winerror", None) in (5, 32, 33)
+                or getattr(exc, "errno", None) in (errno.EACCES, errno.EBUSY)
+            )
+            if not retryable or idx + 1 >= attempts:
+                raise
+            time.sleep(delay)
+    if last_exc is not None:
+        raise last_exc
+
+
 def _replace_file(src, dst):
     """Replace dst with src, staging a same-volume copy when crossing drives/filesystems."""
     try:
@@ -115,12 +136,12 @@ def main():
         try:
             if backup:
                 if os.path.exists(backup):
-                    os.remove(backup)
+                    _retry_replace_op(lambda: os.remove(backup))
                 if target and os.path.exists(target):
-                    os.replace(target, backup)
+                    _retry_replace_op(lambda: os.replace(target, backup))
             if target and os.path.exists(target):
-                os.remove(target)
-            _replace_file(new_file, target)
+                _retry_replace_op(lambda: os.remove(target))
+            _retry_replace_op(lambda: _replace_file(new_file, target))
             if target and os.name != "nt":
                 os.chmod(target, 0o755)
         except Exception as exc:

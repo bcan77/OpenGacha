@@ -1,12 +1,14 @@
 //! Multi-game pure-Rust zero-runtime-dependency core for OpenGacha Phase 4.
 
 pub mod anim;
+pub mod anim_parse;
 pub mod audio_decode;
 pub mod bundle;
 pub mod containers;
 pub mod encr;
 pub mod game;
 pub mod games;
+pub mod glb_loader;
 pub mod hash;
 pub mod indexer;
 pub mod lighting;
@@ -74,6 +76,42 @@ pub fn resolve_files_root(game_root: &Path) -> PathBuf {
     game::resolve_files_root_for(game::GameProfile::Auto, game_root)
 }
 
+/// Atomically move `src` onto `dst`, handling Windows `ERROR_ALREADY_EXISTS` / transient locks.
+pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(src, dst)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let mut last_err: Option<io::Error> = None;
+        for attempt in 0..8u64 {
+            match std::fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let retryable = matches!(
+                        err.kind(),
+                        io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                    ) || matches!(err.raw_os_error(), Some(5 | 32 | 33 | 183));
+                    if !retryable || attempt == 7 {
+                        last_err = Some(err);
+                        break;
+                    }
+                    if dst.exists() {
+                        let _ = std::fs::remove_file(dst);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1)));
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| io::Error::other("atomic_replace_file failed"))
+            .into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,6 +136,26 @@ mod tests {
             resolve_files_root(&audio),
             tmp.join("com.HoYoverse.Nap").join("files")
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn atomic_replace_file_overwrites_existing_destination() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("og_atomic_replace_test_{nanos}"));
+        fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("new.tmp");
+        let dst = tmp.join("target.json");
+        fs::write(&dst, b"old-data").unwrap();
+        fs::write(&src, b"new-data").unwrap();
+
+        atomic_replace_file(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"new-data");
 
         let _ = fs::remove_dir_all(&tmp);
     }

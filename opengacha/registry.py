@@ -157,7 +157,7 @@ def _hsr_default_descriptor() -> GameDescriptor:
         status="available",
         accent_color="#38bdf8",
         module_package="openhkrpg",
-        repo_archive_url="",
+        repo_archive_url=f"https://github.com/{cfg.GITHUB_REPO}/archive/refs/heads/HonkaiStarRail.zip",
         components=comps,
         hyp_biz="hkrpg_global",
     )

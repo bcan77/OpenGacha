@@ -167,6 +167,64 @@ class WindowsBootstrapStaticTests(unittest.TestCase):
         helper = (ROOT / "openzenless" / "relaunch.py").read_text(encoding="utf-8", errors="replace")
         self.assertIn("_replace_file", helper)
         self.assertIn("winerror", helper)
+        self.assertIn(r'opengacha\\__init__.py', src)
+        self.assertIn(r'openhkrpg\\__init__.py', src)
+
+    def test_find_rust_bin_prefers_newest_release_over_stale_tools_copy(self):
+        from openzenless import rust_bridge
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            exe = "opengacha-rs.exe" if cfg.is_windows() else "opengacha-rs"
+            tools_dir = base / "tools" / "opengacha-rs"
+            app_dir = base / "app"
+            bundled = app_dir / "bin" / exe
+            stale_tools = tools_dir / exe
+            bundled.parent.mkdir(parents=True)
+            stale_tools.parent.mkdir(parents=True)
+            stale_tools.write_bytes(b"old")
+            bundled.write_bytes(b"new")
+            os.utime(stale_tools, (1_700_000_000, 1_700_000_000))
+            os.utime(bundled, (1_800_000_000, 1_800_000_000))
+
+            old_tools, old_app = cfg.TOOLS_DIR, cfg.APP_DIR
+            cfg.TOOLS_DIR, cfg.APP_DIR = base / "tools", app_dir
+            try:
+                with mock.patch.dict(os.environ, {"OPENGACHA_RS_BIN": "", "OPENZENLESS_RS_BIN": ""}, clear=False):
+                    self.assertEqual(rust_bridge.find_rust_bin(), bundled)
+                    os.utime(stale_tools, (1_900_000_000, 1_900_000_000))
+                    self.assertEqual(rust_bridge.find_rust_bin(), stale_tools)
+            finally:
+                cfg.TOOLS_DIR, cfg.APP_DIR = old_tools, old_app
+
+    def test_helper_retries_windows_sharing_violations(self):
+        ns: dict = {"__name__": "oz_helper_retry_test"}
+        exec(compile(relaunch._HELPER_SOURCE, "<relaunch-helper>", "exec"), ns)
+        calls = {"n": 0}
+
+        def flaky():
+            calls["n"] += 1
+            if calls["n"] < 3:
+                err = PermissionError("sharing violation")
+                err.winerror = 32
+                raise err
+            return "ok"
+
+        with mock.patch.object(ns["time"], "sleep", return_value=None):
+            self.assertEqual(ns["_retry_replace_op"](flaky, attempts=5, delay=0.01), "ok")
+        self.assertEqual(calls["n"], 3)
+
+    def test_hsr_install_detection_and_env_root(self):
+        from openhkrpg import settings as hsr_cfg
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "Star Rail Games"
+            asb = root / "StarRail_Data" / "StreamingAssets" / "Asb" / "Windows"
+            asb.mkdir(parents=True)
+            self.assertTrue(hsr_cfg.is_valid_hsr_game_root(root))
+            self.assertFalse(hsr_cfg.is_valid_hsr_game_root(Path(td) / "empty"))
+            with mock.patch.dict(os.environ, {"HSR_GAME_ROOT": f'"{root}"'}, clear=False):
+                self.assertEqual(hsr_cfg.get_hsr_game_root({"game_root": ""}), root)
 
 
 if __name__ == "__main__":

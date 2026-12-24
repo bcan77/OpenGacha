@@ -1,43 +1,46 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "project": "OpenGacha",
-  "version": "2.0.0",
+  "version": "2.4.0",
   "branches": {
     "MainLauncher": {
-      "role": "Game-agnostic OpenIV-style hub, Endfield UI theme, component installer, packaging, and shared Rust core.",
+      "role": "Primary unified branch: OpenIV-style hub, Endfield theme, shared StudioGameBackend UI, packaging, CI, and multi-game Rust engine (Phases 1-10).",
       "owns": [
         "opengacha.py",
         "opengacha/",
         "Cargo.toml",
         "Cargo.lock",
         "crates/og-acl/",
+        "crates/og-core/src/lib.rs",
+        "crates/og-core/src/anim.rs",
+        "crates/og-core/src/anim_parse.rs",
+        "crates/og-core/src/audio_decode.rs",
         "crates/og-core/src/bundle.rs",
-        "crates/og-core/src/game.rs",
         "crates/og-core/src/containers.rs",
+        "crates/og-core/src/encr.rs",
+        "crates/og-core/src/game.rs",
+        "crates/og-core/src/glb_loader.rs",
         "crates/og-core/src/hash.rs",
+        "crates/og-core/src/indexer.rs",
         "crates/og-core/src/lighting.rs",
         "crates/og-core/src/mesh.rs",
         "crates/og-core/src/mhy.rs",
         "crates/og-core/src/sophon.rs",
         "crates/og-core/src/texture.rs",
         "crates/og-core/src/unity.rs",
-        "crates/og-core/src/anim.rs",
-        "crates/og-core/src/audio_decode.rs",
-        "crates/og-core/src/indexer.rs",
         "crates/og-cli/",
         "assets/brand/",
         "assets/games/",
         "assets/OpenGacha_Header.png",
         "assets/OpenGacha_AppLogo.png",
-        ".github/workflows/release.yml",
-        "docs/WINDOWS_CODE_SIGNING.md",
+        ".github/workflows/",
+        "docs/",
         "packaging/",
         "run.bat",
+        "run.sh",
         "requirements.txt",
         "pyproject.toml",
         "branch_manifest.json",
-        "SWITCHOVER_GUIDE.md",
-        "PATCH_NOTES_v2.0.0.md",
         "README.md"
       ],
       "shared_runtime_helpers": [
@@ -52,7 +55,7 @@
       ]
     },
     "ZenlessZoneZero": {
-      "role": "Zenless Zone Zero module branch downloaded & installed on demand by MainLauncher.",
+      "role": "Zenless Zone Zero module branch installed on demand by standalone launchers.",
       "manifest": "game_module.json",
       "owns": [
         "game_module.json",
@@ -78,18 +81,27 @@
         "crates/og-core/src/games/zzz/",
         "assets/prebuilt_index.zip",
         "assets/toon_presets/",
-        "assets/portraits/",
-        "assets/win64/",
         "texture_sections_index.json"
       ]
     },
-    "future_games_template": {
-      "role": "Future HoYoverse / gacha game branches (GenshinImpact, HonkaiStarRail, HonkaiImpact3) plug into MainLauncher automatically.",
-      "required_files": [
-        "game_module.json",
-        "<game_package>/__init__.py",
-        "crates/og-core/src/games/<game_id>/"
+    "HonkaiStarRail": {
+      "role": "Honkai: Star Rail module branch with isolated settings, Schema v3 ZZZ-parity catalog, portrait store, and ENCR/ACL v1.x support.",
+      "owns": [
+        "openhkrpg/",
+        "crates/og-core/src/games/hsr/"
       ]
     }
+  },
+  "retired_branches": {
+    "rust-v2": "Folded into MainLauncher starting at v2.0.0; deleted locally.",
+    "main": "Legacy OpenZenless v1.x archive branch."
+  },
+  "future_games_template": {
+    "role": "Future HoYoverse / gacha game branches (GenshinImpact, HonkaiImpact3) plug into MainLauncher automatically.",
+    "required_files": [
+      "game_module.json",
+      "<game_package>/__init__.py",
+      "crates/og-core/src/games/<game_id>/"
+    ]
   }
 }

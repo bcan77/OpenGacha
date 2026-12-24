@@ -60,6 +60,10 @@ def _get_icon_block_map() -> dict[str, str]:
         return _ICON_INDEX_CACHE
     idx: dict[str, str] = {}
     doc = hsr_idx.load_hsr_asset_map()
+    if doc and isinstance(doc.get("portrait_icon_blocks"), dict) and doc["portrait_icon_blocks"]:
+        idx = {str(k).lower(): str(v) for k, v in doc["portrait_icon_blocks"].items() if k and v}
+        _ICON_INDEX_CACHE = idx
+        return idx
     if doc and isinstance(doc.get("entries"), list):
         for e in doc["entries"]:
             k = str(e.get("key") or "").lower()

@@ -23,10 +23,54 @@ from openzenless import config as _base_cfg, rust_bridge
 HSR_CACHE_DIR = _base_cfg.DATA_DIR / "cache" / "hsr"
 HSR_ASSET_MAP_PATH = HSR_CACHE_DIR / "hsr_asset_map.json"
 HSR_RAW_INDEX_PATH = HSR_CACHE_DIR / "hsr_index.jsonl"
-HSR_MAP_SCHEMA_VERSION = 2
+HSR_MAP_SCHEMA_VERSION = 3
 
 _ASSET_EXTS = {".block", ".asb", ".blk", ".unity3d", ".bundle"}
 _AUDIO_EXTS = {".pck", ".bnk"}
+
+SPRITE_PACK_LABELS: dict[str, str] = {
+    "ui": "UI Elements & Icons",
+    "quest": "Quest & Mission Art",
+    "mappics": "Map & Minimap Pics",
+    "itemicon": "Item Icons",
+    "itemfigures": "Item Figures",
+    "skillicons": "Character Skill Icons",
+    "rogue": "Simulated Universe UI",
+    "tutorialpic": "Tutorial Illustrations",
+    "bufficon": "Buff & Status Icons",
+    "drawcardpic": "Warp / Splash Art",
+    "pictalkcg": "Story CG & Cutscene Art",
+    "avatarroundicon": "Character Round Portraits",
+    "avatariconteam": "Character Team Portraits",
+    "avataricon": "Character Portraits",
+    "avatarshopicon": "Character Shop Portraits",
+    "monsterfigure": "Enemy & Boss Figures",
+    "mostericon": "Enemy Icons",
+    "monsterroundicon": "Enemy Round Icons",
+    "monstermiddleicon": "Enemy Medium Icons",
+    "emoji": "Chat Stickers & Emojis",
+    "battle": "Combat HUD & Icons",
+    "chronicle": "Travel Log & Events",
+    "gridfight": "Event Minigame Art",
+    "trialrole": "Trial Character Art",
+    "tarotbook": "Tarot & Lore Cards",
+    "travelbrochure": "Travel Brochure Art",
+    "tabicon": "Menu Tab Icons",
+    "mission": "Mission Icons",
+    "collaboration": "Collaboration Art",
+}
+
+_WEAPON_SPRITE_FOLDERS: dict[str, str] = {
+    "lightconemaxfigures": "Light Cone Full Artwork",
+    "lightconemediumicon": "Light Cone Icons",
+    "lightconefigures": "Light Cone Figures",
+    "relicfigures": "Relics & Planar Ornaments",
+}
+
+
+def _friendly_sprite_pack_label(folder: str) -> str:
+    return SPRITE_PACK_LABELS.get(folder) or _clean_token(folder)
+
 
 KNOWN_CHAR_NAMES: dict[str, str] = {
     "blackswan": "Black Swan",
@@ -368,13 +412,20 @@ def classify_hsr_path_detailed(path: str) -> tuple[str, str, str, dict | None]:
     if n.startswith("assets/asbres/story/") and len(parts) >= 5:
         return "Story", "/".join(parts[:5]), f"{_clean_token(parts[3])} • {_clean_token(parts[4])}", None
 
-    # UI / Sprites
-    if n.startswith("assets/asbres/spriteoutput/") and len(parts) >= 5:
+    # Weapons / Light Cones & Relics
+    if n.startswith("assets/asbres/characters/weapon/") and len(parts) >= 5:
+        wid = parts[4]
+        return "Weapons", f"assets/asbres/characters/weapon/{wid}", _clean_token(wid), None
+
+    # UI / Sprites (grouped into ZZZ-style packs; Light Cones & Relics routed to Weapons)
+    if n.startswith("assets/asbres/spriteoutput/") and len(parts) >= 4:
         folder = parts[3]
-        stem = Path(parts[-1]).stem
-        return "UI", f"assets/asbres/spriteoutput/{folder}/{stem}", f"{_clean_token(folder)} • {stem}", None
-    if n.startswith("assets/asbres/ui/") and len(parts) >= 5:
-        return "UI", "/".join(parts[:5]), f"{_clean_token(parts[3])} • {_clean_token(parts[4])}", None
+        if folder in _WEAPON_SPRITE_FOLDERS:
+            return "Weapons", f"assets/asbres/spriteoutput/{folder}", _WEAPON_SPRITE_FOLDERS[folder], None
+        return "UI", f"assets/asbres/spriteoutput/{folder}", _friendly_sprite_pack_label(folder), None
+    if n.startswith("assets/asbres/ui/") and len(parts) >= 4:
+        folder = parts[3]
+        return "UI", f"assets/asbres/ui/{folder}", f"UI Prefabs • {_clean_token(folder)}", None
 
     # Everything else goes cleanly to Other
     top = parts[2] if len(parts) >= 3 else parts[0]
@@ -430,8 +481,35 @@ def _aggregate_jsonl_to_map(
     failed_chunks: int = 0,
     elapsed_s: float = 0.0,
 ) -> dict:
+    bin_p = rust_bridge.find_rust_bin()
+    if bin_p is not None and raw_jsonl.is_file():
+        try:
+            proc = subprocess.run(
+                [
+                    str(bin_p), "--game", "hsr", "build-asset-map", str(game_root),
+                    "--from-jsonl", str(raw_jsonl),
+                    "--out", str(out_path),
+                    "--blocks-indexed", str(int(blocks_indexed)),
+                    "--failed-chunks", str(int(failed_chunks)),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=300,
+                **_base_cfg.subprocess_no_window_kwargs(),
+            )
+            if proc.returncode == 0 and out_path.is_file():
+                data = json.loads(out_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(data, dict) and int(data.get("schema_version") or 0) >= HSR_MAP_SCHEMA_VERSION:
+                    return data
+        except Exception:
+            pass
+
     groups: dict[tuple[str, str], dict] = {}
     type_counts: Counter[str] = Counter()
+    portrait_icon_blocks: dict[str, str] = {}
     total_cabs = 0
     total_ab = 0
 
@@ -457,6 +535,14 @@ def _aggregate_jsonl_to_map(
             cab = str(r.get("cab") or "")
             if atype:
                 type_counts[atype] += 1
+            key_low = key.lower().replace("\\", "/")
+            if blk and key_low.startswith("assets/asbres/spriteoutput/avatariconteam/"):
+                stem = Path(key_low).stem
+                if stem:
+                    if "/avatarpre/" in key_low:
+                        portrait_icon_blocks.setdefault(stem, blk)
+                    else:
+                        portrait_icon_blocks[stem] = blk
             cat, gkey, disp, stage_meta = classify_hsr_path_detailed(key)
             gk = (cat, gkey)
             ent = groups.get(gk)
@@ -564,6 +650,7 @@ def _aggregate_jsonl_to_map(
         "total_assets": total_ab,
         "category_counts": dict(cat_counts),
         "type_counts": dict(type_counts.most_common()),
+        "portrait_icon_blocks": portrait_icon_blocks,
         "entries": entries,
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -608,6 +695,50 @@ def build_hsr_asset_map(
 
     if log_cb:
         log_cb(f"[HSR-MAP] Indexing {len(blocks)} container(s) from {asb_dir}...")
+
+    # Fast single-process native Rust Phase 6 pass (no per-chunk subprocess spawns on Windows).
+    fast_args = [
+        str(bin_p), "--game", "hsr", "build-asset-map", str(root),
+        "--out", str(dest_map),
+        "--write-jsonl", str(dest_jsonl),
+        "--chunk-size", str(max(1, int(chunk_size))),
+        "--progress",
+    ]
+    if max_blocks > 0:
+        fast_args.extend(["--max-blocks", str(int(max_blocks))])
+    try:
+        proc = subprocess.Popen(
+            fast_args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            **_base_cfg.subprocess_no_window_kwargs(),
+        )
+        if proc.stdout is not None:
+            for raw_ln in proc.stdout:
+                ln = raw_ln.strip()
+                if not ln:
+                    continue
+                if ln.startswith("PROGRESS "):
+                    frac = ln[9:].split("/", 1)
+                    if len(frac) == 2 and frac[0].isdigit() and frac[1].isdigit():
+                        done_n, tot_n = int(frac[0]), max(1, int(frac[1]))
+                        if progress_cb:
+                            progress_cb(int(done_n * 100 / tot_n), f"Indexed {done_n}/{tot_n} blocks...")
+                elif log_cb:
+                    log_cb(ln)
+        rc = proc.wait(timeout=1800)
+        if rc == 0 and dest_map.is_file():
+            doc = json.loads(dest_map.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(doc, dict) and int(doc.get("schema_version") or 0) >= HSR_MAP_SCHEMA_VERSION:
+                if log_cb:
+                    log_cb(f"[HSR-MAP] DONE in {doc.get('elapsed_s', round(time.monotonic() - t0, 2))}s — {len(doc.get('entries') or [])} clean entries -> {dest_map}")
+                return doc
+    except Exception:
+        pass
 
     failed_chunks = 0
     with dest_jsonl.open("w", encoding="utf-8") as merged_fh:

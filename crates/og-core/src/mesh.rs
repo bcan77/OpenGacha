@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use half::f16;
+use rayon::prelude::*;
 use serde_json::{json, Value};
 
 use crate::anim::{build_workspace_tos, unity_crc32, UnityAnimationClip};
@@ -2152,9 +2153,12 @@ pub fn export_scene_glb_with_options(
 
     // SeparateMesh & cross-CAB skeleton healing: ensure any bone Transform referenced by a
     // SkinnedMeshRenderer has its ancestor root tree built into `b.nodes` / `tr_to_node`.
-    let pending_smr_bones: Vec<(usize, PPtr)> = tr_to_node
-        .keys()
-        .filter_map(|&(tr_ci, tr_pid)| {
+    let mut tr_nodes_ordered: Vec<((usize, i64), usize)> =
+        tr_to_node.iter().map(|(&k, &v)| (k, v)).collect();
+    tr_nodes_ordered.sort_unstable_by_key(|&(_, ni)| ni);
+    let pending_smr_bones: Vec<(usize, PPtr)> = tr_nodes_ordered
+        .iter()
+        .filter_map(|&((tr_ci, tr_pid), _)| {
             let tr = tr_map.get(&(tr_ci, tr_pid))?;
             let (go_ci, go_obj) = ws.resolve_pptr(tr_ci, tr.game_object)?;
             let (smr_ci, smr) = smr_by_go.get(&(go_ci, go_obj.path_id))?;
@@ -2308,9 +2312,164 @@ pub fn export_scene_glb_with_options(
         }
     }
 
-    // Helper cache: Material -> glTF material index, Texture -> encoded PNG
-    let mut tex_cache: HashMap<(usize, i64), Option<Vec<u8>>> = HashMap::new();
+    let mut ordered_nodes: Vec<((usize, i64), usize)> =
+        tr_to_node.iter().map(|(&k, &v)| (k, v)).collect();
+    ordered_nodes.sort_unstable_by_key(|&(_, ni)| ni);
+
+    let root_nm_first = root_nodes
+        .first()
+        .and_then(|&rn| b.nodes[rn].get("name").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let root_nm_lc = root_nm_first.to_ascii_lowercase();
+
+    let resolve_smr_mesh =
+        |go_key: (usize, i64), smr_ci: usize, smr: &UnitySkinnedMeshRenderer| -> Option<(usize, &UnityObjectInfo)> {
+            if !smr.mesh.is_null() {
+                ws.resolve_pptr(smr_ci, smr.mesh)
+            } else {
+                let child_nm = go_map
+                    .get(&go_key)
+                    .map(|g| g.name.as_str())
+                    .unwrap_or("");
+                let mut found: Option<(usize, &UnityObjectInfo)> = None;
+                if let Some(cands) = lod_mesh_names_by_go.get(&go_key) {
+                    for cand in cands {
+                        if let Some(&(mc, mo)) = mesh_by_name_lc.get(cand) {
+                            found = Some((mc, &ws.files[mc].sf.objects[mo]));
+                            break;
+                        }
+                    }
+                }
+                if found.is_none() && !child_nm.is_empty() {
+                    let cl = child_nm.to_ascii_lowercase();
+                    let keys = [
+                        format!("separatemesh_{root_nm_lc}_{cl}"),
+                        format!("separatemesh_{root_nm_lc}_model_{cl}"),
+                        cl,
+                    ];
+                    for k in &keys {
+                        if let Some(&(mc, mo)) = mesh_by_name_lc.get(k) {
+                            found = Some((mc, &ws.files[mc].sf.objects[mo]));
+                            break;
+                        }
+                    }
+                }
+                if found.is_none() {
+                    found = nap_mesh_by_go
+                        .get(&go_key)
+                        .and_then(|&(sc, mp)| ws.resolve_pptr(sc, mp));
+                }
+                found
+            }
+        };
+
+    // Pre-collect unique material and mesh references in deterministic node order,
+    // then parse materials, decode+PNG-encode textures, and parse meshes in parallel.
+    let mut seen_mat_keys: HashSet<(usize, i64)> = HashSet::new();
+    let mut unique_mat_keys: Vec<(usize, i64)> = Vec::new();
+    let mut seen_mesh_keys: HashSet<(usize, i64)> = HashSet::new();
+    let mut unique_mesh_keys: Vec<(usize, i64)> = Vec::new();
+    for &((tr_ci, tr_pid), _) in &ordered_nodes {
+        let Some(tr) = tr_map.get(&(tr_ci, tr_pid)) else {
+            continue;
+        };
+        let Some((go_ci, go_obj)) = ws.resolve_pptr(tr_ci, tr.game_object) else {
+            continue;
+        };
+        let go_key = (go_ci, go_obj.path_id);
+        if opts.skip_proxies {
+            if let Some(go) = go_map.get(&go_key) {
+                if is_proxy_object_name(&go.name) {
+                    continue;
+                }
+            }
+        }
+        if let Some((smr_ci, smr)) = smr_by_go.get(&go_key) {
+            if let Some((m_ci, m_obj)) = resolve_smr_mesh(go_key, *smr_ci, smr) {
+                if seen_mesh_keys.insert((m_ci, m_obj.path_id)) {
+                    unique_mesh_keys.push((m_ci, m_obj.path_id));
+                }
+                for &mp in &smr.base.materials {
+                    if let Some((mat_ci, mat_obj)) = ws.resolve_pptr(*smr_ci, mp) {
+                        if seen_mat_keys.insert((mat_ci, mat_obj.path_id)) {
+                            unique_mat_keys.push((mat_ci, mat_obj.path_id));
+                        }
+                    }
+                }
+            }
+        } else if let Some((mf_ci, mesh_pptr)) = mf_by_go
+            .get(&go_key)
+            .filter(|(_, mp)| !mp.is_null())
+            .or_else(|| nap_mesh_by_go.get(&go_key))
+        {
+            if let Some((m_ci, m_obj)) = ws.resolve_pptr(*mf_ci, *mesh_pptr) {
+                if seen_mesh_keys.insert((m_ci, m_obj.path_id)) {
+                    unique_mesh_keys.push((m_ci, m_obj.path_id));
+                }
+                if let Some((mr_ci, mr)) = mr_by_go.get(&go_key) {
+                    for &mp in &mr.base.materials {
+                        if let Some((mat_ci, mat_obj)) = ws.resolve_pptr(*mr_ci, mp) {
+                            if seen_mat_keys.insert((mat_ci, mat_obj.path_id)) {
+                                unique_mat_keys.push((mat_ci, mat_obj.path_id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let parsed_mats: HashMap<(usize, i64), UnityMaterial> = unique_mat_keys
+        .par_iter()
+        .filter_map(|&(m_ci, m_pid)| {
+            let cab = &ws.files[m_ci];
+            let m_obj = cab.sf.object_by_path_id(m_pid)?;
+            let umat = UnityMaterial::parse(&cab.sf, &cab.raw, m_obj).ok()?;
+            Some(((m_ci, m_pid), umat))
+        })
+        .collect();
+
+    let mut seen_tex_keys: HashSet<(usize, i64)> = HashSet::new();
+    let mut unique_tex_keys: Vec<(usize, i64)> = Vec::new();
+    for &(m_ci, m_pid) in &unique_mat_keys {
+        if let Some(umat) = parsed_mats.get(&(m_ci, m_pid)) {
+            if let Some(tpptr) = umat.primary_diffuse_texture() {
+                if let Some((t_ci, t_obj)) = ws.resolve_pptr(m_ci, tpptr) {
+                    if seen_tex_keys.insert((t_ci, t_obj.path_id)) {
+                        unique_tex_keys.push((t_ci, t_obj.path_id));
+                    }
+                }
+            }
+        }
+    }
+
+    let tex_cache: HashMap<(usize, i64), Option<Vec<u8>>> = unique_tex_keys
+        .par_iter()
+        .map(|&(t_ci, t_pid)| {
+            let tcab = &ws.files[t_ci];
+            let bytes = tcab.sf.object_by_path_id(t_pid).and_then(|t_obj| {
+                let utex = UnityTexture2D::parse(&tcab.sf, &tcab.raw, t_obj).ok()?;
+                let img = decode_texture_rgba_in_cab(&utex, Some(ws), Some(t_ci)).ok()?;
+                encode_png_rgba(&img).ok()
+            });
+            ((t_ci, t_pid), bytes)
+        })
+        .collect();
+
+    let parsed_meshes: HashMap<(usize, i64), UnityMesh> = unique_mesh_keys
+        .par_iter()
+        .filter_map(|&(m_ci, m_pid)| {
+            let cab = &ws.files[m_ci];
+            let m_obj = cab.sf.object_by_path_id(m_pid)?;
+            let umesh =
+                UnityMesh::parse_in_cab(&cab.sf, &cab.raw, m_obj, Some(ws), Some(m_ci)).ok()?;
+            Some(((m_ci, m_pid), umesh))
+        })
+        .collect();
+
+    // Helper cache: Material -> glTF material index, Texture -> pre-encoded PNG
     let mut mat_cache: HashMap<(usize, i64), usize> = HashMap::new();
+    let mut counted_tex: HashSet<(usize, i64)> = HashSet::new();
     let mut tex_exported = 0usize;
 
     let mut resolve_mat = |b: &mut GlbBuilder, src_ci: usize, mat_pptr: PPtr| -> Option<usize> {
@@ -2318,8 +2477,7 @@ pub fn export_scene_glb_with_options(
         if let Some(&cached) = mat_cache.get(&(m_ci, m_obj.path_id)) {
             return Some(cached);
         }
-        let cab = &ws.files[m_ci];
-        let umat = UnityMaterial::parse(&cab.sf, &cab.raw, m_obj).ok()?;
+        let umat = parsed_mats.get(&(m_ci, m_obj.path_id))?;
         let base_color = umat
             .colors
             .iter()
@@ -2328,17 +2486,13 @@ pub fn export_scene_glb_with_options(
             .unwrap_or([1.0, 1.0, 1.0, 1.0]);
         let png_rgba = if let Some(tpptr) = umat.primary_diffuse_texture() {
             if let Some((t_ci, t_obj)) = ws.resolve_pptr(m_ci, tpptr) {
-                tex_cache
-                    .entry((t_ci, t_obj.path_id))
-                    .or_insert_with(|| {
-                        let tcab = &ws.files[t_ci];
-                        let utex = UnityTexture2D::parse(&tcab.sf, &tcab.raw, t_obj).ok()?;
-                        let img = decode_texture_rgba_in_cab(&utex, Some(ws), Some(t_ci)).ok()?;
-                        let bytes = encode_png_rgba(&img).ok()?;
-                        tex_exported += 1;
-                        Some(bytes)
-                    })
-                    .clone()
+                let bytes = tex_cache
+                    .get(&(t_ci, t_obj.path_id))
+                    .and_then(|o| o.clone());
+                if bytes.is_some() && counted_tex.insert((t_ci, t_obj.path_id)) {
+                    tex_exported += 1;
+                }
+                bytes
             } else {
                 None
             }
@@ -2347,7 +2501,7 @@ pub fn export_scene_glb_with_options(
         };
         let (alpha_mode, alpha_cutoff) = umat.alpha_mode();
         let idx = b.add_material(&GlbMaterialInput {
-            name: umat.name,
+            name: umat.name.clone(),
             png_rgba,
             base_color,
             alpha_mode,
@@ -2362,7 +2516,7 @@ pub fn export_scene_glb_with_options(
     let mut mesh_cache: HashMap<(usize, i64, Vec<Option<usize>>), Option<usize>> = HashMap::new();
     let mut node_morphs: HashMap<usize, MorphTargetLookup> = HashMap::new();
 
-    for (&(tr_ci, tr_pid), &node_idx) in &tr_to_node {
+    for &((tr_ci, tr_pid), node_idx) in &ordered_nodes {
         let Some(tr) = tr_map.get(&(tr_ci, tr_pid)) else {
             continue;
         };
@@ -2381,56 +2535,18 @@ pub fn export_scene_glb_with_options(
         // SkinnedMeshRenderer takes priority over MeshFilter
         if let Some((smr_ci, smr)) = smr_by_go.get(&go_key) {
             let dbg = std::env::var_os("OG_DEBUG_SCENE").is_some();
-            let resolved_mesh: Option<(usize, &UnityObjectInfo)> = if !smr.mesh.is_null() {
-                ws.resolve_pptr(*smr_ci, smr.mesh)
-            } else {
-                let child_nm = go_map
-                    .get(&go_key)
-                    .map(|g| g.name.as_str())
-                    .unwrap_or("");
-                let root_nm = root_nodes
-                    .first()
-                    .and_then(|&rn| b.nodes[rn].get("name").and_then(|v| v.as_str()))
-                    .unwrap_or("");
-                let mut found: Option<(usize, &UnityObjectInfo)> = None;
-                if let Some(cands) = lod_mesh_names_by_go.get(&go_key) {
-                    for cand in cands {
-                        if let Some(&(mc, mo)) = mesh_by_name_lc.get(cand) {
-                            found = Some((mc, &ws.files[mc].sf.objects[mo]));
-                            break;
-                        }
-                    }
-                }
-                if found.is_none() && !child_nm.is_empty() {
-                    let cl = child_nm.to_ascii_lowercase();
-                    let rl = root_nm.to_ascii_lowercase();
-                    let keys = [
-                        format!("separatemesh_{rl}_{cl}"),
-                        format!("separatemesh_{rl}_model_{cl}"),
-                        cl,
-                    ];
-                    for k in &keys {
-                        if let Some(&(mc, mo)) = mesh_by_name_lc.get(k) {
-                            found = Some((mc, &ws.files[mc].sf.objects[mo]));
-                            break;
-                        }
-                    }
-                }
-                if found.is_none() {
-                    found = nap_mesh_by_go
-                        .get(&go_key)
-                        .and_then(|&(sc, mp)| ws.resolve_pptr(sc, mp));
-                }
-                if dbg {
-                    let nm = found.map(|(mc, mo)| ws.files[mc].sf.read_object_name(&ws.files[mc].raw, mo).unwrap_or_default());
-                    eprintln!(
-                        "[scene-debug] SMR node {node_idx} ('{child_nm}'): null m_Mesh -> nap_lod={:?} resolved={:?}",
-                        lod_mesh_names_by_go.get(&go_key),
-                        nm
-                    );
-                }
-                found
-            };
+            let resolved_mesh = resolve_smr_mesh(go_key, *smr_ci, smr);
+            if dbg && smr.mesh.is_null() {
+                let child_nm = go_map.get(&go_key).map(|g| g.name.as_str()).unwrap_or("");
+                let nm = resolved_mesh.map(|(mc, mo)| {
+                    ws.files[mc].sf.read_object_name(&ws.files[mc].raw, mo).unwrap_or_default()
+                });
+                eprintln!(
+                    "[scene-debug] SMR node {node_idx} ('{child_nm}'): null m_Mesh -> nap_lod={:?} resolved={:?}",
+                    lod_mesh_names_by_go.get(&go_key),
+                    nm
+                );
+            }
             let Some((m_ci, m_obj)) = resolved_mesh else {
                 if dbg {
                     eprintln!("[scene-debug] SMR node {node_idx}: mesh PPtr unresolved (file_id={}, path_id={})", smr.mesh.file_id, smr.mesh.path_id);
@@ -2444,38 +2560,17 @@ pub fn export_scene_glb_with_options(
                 .map(|&mp| resolve_mat(&mut b, *smr_ci, mp))
                 .collect();
             let cache_k = (m_ci, m_obj.path_id, mat_idxs.clone());
-            let mut bind_poses_copy = Vec::new();
-            let glb_mesh_idx = if let Some(&cached) = mesh_cache.get(&cache_k) {
-                if !smr.bones.is_empty() {
-                    if let Ok(umesh) = UnityMesh::parse_in_cab(
-                        &ws.files[m_ci].sf,
-                        &ws.files[m_ci].raw,
-                        m_obj,
-                        Some(ws),
-                        Some(m_ci),
-                    ) {
-                        bind_poses_copy = umesh.bind_poses;
-                    }
+            let Some(umesh) = parsed_meshes.get(&(m_ci, m_obj.path_id)) else {
+                if dbg {
+                    eprintln!("[scene-debug] SMR node {node_idx}: mesh parse failed");
                 }
+                continue;
+            };
+            let bind_poses_ref = &umesh.bind_poses;
+            let glb_mesh_idx = if let Some(&cached) = mesh_cache.get(&cache_k) {
                 cached
             } else {
-                let umesh = match UnityMesh::parse_in_cab(
-                    &ws.files[m_ci].sf,
-                    &ws.files[m_ci].raw,
-                    m_obj,
-                    Some(ws),
-                    Some(m_ci),
-                ) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        if dbg {
-                            eprintln!("[scene-debug] SMR node {node_idx}: mesh parse failed: {e}");
-                        }
-                        continue;
-                    }
-                };
-                bind_poses_copy = umesh.bind_poses.clone();
-                let res = b.append_mesh(&umesh, &mat_idxs)?;
+                let res = b.append_mesh(umesh, &mat_idxs)?;
                 if dbg && res.is_none() {
                     eprintln!("[scene-debug] SMR node {node_idx}: append_mesh returned None (verts={})", umesh.vertices.len());
                 }
@@ -2516,9 +2611,9 @@ pub fn export_scene_glb_with_options(
                 if !skin_joints.is_empty() && skin_joints.len() == smr.bones.len() {
                     joint_total = joint_total.max(skin_joints.len());
                     let mut skin_obj = json!({ "joints": skin_joints });
-                    if bind_poses_copy.len() == skin_joints.len() {
-                        let mut ib_bytes = Vec::with_capacity(bind_poses_copy.len() * 64);
-                        for bp in bind_poses_copy {
+                    if bind_poses_ref.len() == skin_joints.len() {
+                        let mut ib_bytes = Vec::with_capacity(bind_poses_ref.len() * 64);
+                        for &bp in bind_poses_ref {
                             for f in unity_mat4_to_gltf(bp) {
                                 ib_bytes.extend_from_slice(&f.to_le_bytes());
                             }
@@ -2554,16 +2649,10 @@ pub fn export_scene_glb_with_options(
             let glb_mesh_idx = if let Some(&cached) = mesh_cache.get(&cache_k) {
                 cached
             } else {
-                let Ok(umesh) = UnityMesh::parse_in_cab(
-                    &ws.files[m_ci].sf,
-                    &ws.files[m_ci].raw,
-                    m_obj,
-                    Some(ws),
-                    Some(m_ci),
-                ) else {
+                let Some(umesh) = parsed_meshes.get(&(m_ci, m_obj.path_id)) else {
                     continue;
                 };
-                let res = b.append_mesh(&umesh, &mat_idxs)?;
+                let res = b.append_mesh(umesh, &mat_idxs)?;
                 mesh_cache.insert(cache_k, res);
                 if res.is_some() {
                     mesh_exported += 1;
@@ -2593,14 +2682,13 @@ pub fn export_scene_glb_with_options(
             .any(|cab| cab.sf.objects.iter().any(|o| o.class_id == 74));
     if has_anim_objs {
         let tos = build_workspace_tos(ws, false);
-        let mut parsed_clips = Vec::new();
-        let mut seen_clip_names: HashSet<String> = HashSet::new();
+        let mut anim_jobs: Vec<(usize, usize)> = Vec::new();
         for (ci, cab) in ws.files.iter().enumerate() {
             let cab_anim_ok = match &opts.anim_hash_filter {
                 None => true,
                 Some(hs) => cab_bundle_hashes[ci].iter().any(|bh| hs.contains(bh)),
             };
-            for obj in &cab.sf.objects {
+            for (oi, obj) in cab.sf.objects.iter().enumerate() {
                 if obj.class_id == 74 {
                     if let Some(ref hs) = opts.anim_hash_filter {
                         if !cab_anim_ok {
@@ -2612,20 +2700,34 @@ pub fn export_scene_glb_with_options(
                             }
                         }
                     }
-                    if let Ok(clip) = UnityAnimationClip::parse_in_cab(
-                        &cab.sf,
-                        &cab.raw,
-                        obj,
-                        Some(ws),
-                        Some(ci),
-                        &tos,
-                    ) {
-                        if clip.has_curves() {
-                            let key = clip.name.to_ascii_lowercase();
-                            if key.is_empty() || seen_clip_names.insert(key) {
-                                parsed_clips.push(clip);
-                            }
-                        }
+                    anim_jobs.push((ci, oi));
+                }
+            }
+        }
+        let raw_clips: Vec<Option<UnityAnimationClip>> = anim_jobs
+            .par_iter()
+            .map(|&(ci, oi)| {
+                let cab = &ws.files[ci];
+                let obj = &cab.sf.objects[oi];
+                UnityAnimationClip::parse_in_cab(
+                    &cab.sf,
+                    &cab.raw,
+                    obj,
+                    Some(ws),
+                    Some(ci),
+                    &tos,
+                )
+                .ok()
+            })
+            .collect();
+        let mut parsed_clips = Vec::new();
+        let mut seen_clip_names: HashSet<String> = HashSet::new();
+        for clip_opt in raw_clips {
+            if let Some(clip) = clip_opt {
+                if clip.has_curves() {
+                    let key = clip.name.to_ascii_lowercase();
+                    if key.is_empty() || seen_clip_names.insert(key) {
+                        parsed_clips.push(clip);
                     }
                 }
             }

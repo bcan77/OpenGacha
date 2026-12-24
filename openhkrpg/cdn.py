@@ -17,7 +17,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Sequence
 
-from openzenless import cdn_downloader
+from openzenless import cdn_downloader, rust_bridge
 
 HSR_REGIONS: dict[str, dict[str, str]] = {
     "global": {
@@ -155,6 +155,7 @@ def download_hsr_pc_build(
             state_files = {}
 
     pending = []
+    need_md5 = []
     total_files = len(selected)
     total_bytes = sum(a.size for _, a in selected)
     done_files = 0
@@ -170,12 +171,30 @@ def download_hsr_pc_build(
                 done_files += 1
                 done_bytes += asset.size
                 continue
-            if not asset.md5 or cdn_downloader._file_md5(dst).lower() == asset.md5.lower():
+            if not asset.md5:
                 state_files[rel] = {"size": asset.size, "md5": asset.md5}
                 done_files += 1
                 done_bytes += asset.size
                 continue
+            need_md5.append((man_meta, asset, dst, rel))
+            continue
         pending.append((man_meta, asset, dst, rel))
+
+    if need_md5:
+        verified_rels = None
+        if len(need_md5) >= 8:
+            verified_rels = rust_bridge.verify_files_md5_fast(
+                dest_root,
+                [(rel, asset.size, asset.md5) for _, asset, _, rel in need_md5],
+            )
+        for man_meta, asset, dst, rel in need_md5:
+            ok = (rel in verified_rels) if verified_rels is not None else (cdn_downloader._file_md5(dst).lower() == asset.md5.lower())
+            if ok:
+                state_files[rel] = {"size": asset.size, "md5": asset.md5}
+                done_files += 1
+                done_bytes += asset.size
+            else:
+                pending.append((man_meta, asset, dst, rel))
 
     rem_bytes = max(0, total_bytes - done_bytes)
     free_bytes = shutil.disk_usage(dest_root).free

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from . import config as cfg
-from . import indexer
+from . import indexer, rust_bridge
 
 
 def _norm_blk_name(ref: object) -> str:
@@ -111,6 +111,9 @@ def diff_res_dat_bytes(old_raw: bytes, new_raw: bytes) -> dict:
 
 def diff_res_dat_files(old_path: Path, new_path: Path) -> dict:
     """Load two `.dat` files from disk and return their structural diff."""
+    fast = rust_bridge.diff_res_dat_files_fast(Path(old_path), Path(new_path))
+    if fast is not None:
+        return fast
     return diff_res_dat_bytes(Path(old_path).read_bytes(), Path(new_path).read_bytes())
 
 

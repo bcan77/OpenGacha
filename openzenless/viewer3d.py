@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import config as cfg
-from . import lighting, vfx
+from . import lighting, rust_bridge, vfx
 from .indexer import load_game_materials as _load_game_materials
 
 cfg.configure_gpu_env()
@@ -607,6 +607,24 @@ def load_unity_anim(path: Path) -> UnityAnimClip:
         _ANIM_CLIP_CACHE.move_to_end(cache_key)
         return _ANIM_CLIP_CACHE[cache_key]
 
+    fast = rust_bridge.parse_unity_anim_fast(path)
+    if fast is not None:
+        r_name, r_dur, r_rot, r_pos, r_scale, r_bs = fast
+        clip = UnityAnimClip(
+            name=r_name,
+            path=path,
+            duration=r_dur,
+            rot_curves=r_rot,
+            pos_curves=r_pos,
+            scale_curves=r_scale,
+            blendshape_curves=r_bs,
+        )
+        if cache_key is not None:
+            _ANIM_CLIP_CACHE[cache_key] = clip
+            while len(_ANIM_CLIP_CACHE) > _ANIM_CLIP_CACHE_MAX:
+                _ANIM_CLIP_CACHE.popitem(last=False)
+        return clip
+
     name, stop_time, rot_curves, euler_curves, pos_curves, scale_curves, blendshape_curves = _parse_unity_anim_stream_full(path)
 
     for k, (t_arr, e_vals) in euler_curves.items():
@@ -915,21 +933,56 @@ def _load_disk_texture(
         return None
 
 
+_RE_MAT_DOT_NUM = re.compile(r"\.[0-9]+$")
+_RE_MAT_BRACKET = re.compile(r"\s*\[[^\]]+\]$")
+_RE_MAT_PAREN = re.compile(r"\s*\([0-9]+\)$")
+_RE_MAT_SEP1 = re.compile(r"^separatemesh_.*?_model_")
+_RE_MAT_SEP2 = re.compile(r"^separatemesh_avatar_[^_]+_[^_]+_[^_]+_")
+_RE_MAT_LOD = re.compile(r"_lod[0-9]+$")
+_RE_BODY_SUB = re.compile(r"^(.+_body_[0-9]+)_[0-9]+$")
+_RE_MAT_NUM = re.compile(r"(?:_body_|_map)([0-9]+)(?:_[0-9]+|$)")
+_RE_SKY_HINT = re.compile(r"(?:^|[_\s.])(skybox|skydome|sky_?dome|sky_?sphere|sky_?plane|sky|cloud|dome|backdrop)(?:$|[_\s.0-9])")
+_RE_FACE_HINT = re.compile(r"(?:^|[_\s.])face(?:$|[_\s.0-9])")
+
+_MAT_PART_TOKENS = frozenset((
+    "face", "body", "hair", "eye", "eyes", "eyebrow", "eyebrows",
+    "weapon", "coat", "tail", "hand", "glass", "eyeglass", "fx",
+))
+_MAT_VARIANT_TOKENS = ("_ui", "_npcfx", "_fx", "_cs")
+
+
 def _clean_mat_key(nm: str) -> str:
-    nl = re.sub(r"\.[0-9]+$", "", nm.lower().strip())
-    nl = re.sub(r"\s*\[[^\]]+\]$", "", nl)
-    nl = re.sub(r"\s*\([0-9]+\)$", "", nl).strip()
-    nl = re.sub(r"^separatemesh_.*?_model_", "", nl)
-    nl = re.sub(r"^separatemesh_avatar_[^_]+_[^_]+_[^_]+_", "", nl)
-    nl = re.sub(r"_lod[0-9]+$", "", nl)
+    nl = _RE_MAT_DOT_NUM.sub("", nm.lower().strip())
+    nl = _RE_MAT_BRACKET.sub("", nl)
+    nl = _RE_MAT_PAREN.sub("", nl).strip()
+    nl = _RE_MAT_SEP1.sub("", nl)
+    nl = _RE_MAT_SEP2.sub("", nl)
+    nl = _RE_MAT_LOD.sub("", nl)
     return nl
 
 
-def _match_game_material(mat_map: dict[str, dict], *names: str) -> dict | None:
+def _build_game_material_index(mat_map: dict[str, dict]) -> list[tuple]:
+    idx: list[tuple] = []
+    for k, v in mat_map.items():
+        k_norm = k[4:] if k.startswith("mat_") else k
+        k_toks = frozenset(t for t in k_norm.split("_") if len(t) >= 2)
+        k_parts = k_toks & _MAT_PART_TOKENS
+        mk_num = _RE_MAT_NUM.search(k_norm)
+        k_num = mk_num.group(1) if mk_num else None
+        k_has_lod = bool(_RE_MAT_LOD.search(k_norm))
+        k_variants = tuple(vt for vt in _MAT_VARIANT_TOKENS if k_norm.endswith(vt))
+        idx.append((k_norm, v, k_toks, k_parts, k_num, k_has_lod, k_variants, len(k_norm)))
+    return idx
+
+
+def _match_game_material(
+    mat_map: dict[str, dict],
+    *names: str,
+    _index: list[tuple] | None = None,
+) -> dict | None:
     if not mat_map:
         return None
-    part_tokens = ("face", "body", "hair", "eye", "eyes", "eyebrow", "eyebrows", "weapon", "coat", "tail", "hand", "glass", "eyeglass", "fx")
-    variant_tokens = ("_ui", "_npcfx", "_fx", "_cs")
+    cleaned_names: list[str] = []
     for nm in names:
         if not nm:
             continue
@@ -937,41 +990,37 @@ def _match_game_material(mat_map: dict[str, dict], *names: str) -> dict | None:
         if not nl:
             continue
         exact_cands = [nl, f"mat_{nl}"]
-        m_body_sub = re.search(r"^(.+_body_[0-9]+)_[0-9]+$", nl)
+        m_body_sub = _RE_BODY_SUB.search(nl)
         if m_body_sub:
             bbase = m_body_sub.group(1)
             exact_cands.extend((bbase, f"mat_{bbase}"))
         for ek in exact_cands:
             if ek in mat_map:
                 return mat_map[ek]
+        cleaned_names.append(nl)
 
+    if not cleaned_names:
+        return None
+    entries = _index if _index is not None else _build_game_material_index(mat_map)
     best_score = 0.0
     best_val = None
-    for nm in names:
-        if not nm:
-            continue
-        nl = _clean_mat_key(nm)
-        if not nl:
-            continue
-        nl_toks = [t for t in nl.split("_") if len(t) >= 2]
-        nl_parts = {t for t in nl_toks if t in part_tokens}
-        m_num = re.search(r"(?:_body_|_map)([0-9]+)(?:_[0-9]+|$)", nl)
+    for nl in cleaned_names:
+        nl_len = len(nl)
+        nl_has_lod = "_lod" in nl
+        nl_toks = frozenset(t for t in nl.split("_") if len(t) >= 2)
+        nl_parts = nl_toks & _MAT_PART_TOKENS
+        m_num = _RE_MAT_NUM.search(nl)
         nl_num = m_num.group(1) if m_num else None
+        nl_variants = {vt for vt in _MAT_VARIANT_TOKENS if nl.endswith(vt)}
 
-        for k, v in mat_map.items():
-            k_norm = k[4:] if k.startswith("mat_") else k
-            k_toks = [t for t in k_norm.split("_") if len(t) >= 2]
-            k_parts = {t for t in k_toks if t in part_tokens}
-            mk_num = re.search(r"(?:_body_|_map)([0-9]+)(?:_[0-9]+|$)", k_norm)
-            k_num = mk_num.group(1) if mk_num else None
-
+        for k_norm, v, k_toks, k_parts, k_num, k_has_lod, k_variants, k_len in entries:
             if nl_num is not None and k_num is not None and nl_num != k_num:
                 continue
             if nl_parts and k_parts and not (nl_parts & k_parts):
                 continue
 
             sub_hit = (nl in k_norm or k_norm in nl)
-            shared = set(nl_toks) & set(k_toks)
+            shared = nl_toks & k_toks
             part_shared = nl_parts & k_parts
             if not sub_hit and len(shared) < 2 and not part_shared:
                 continue
@@ -982,26 +1031,315 @@ def _match_game_material(mat_map: dict[str, dict], *names: str) -> dict | None:
             if nl == k_norm:
                 sc += 100.0
             elif sub_hit:
-                sc += 40.0 + min(len(nl), len(k_norm)) * 0.5
+                sc += 40.0 + min(nl_len, k_len) * 0.5
             sc += len(shared) * 12.0 + len(part_shared) * 20.0
             if nl_num is not None and nl_num == k_num:
                 sc += 25.0
-            if re.search(r"_lod[0-9]+$", k_norm) and "_lod" not in nl:
+            if k_has_lod and not nl_has_lod:
                 sc -= 15.0
-            for vt in variant_tokens:
-                if k_norm.endswith(vt) and not nl.endswith(vt):
-                    sc -= 10.0
-            sc -= abs(len(k_norm) - len(nl)) * 0.1
+            if k_variants:
+                for vt in k_variants:
+                    if vt not in nl_variants:
+                        sc -= 10.0
+            sc -= abs(k_len - nl_len) * 0.1
             if sc > best_score and sc >= 30.0:
                 best_score = sc
                 best_val = v
     return best_val
 
 
+def _postprocess_decoded_glb_scene(path: Path, fast: dict) -> GLScene | None:
+    """Apply game material heuristics, disk PNG fallback, dedup & 180Y alignment to Rust `OGSCEN01`."""
+    img_map: dict[int, tuple[bytes, int, int, int, float]] = fast["images"]
+    raw_sms: list[dict] = fast["submeshes"]
+    for sm in raw_sms:
+        if sm["bct_src"] >= 0 and sm["bct_src"] not in img_map:
+            return None
+    game_mats = _load_game_materials(path.parent)
+    game_mat_index = _build_game_material_index(game_mats) if game_mats else []
+    game_mat_memo: dict[tuple[str, str, str], dict | None] = {}
+    stem_is_char = (
+        path.stem.lower().startswith(("avatar_", "npc_", "bangboo_"))
+        or path.parent.name.lower().startswith(("avatar_", "npc_", "bangboo_"))
+    )
+    disk_tex_cache: dict[str, tuple[bytes, int, int, int, float] | None] = {}
+    disk_png_map: dict[str, Path] | None = None
+
+    def _get_disk_png_map() -> dict[str, Path]:
+        nonlocal disk_png_map
+        if disk_png_map is not None:
+            return disk_png_map
+        ranked: dict[str, tuple[tuple[int, int], Path]] = {}
+        if path.parent.is_dir():
+            for p_png in sorted(path.parent.rglob("*.png")):
+                rel_parts = p_png.relative_to(path.parent).parts
+                try:
+                    fsize = p_png.stat().st_size
+                except OSError:
+                    fsize = 0
+                prio = (0 if "Texture2D" in rel_parts else (1 if "Animator" in rel_parts else 2), -fsize)
+                st = p_png.stem.lower()
+                if st not in ranked or prio < ranked[st][0]:
+                    ranked[st] = (prio, p_png)
+        disk_png_map = {k: v[1] for k, v in ranked.items()}
+        return disk_png_map
+
+    max_tex_dim = cfg.adaptive_viewer_max_tex_dim(len(img_map))
+    bones = [
+        GLBone(
+            name=b["name"],
+            parent=b["parent"],
+            translation=b["translation"],
+            rotation=b["rotation"],
+            scale=b["scale"],
+            rest_world=b["rest_world"],
+        )
+        for b in fast["bones"]
+    ]
+    scene_skins = fast["skins"]
+    submeshes: list[GLSubMesh] = []
+    sm_bounds: list[tuple[list[float], list[float]]] = []
+    bmin = np.array([np.inf, np.inf, np.inf], dtype=np.float32)
+    bmax = np.array([-np.inf, -np.inf, -np.inf], dtype=np.float32)
+
+    for sm in raw_sms:
+        n_name, m_name, mat_name = sm["node_name"], sm["mesh_name"], sm["mat_name"]
+        pos_w = sm["positions"]
+        nrm_w = sm["normals"]
+        uvs = sm["uvs"]
+        idx = sm["indices"]
+        color = sm["color"]
+        has_bcf = sm["has_bcf"]
+        alpha_mode = sm["alpha_mode"]
+        alpha_cutoff = sm["alpha_cutoff"]
+        double_sided = sm["double_sided"]
+        metallic = sm["metallic"]
+        roughness = sm["roughness"]
+        emissive_factor = sm["emissive_factor"]
+        emissive_use_base = False
+        bct_src = sm["bct_src"] if sm["bct_src"] >= 0 else None
+        em_src = sm["em_src"] if sm["em_src"] >= 0 else None
+        em_tex_idx = sm["em_tex_idx"] if sm["em_tex_idx"] >= 0 else None
+        sub_skin_idx = sm["skin_idx"]
+        is_node_180y = sm["is_180y_obj"]
+        tex_data = img_map.get(bct_src) if bct_src is not None else None
+
+        hint = f"{n_name} {m_name} {mat_name}".lower()
+        is_weapon = "weapon" in hint
+        is_sky = bool(_RE_SKY_HINT.search(hint))
+        is_foliage = any(t in hint for t in ("leaf", "tree", "plant", "shrub", "bush", "grass", "foliage"))
+        is_hair = any(t in hint for t in ("hair", "lash"))
+        is_face = bool(_RE_FACE_HINT.search(hint))
+        if game_mats:
+            gm_key = (mat_name, m_name, n_name)
+            if gm_key in game_mat_memo:
+                gm = game_mat_memo[gm_key]
+            else:
+                gm = _match_game_material(game_mats, mat_name, m_name, n_name, _index=game_mat_index)
+                game_mat_memo[gm_key] = gm
+        else:
+            gm = None
+        is_decal = ("decal" in hint) or bool(gm and gm.get("is_decal"))
+
+        if tex_data is None and uvs is not None and gm is not None and gm.get("main_tex"):
+            png_p = _get_disk_png_map().get(gm["main_tex"])
+            if png_p is not None:
+                tex_data = _load_disk_texture(png_p, disk_tex_cache, max_dim=max_tex_dim)
+
+        if tex_data is not None:
+            if not has_bcf or (is_node_180y and sub_skin_idx < 0 and all(abs(color[c] - 0.8) < 0.01 for c in range(3))):
+                color = (1.0, 1.0, 1.0, 1.0)
+
+        if is_sky:
+            double_sided = True
+            if alpha_mode == "OPAQUE" and tex_data is not None:
+                alpha_mode = "BLEND"
+        elif is_decal and tex_data is not None and not (gm and gm["alpha_clip"]):
+            if tex_data[3] < 250:
+                alpha_mode = "BLEND"
+            elif alpha_mode == "BLEND":
+                alpha_mode = "OPAQUE"
+        elif is_foliage and alpha_mode in ("OPAQUE", "BLEND") and tex_data is not None:
+            if tex_data[3] < 32 and (gm is None or gm["alpha_clip"]):
+                alpha_mode = "MASK"
+            elif alpha_mode == "BLEND" and tex_data[3] >= 250:
+                alpha_mode = "OPAQUE"
+        elif gm is None and alpha_mode in ("OPAQUE", "BLEND") and tex_data is not None and is_hair:
+            if tex_data[3] < 64 and tex_data[4] < 245:
+                alpha_mode = "MASK"
+            elif alpha_mode == "BLEND":
+                alpha_mode = "OPAQUE"
+        elif gm is None and alpha_mode == "BLEND" and tex_data is not None and (is_face or "eye" in hint or "brow" in hint):
+            if not any(t in hint for t in ("glass", "window", "water", "eff", "fx", "decal", "trans")):
+                alpha_mode = "OPAQUE"
+
+        toon_smooth, toon_spec, rim_glow = 0.05, 0.18, 0.35
+        rim_col, shallow_tint, shadow_tint, spec_color = (1.0, 1.0, 1.0), (0.94, 0.91, 0.93), (0.84, 0.80, 0.86), (1.0, 1.0, 1.0)
+        if gm is not None:
+            if gm["color"] is not None and tex_data is None:
+                color = gm["color"]
+            if gm["alpha_clip"] and tex_data is not None:
+                alpha_mode, alpha_cutoff = "MASK", gm["cutoff"]
+            elif gm["blend"]:
+                alpha_mode = "OPAQUE" if (tex_data is not None and tex_data[3] >= 250) else "BLEND"
+            elif not is_sky and not is_decal:
+                alpha_mode = "OPAQUE"
+            if gm["double_sided"]:
+                double_sided = True
+            toon_smooth, toon_spec, rim_glow = gm["smoothness"], gm["specular"], gm["rim_glow"]
+            rim_col, shallow_tint, shadow_tint, spec_color = gm["rim_color"], gm["shallow_tint"], gm["shadow_tint"], gm["spec_color"]
+
+        is_char_mat = bool((gm and gm.get("is_char_shader")) or stem_is_char)
+        is_neon_mat = any(t in hint for t in ("neon", "hologram", "screen", "monitor", "billboard", "led", "sign_light", "glow", "emiss"))
+        if gm is not None and gm.get("emissive_enabled") is False:
+            emissive_factor, emissive_use_base = (0.0, 0.0, 0.0), False
+        elif em_tex_idx is not None:
+            if is_char_mat and not is_neon_mat:
+                emissive_factor, emissive_use_base = (0.0, 0.0, 0.0), False
+            elif tex_data is not None and em_src is not None and em_src == bct_src:
+                emissive_use_base = True
+            elif tex_data is not None and em_src is not None and em_src in img_map:
+                em_dec = img_map[em_src]
+                rgb = np.frombuffer(em_dec[0], dtype=np.uint8).reshape(-1, 4)[:, :3]
+                mean_rgb = rgb.mean(axis=0) / 255.0 if len(rgb) else np.ones(3, dtype=np.float32)
+                emissive_factor = (
+                    emissive_factor[0] * float(mean_rgb[0]) * 0.65,
+                    emissive_factor[1] * float(mean_rgb[1]) * 0.65,
+                    emissive_factor[2] * float(mean_rgb[2]) * 0.65,
+                )
+                emissive_use_base = True
+            else:
+                emissive_factor = (0.0, 0.0, 0.0)
+        elif is_char_mat and tex_data is not None and not is_neon_mat and max(emissive_factor) >= 0.85:
+            emissive_factor = (0.0, 0.0, 0.0)
+
+        keep_blend = bool(gm and ("transparent" in (gm.get("shader") or "").lower() or gm.get("is_decal") or gm.get("is_water")))
+        if alpha_mode == "BLEND" and tex_data is not None and not is_sky and not keep_blend and not any(t in hint for t in ("glass", "window", "water", "eff", "fx", "decal", "trans")):
+            if tex_data[4] < 5.0:
+                alpha_mode = "OPAQUE"
+        elif alpha_mode == "MASK" and tex_data is not None:
+            if (alpha_cutoff >= 0.90 or tex_data[4] < 16.0) and tex_data[3] >= 0:
+                a_arr = np.frombuffer(tex_data[0], dtype=np.uint8)[3::4]
+                if float((a_arr >= int(min(1.0, alpha_cutoff) * 255)).mean()) < 0.03:
+                    alpha_mode = "BLEND" if (gm and gm.get("blend")) else "OPAQUE"
+
+        if len(pos_w) > 0:
+            bmin = np.minimum(bmin, np.asarray(sm["pmin"], dtype=np.float32))
+            bmax = np.maximum(bmax, np.asarray(sm["pmax"], dtype=np.float32))
+
+        morph_targets: list[tuple[str, np.ndarray]] | None = None
+        morph_crc_map: dict[str, int] | None = None
+        if sm["morph_targets"] and len(pos_w) > 0:
+            m_list: list[tuple[str, np.ndarray]] = []
+            m_cmap: dict[str, int] = {}
+            for tname, tdelta in sm["morph_targets"]:
+                loc_idx = len(m_list)
+                m_list.append((tname, np.ascontiguousarray(tdelta, dtype=np.float32)))
+                tclean = re.sub(r"\.\d+$", "", tname)
+                for cand_m in (tname, tname.lower(), tclean, tclean.lower()):
+                    m_cmap.setdefault(cand_m, loc_idx)
+                m_cmap.setdefault(str(zlib.crc32(tname.encode("utf-8")) & 0xFFFFFFFF), loc_idx)
+                m_cmap.setdefault(str(zlib.crc32(tclean.encode("utf-8")) & 0xFFFFFFFF), loc_idx)
+                m_cmap.setdefault(str(zlib.crc32(f"blendShape.{tclean}".encode("utf-8")) & 0xFFFFFFFF), loc_idx)
+            morph_targets = m_list
+            morph_crc_map = m_cmap
+
+        sm_bounds.append((sm["pmin"], sm["pmax"]))
+        submeshes.append(GLSubMesh(
+            positions=np.ascontiguousarray(pos_w, dtype=np.float32),
+            normals=np.ascontiguousarray(nrm_w, dtype=np.float32),
+            uvs=np.ascontiguousarray(uvs, dtype=np.float32) if uvs is not None else None,
+            indices=np.ascontiguousarray(idx, dtype=np.uint32),
+            color=color,
+            tex_rgba=tex_data[0] if tex_data else None,
+            tex_w=tex_data[1] if tex_data else 0,
+            tex_h=tex_data[2] if tex_data else 0,
+            alpha_mode=alpha_mode,
+            alpha_cutoff=alpha_cutoff,
+            double_sided=double_sided,
+            is_sky=is_sky,
+            is_weapon=is_weapon,
+            center=sm["center"],
+            bound_radius=sm["bound_radius"],
+            toon_smoothness=toon_smooth,
+            toon_specular=toon_spec,
+            rim_glow=rim_glow,
+            rim_color=rim_col,
+            shallow_tint=shallow_tint,
+            shadow_tint=shadow_tint,
+            spec_color=spec_color,
+            emissive_factor=emissive_factor,
+            emissive_use_base=emissive_use_base,
+            metallic=metallic,
+            roughness=roughness,
+            is_face=is_face,
+            node_name=n_name,
+            mat_name=mat_name,
+            bind_positions=sm["bind_positions"],
+            bind_normals=sm["bind_normals"],
+            skin_joints=sm["skin_joints"],
+            skin_weights=sm["skin_weights"],
+            skin_idx=sub_skin_idx,
+            is_180y_obj=is_node_180y and sub_skin_idx < 0,
+            morph_targets=morph_targets,
+            morph_crc_map=morph_crc_map,
+        ))
+
+    total_verts = int(fast["total_verts"])
+    total_tris = int(fast["total_tris"])
+    if len(submeshes) > 200 and not any("bip" in b.name.lower() for b in bones[:50]):
+        seen_geo: set[tuple] = set()
+        dedup_sms: list[GLSubMesh] = []
+        for sm, (pmin_s, pmax_s) in zip(submeshes, sm_bounds):
+            if len(sm.positions) == 0 or len(sm.indices) == 0:
+                continue
+            base_mat = _RE_MAT_DOT_NUM.sub("", (sm.mat_name or "").lower())
+            gkey = (
+                base_mat, len(sm.positions), len(sm.indices),
+                round(float(pmin_s[0]), 4), round(float(pmin_s[1]), 4), round(float(pmin_s[2]), 4),
+                round(float(pmax_s[0]), 4), round(float(pmax_s[1]), 4), round(float(pmax_s[2]), 4),
+            )
+            if gkey in seen_geo:
+                continue
+            seen_geo.add(gkey)
+            dedup_sms.append(sm)
+        if len(dedup_sms) < len(submeshes):
+            submeshes = dedup_sms
+            total_verts = sum(len(sm.positions) for sm in submeshes)
+            total_tris = sum(len(sm.indices) // 3 for sm in submeshes)
+
+    if not submeshes or not np.all(np.isfinite(bmin)):
+        center = np.zeros(3, dtype=np.float32)
+        radius = 1.0
+        bmin_y = 0.0
+    else:
+        center = ((bmin + bmax) * 0.5).astype(np.float32)
+        radius = max(0.05, float(0.5 * np.linalg.norm(bmax - bmin)))
+        bmin_y = float(bmin[1])
+    disk_tex_cache.clear()
+    _release_os_memory()
+    return GLScene(
+        source_path=path,
+        submeshes=submeshes,
+        center=center,
+        radius=radius,
+        bmin_y=bmin_y,
+        vertex_count=total_verts,
+        triangle_count=total_tris,
+        bones=bones,
+        skins=scene_skins or None,
+    )
+
+
 def load_glb_scene(path: Path) -> GLScene:
     path = Path(path)
     is_fast_glb = path.suffix.lower() == ".glb"
     if is_fast_glb:
+        fast = rust_bridge.decode_glb_scene_fast(path, max_tex_dim=0)
+        if fast is not None:
+            sc = _postprocess_decoded_glb_scene(path, fast)
+            if sc is not None:
+                return sc
         gltf, blob = _read_glb_fast(path)
         nodes = gltf.get("nodes") or []
         meshes = gltf.get("meshes") or []
@@ -1384,10 +1722,10 @@ def load_glb_scene(path: Path) -> GLScene:
                 if "hairshadow" in hint or "shadowproxy" in hint:
                     continue
                 is_weapon = "weapon" in hint
-                is_sky = bool(re.search(r"(?:^|[_\s.])(skybox|skydome|sky_?dome|sky_?sphere|sky_?plane|sky|cloud|dome|backdrop)(?:$|[_\s.0-9])", hint))
+                is_sky = bool(_RE_SKY_HINT.search(hint))
                 is_foliage = any(t in hint for t in ("leaf", "tree", "plant", "shrub", "bush", "grass", "foliage"))
                 is_hair = any(t in hint for t in ("hair", "lash"))
-                is_face = bool(re.search(r"(?:^|[_\s.])face(?:$|[_\s.0-9])", hint))
+                is_face = bool(_RE_FACE_HINT.search(hint))
 
                 gm = _match_game_material(game_mats, mat_name, m_name, n_name) if game_mats else None
                 is_decal = ("decal" in hint) or bool(gm and gm.get("is_decal"))

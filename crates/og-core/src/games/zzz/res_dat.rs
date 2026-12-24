@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 
+use serde::Serialize;
+
 use crate::hash::FastU64Map;
 use crate::{OzError, Result};
 
@@ -316,6 +318,100 @@ impl NapResDat {
     }
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ResDatStats {
+    pub bundle_stride: usize,
+    pub n_assets: usize,
+    pub n_bundles: usize,
+    pub n_blocks: usize,
+    pub n_children: usize,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ResDatDiff {
+    pub old_stats: ResDatStats,
+    pub new_stats: ResDatStats,
+    pub shared_blocks_count: usize,
+    pub added_blocks: Vec<String>,
+    pub removed_blocks: Vec<String>,
+    pub added_asset_hashes: Vec<u64>,
+    pub added_bundle_hashes: Vec<u64>,
+    pub added_asset_hashes_count: usize,
+    pub removed_asset_hashes_count: usize,
+    pub added_bundle_hashes_count: usize,
+    pub removed_bundle_hashes_count: usize,
+}
+
+impl NapResDat {
+    pub fn stats(&self) -> ResDatStats {
+        ResDatStats {
+            bundle_stride: self.bundle_stride,
+            n_assets: self.n_assets,
+            n_bundles: self.n_bundles,
+            n_blocks: self.n_blocks,
+            n_children: self.n_children,
+        }
+    }
+}
+
+/// Compare two parsed `Res.dat` manifests matching `openzenless/diff.py:diff_res_dat_bytes`.
+pub fn diff_res_dat(old: &NapResDat, new: &NapResDat) -> ResDatDiff {
+    let old_blocks: BTreeSet<&str> = old.blocks.iter().map(String::as_str).collect();
+    let new_blocks: BTreeSet<&str> = new.blocks.iter().map(String::as_str).collect();
+    let shared_blocks_count = old_blocks.intersection(&new_blocks).count();
+    let added_blocks: Vec<String> = new_blocks
+        .difference(&old_blocks)
+        .map(|s| (*s).to_string())
+        .collect();
+    let removed_blocks: Vec<String> = old_blocks
+        .difference(&new_blocks)
+        .map(|s| (*s).to_string())
+        .collect();
+
+    let mut added_asset_hashes: Vec<u64> = new
+        .ph_to_bundle
+        .keys()
+        .copied()
+        .filter(|h| !old.ph_to_bundle.contains_key(h))
+        .collect();
+    added_asset_hashes.sort_unstable();
+    let removed_asset_hashes_count = old
+        .ph_to_bundle
+        .keys()
+        .filter(|h| !new.ph_to_bundle.contains_key(h))
+        .count();
+
+    let mut added_bundle_hashes: Vec<u64> = new
+        .bhname_to_bundle
+        .keys()
+        .copied()
+        .filter(|h| !old.bhname_to_bundle.contains_key(h))
+        .collect();
+    added_bundle_hashes.sort_unstable();
+    let removed_bundle_hashes_count = old
+        .bhname_to_bundle
+        .keys()
+        .filter(|h| !new.bhname_to_bundle.contains_key(h))
+        .count();
+
+    let added_asset_hashes_count = added_asset_hashes.len();
+    let added_bundle_hashes_count = added_bundle_hashes.len();
+
+    ResDatDiff {
+        old_stats: old.stats(),
+        new_stats: new.stats(),
+        shared_blocks_count,
+        added_blocks,
+        removed_blocks,
+        added_asset_hashes,
+        added_bundle_hashes,
+        added_asset_hashes_count,
+        removed_asset_hashes_count,
+        added_bundle_hashes_count,
+        removed_bundle_hashes_count,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,5 +478,25 @@ mod tests {
             );
             assert_eq!(res.resolve_blks(&[], &[2000], true), vec!["222.blk"]);
         }
+    }
+
+    #[test]
+    fn diffs_two_synthetic_res_dat_manifests() {
+        let old_res = NapResDat::parse(&build_synthetic_res_dat(36)).unwrap();
+        let mut new_res = old_res.clone();
+        new_res.blocks.push("333.blk".to_string());
+        new_res.n_blocks = new_res.blocks.len();
+        new_res.ph_to_bundle.insert(303, 1);
+        new_res.ph_to_bundle.remove(&101);
+        new_res.bhname_to_bundle.insert(3000, 1);
+
+        let d = diff_res_dat(&old_res, &new_res);
+        assert_eq!(d.shared_blocks_count, 2);
+        assert_eq!(d.added_blocks, vec!["333.blk"]);
+        assert!(d.removed_blocks.is_empty());
+        assert_eq!(d.added_asset_hashes, vec![303]);
+        assert_eq!(d.removed_asset_hashes_count, 1);
+        assert_eq!(d.added_bundle_hashes, vec![3000]);
+        assert_eq!(d.removed_bundle_hashes_count, 0);
     }
 }

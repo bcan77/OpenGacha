@@ -143,6 +143,54 @@ class HsrMapOrganizationTests(unittest.TestCase):
         }
         self.assertEqual(hsr_exp.find_prefab_filter_for_entry(entry), "n101")
 
+    def test_schema_v3_weapons_grouped_ui_packs_and_portrait_icon_blocks(self):
+        from openhkrpg import icons as hsr_icons
+
+        cat, gkey, disp, _ = hsr_idx.classify_hsr_path_detailed(
+            "Assets/AsbRes/SpriteOutput/LightConeMaxFigures/23001.png"
+        )
+        self.assertEqual((cat, gkey, disp), ("Weapons", "assets/asbres/spriteoutput/lightconemaxfigures", "Light Cone Full Artwork"))
+        cat_r, gkey_r, disp_r, _ = hsr_idx.classify_hsr_path_detailed(
+            "Assets/AsbRes/SpriteOutput/RelicFigures/101.png"
+        )
+        self.assertEqual((cat_r, gkey_r, disp_r), ("Weapons", "assets/asbres/spriteoutput/relicfigures", "Relics & Planar Ornaments"))
+        cat_u, gkey_u, disp_u, _ = hsr_idx.classify_hsr_path_detailed(
+            "Assets/AsbRes/SpriteOutput/AvatarIconTeam/1308.png"
+        )
+        self.assertEqual((cat_u, gkey_u, disp_u), ("UI", "assets/asbres/spriteoutput/avatariconteam", "Character Team Portraits"))
+        cat_p, gkey_p, disp_p, _ = hsr_idx.classify_hsr_path_detailed(
+            "Assets/AsbRes/UI/Abyss/AbyssMainPage.prefab"
+        )
+        self.assertEqual((cat_p, gkey_p, disp_p), ("UI", "assets/asbres/ui/abyss", "UI Prefabs • Abyss"))
+
+        rows = [
+            {"k": "ab", "blk": "ic1.block", "cab": "c1", "type": "Sprite", "key": "assets/asbres/spriteoutput/avatariconteam/1308.png"},
+            {"k": "ab", "blk": "ic2.block", "cab": "c2", "type": "Sprite", "key": "assets/asbres/spriteoutput/avatariconteam/avatarpre/acheron.png"},
+            {"k": "ab", "blk": "lc.block", "cab": "c3", "type": "Sprite", "key": "assets/asbres/spriteoutput/lightconemediumicon/23024.png"},
+            {"k": "ab", "blk": "ui.block", "cab": "c4", "type": "Sprite", "key": "assets/asbres/spriteoutput/ui/foo.png"},
+            {"k": "ab", "blk": "ui.block", "cab": "c5", "type": "Sprite", "key": "assets/asbres/spriteoutput/ui/bar.png"},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            jl = root / "index.jsonl"
+            out_m = root / "map.json"
+            jl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            doc = hsr_idx._aggregate_jsonl_to_map(jl, root, root, out_m, blocks_indexed=5)
+            self.assertEqual(doc["schema_version"], 3)
+            self.assertEqual(doc["portrait_icon_blocks"], {"1308": "ic1.block", "acheron": "ic2.block"})
+            self.assertEqual(doc["category_counts"].get("Weapons"), 1)
+            # Two raw sprites under spriteoutput/ui MUST collapse into ONE pack
+            ui_packs = [e for e in doc["entries"] if e["category"] == "UI" and e["key"] == "assets/asbres/spriteoutput/ui"]
+            self.assertEqual(len(ui_packs), 1)
+            self.assertEqual(ui_packs[0]["count"], 2)
+
+            hsr_icons.invalidate_icon_index_cache()
+            from unittest import mock
+
+            with mock.patch.object(hsr_idx, "load_hsr_asset_map", return_value=doc):
+                self.assertEqual(hsr_icons._get_icon_block_map(), {"1308": "ic1.block", "acheron": "ic2.block"})
+            hsr_icons.invalidate_icon_index_cache()
+
 
 if __name__ == "__main__":
     unittest.main()

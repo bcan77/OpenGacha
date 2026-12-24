@@ -1,8 +1,14 @@
 //! Pure-Rust Sophon protobuf manifest decoder for HoYoverse CDN downloads.
 
+use std::path::{Component, Path, PathBuf};
+
+use rayon::prelude::*;
+use serde::Serialize;
+
+use crate::hash::md5_file;
 use crate::{OzError, Result};
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct SophonChunk {
     pub name: String,
     pub decompressed_md5: String,
@@ -12,13 +18,26 @@ pub struct SophonChunk {
     pub compressed_md5: String,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct SophonAsset {
     pub name: String,
     pub size: u64,
     pub md5: String,
     pub asset_type: u64,
     pub chunks: Vec<SophonChunk>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SophonVerifyItem {
+    pub rel_path: String,
+    pub expected_size: u64,
+    pub expected_md5: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SophonVerifyReport {
+    pub verified: Vec<String>,
+    pub pending: Vec<String>,
 }
 
 fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64> {
@@ -150,6 +169,57 @@ pub fn decode_sophon_manifest(raw: &[u8]) -> Result<Vec<SophonAsset>> {
     Ok(assets)
 }
 
+fn sanitize_rel_under_root(root: &Path, rel: &str) -> Option<PathBuf> {
+    let mut cleaned = PathBuf::new();
+    for comp in Path::new(&rel.replace('\\', "/")).components() {
+        match comp {
+            Component::Normal(seg) => cleaned.push(seg),
+            Component::ParentDir => return None,
+            _ => {}
+        }
+    }
+    if cleaned.as_os_str().is_empty() {
+        return None;
+    }
+    Some(root.join(cleaned))
+}
+
+/// Verify local CDN workspace files in parallel using Rayon + streaming pure-Rust MD5.
+pub fn verify_sophon_files_parallel(root: &Path, items: &[SophonVerifyItem]) -> SophonVerifyReport {
+    let results: Vec<(&str, bool)> = items
+        .par_iter()
+        .map(|item| {
+            let Some(dst) = sanitize_rel_under_root(root, &item.rel_path) else {
+                return (item.rel_path.as_str(), false);
+            };
+            let Ok(meta) = std::fs::metadata(&dst) else {
+                return (item.rel_path.as_str(), false);
+            };
+            if !meta.is_file() || meta.len() != item.expected_size {
+                return (item.rel_path.as_str(), false);
+            }
+            if item.expected_md5.is_empty() {
+                return (item.rel_path.as_str(), true);
+            }
+            let ok = md5_file(&dst)
+                .map(|got| got.eq_ignore_ascii_case(&item.expected_md5))
+                .unwrap_or(false);
+            (item.rel_path.as_str(), ok)
+        })
+        .collect();
+
+    let mut verified = Vec::new();
+    let mut pending = Vec::new();
+    for (rel, ok) in results {
+        if ok {
+            verified.push(rel.to_string());
+        } else {
+            pending.push(rel.to_string());
+        }
+    }
+    SophonVerifyReport { verified, pending }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,5 +277,61 @@ mod tests {
         assert_eq!(decoded[0].size, 2048);
         assert_eq!(decoded[0].chunks.len(), 1);
         assert_eq!(decoded[0].chunks[0].compressed_size, 1024);
+    }
+
+    #[test]
+    fn verifies_sophon_files_in_parallel() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("og_sophon_verify_{nanos}"));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("ok.bin"), b"abc").unwrap();
+        std::fs::write(tmp.join("bad_md5.bin"), b"xyz").unwrap();
+        std::fs::write(tmp.join("bad_sz.bin"), b"12").unwrap();
+        std::fs::write(tmp.join("no_md5.bin"), b"hello").unwrap();
+
+        let report = verify_sophon_files_parallel(
+            &tmp,
+            &[
+                SophonVerifyItem {
+                    rel_path: "ok.bin".into(),
+                    expected_size: 3,
+                    expected_md5: "900150983CD24FB0D6963F7D28E17F72".into(),
+                },
+                SophonVerifyItem {
+                    rel_path: "bad_md5.bin".into(),
+                    expected_size: 3,
+                    expected_md5: "900150983cd24fb0d6963f7d28e17f72".into(),
+                },
+                SophonVerifyItem {
+                    rel_path: "bad_sz.bin".into(),
+                    expected_size: 5,
+                    expected_md5: String::new(),
+                },
+                SophonVerifyItem {
+                    rel_path: "missing.bin".into(),
+                    expected_size: 1,
+                    expected_md5: String::new(),
+                },
+                SophonVerifyItem {
+                    rel_path: "no_md5.bin".into(),
+                    expected_size: 5,
+                    expected_md5: String::new(),
+                },
+                SophonVerifyItem {
+                    rel_path: "../escape.bin".into(),
+                    expected_size: 1,
+                    expected_md5: String::new(),
+                },
+            ],
+        );
+        assert_eq!(report.verified, vec!["ok.bin", "no_md5.bin"]);
+        assert_eq!(
+            report.pending,
+            vec!["bad_md5.bin", "bad_sz.bin", "missing.bin", "../escape.bin"]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

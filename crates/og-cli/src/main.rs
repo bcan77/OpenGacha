@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use og_core::anim::{build_workspace_tos, export_anim_yaml, UnityAnimationClip};
+use og_core::anim_parse::{parse_anim_dir_to_oganim, parse_unity_anim_file};
 use og_core::audio_decode::{decode_wem_files_parallel, decode_wem_to_wav};
 use og_core::audio_map::{
     build_audio_map_from_game_root, build_audio_map_from_records, harvest_event_names, load_ozam,
@@ -22,13 +23,17 @@ use og_core::containers::{
 use og_core::hash::FastU64Set;
 use og_core::bundle::parse_any_bundle;
 use og_core::game::GameProfile;
+use og_core::glb_loader::decode_glb_to_scene;
 use og_core::indexer::{dump_oz_index_jsonl, scan_blocks_dir_for};
 use og_core::lighting::extract_scene_lights;
 use og_core::mesh::{
     export_mesh_glb, export_mesh_obj, export_scene_glb_with_options, SceneExportOptions, UnityMesh,
 };
-use og_core::res_dat::NapResDat;
-use og_core::sophon::decode_sophon_manifest;
+use og_core::res_dat::{diff_res_dat, NapResDat};
+use og_core::sophon::{
+    decode_sophon_manifest, verify_sophon_files_parallel, SophonVerifyItem,
+};
+use og_core::games::zzz::vfx::scan_vfx_index_jsonl;
 use og_core::textmap::parse_zzz_flatbuffer_textmap;
 use og_core::texture::{
     crop_sprite_rgba, decode_texture_rgba_in_cab, texture_format_name, write_png_rgba, UnitySprite,
@@ -48,7 +53,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn print_help() {
     println!(
         "\
-opengacha-rs {VERSION} (Phase 4 — multi-game UnityFS + mhy0/mhy1 + native OZ indexer + ACL v2 + WEM->WAV)
+opengacha-rs {VERSION} (Phase 10 — multi-game UnityFS + mhy0/mhy1 + HSR ENCR + native indexer + ACL v1/v2 + WEM->WAV + GLB/anim/MD5/VFX)
 
 USAGE:
     opengacha-rs [--game <auto|zzz|genshin|hsr|hi3|unity>] <COMMAND> [OPTIONS]
@@ -63,8 +68,20 @@ COMMANDS:
     bundle-unpack, blk-unpack <file> --out <dir> [--text-assets-only]
         Decrypt and unpack raw CAB files or TextAssets from a bundle file.
     dump-index [<blk_or_dir>...] [--blk-list <file>] [--base-dir <dir>] --out <file.jsonl>
-    build-asset-map <game_root> --out <map.json> [--max-blocks <N>] [--chunk-size <N>]
         Pure-Rust parallel Rayon drop-in replacement for AnimeStudio AS_DUMP_OZ_INDEX JSONL dumping.
+    build-asset-map <game_root> --out <map.json> [--max-blocks <N>] [--chunk-size <N>]
+                    [--write-jsonl <path>] [--from-jsonl <path>] [--blocks-indexed <N>]
+                    [--failed-chunks <N>] [--progress]
+        Build Schema v2 HSR Asset Map directly from `.block` files or re-aggregate raw JSONL.
+    parse-anim <in.anim> (--stdout | --out <out.oganim>) [--max-keys <N>]
+    parse-anim --dir <in_dir> --out <out_dir> [--max-keys <N>]
+        Streaming Unity YAML `.anim` parser emitting compact binary `.oganim` v1.
+    decode-glb <in.glb> (--stdout | --out <out.ogscene>) [--max-tex-dim <N>]
+        Parallel Rayon glTF 2.0 / GLB scene pre-decoder emitting compact binary `OGSCEN01`.
+    diff-res-dat <old.dat> <new.dat> [--json] [--out <file.json>]
+        Compare two ZZZ `Res.dat` manifests natively.
+    scan-vfx <oz_index_records.jsonl> [--json]
+        Fast streaming scan for ZZZ `Eff_*` prefabs and `AnimatorEventPattern_*_Effect`.
     export <blk_or_dir>... --out <dir> [OPTIONS]
         Drop-in pure-Rust AnimeStudio.CLI replacement (no Wine / .NET).
         Options: --blk-list <file> --types <csv> --mode convert|raw|json --filter <substr>
@@ -91,8 +108,10 @@ COMMANDS:
         Parse ZZZ Res.dat (v3.3 44B / v3.4+ 36B) and resolve .blk dependency closures.
     textmap <file.bin_or_blk> [--search <query>] [--limit <N>] [--out <file.json|.srt>]
         Decode a ZZZ FlatBuffer localization TextMap TextAsset (raw binary or inside a .blk).
-    sophon <manifest.pb> [--filter <substr>] [--limit <N>]
-        Decode a raw Sophon protobuf manifest and summarize assets/chunks/bytes.
+    sophon <manifest.pb> [--filter <substr>] [--limit <N>] [--json]
+        Decode a raw Sophon protobuf manifest and summarize (or dump JSON) assets/chunks/bytes.
+    sophon verify --root <dir> --jobs <tsv>
+        Verify local CDN files in parallel via pure-Rust streaming MD5 (`rel\\tsize\\tmd5`).
     --version, -V
         Print version information.
     --help, -h
@@ -972,9 +991,51 @@ fn cmd_textmap(args: &[String], profile: GameProfile) -> Result<()> {
 }
 
 fn cmd_sophon(args: &[String]) -> Result<()> {
+    if args.first().map(String::as_str) == Some("verify") {
+        let mut root: Option<PathBuf> = None;
+        let mut jobs_file: Option<PathBuf> = None;
+        let mut i = 1usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--root" => root = Some(PathBuf::from(require_arg(args, &mut i, "--root")?)),
+                "--jobs" => jobs_file = Some(PathBuf::from(require_arg(args, &mut i, "--jobs")?)),
+                s => return Err(OzError::InvalidFormat(format!("Unknown option: {s}"))),
+            }
+            i += 1;
+        }
+        let root_p =
+            root.ok_or_else(|| OzError::InvalidFormat("sophon verify requires --root <dir>".into()))?;
+        let jobs_p = jobs_file
+            .ok_or_else(|| OzError::InvalidFormat("sophon verify requires --jobs <tsv>".into()))?;
+        let text = fs::read_to_string(&jobs_p)?;
+        let mut items = Vec::new();
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let mut cols = line.split('\t');
+            let rel = cols.next().unwrap_or("").trim();
+            let sz_s = cols.next().unwrap_or("0").trim();
+            let md5 = cols.next().unwrap_or("").trim();
+            if rel.is_empty() {
+                continue;
+            }
+            let expected_size = sz_s.parse::<u64>().unwrap_or(0);
+            items.push(SophonVerifyItem {
+                rel_path: rel.to_string(),
+                expected_size,
+                expected_md5: md5.to_string(),
+            });
+        }
+        let report = verify_sophon_files_parallel(&root_p, &items);
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
+
     let mut file: Option<PathBuf> = None;
     let mut filter: Option<String> = None;
     let mut limit: usize = 20;
+    let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -986,6 +1047,7 @@ fn cmd_sophon(args: &[String]) -> Result<()> {
                     .parse::<usize>()
                     .map_err(|e| OzError::InvalidFormat(format!("Invalid --limit: {e}")))?;
             }
+            "--json" => as_json = true,
             s if s.starts_with('-') => {
                 return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
             }
@@ -1007,6 +1069,19 @@ fn cmd_sophon(args: &[String]) -> Result<()> {
     let t0 = Instant::now();
     let assets = decode_sophon_manifest(&raw)?;
     let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if as_json {
+        if let Some(q) = &filter {
+            let filtered: Vec<_> = assets
+                .into_iter()
+                .filter(|a| a.name.to_ascii_lowercase().contains(q))
+                .collect();
+            println!("{}", serde_json::to_string(&filtered)?);
+        } else {
+            println!("{}", serde_json::to_string(&assets)?);
+        }
+        return Ok(());
+    }
 
     let n_chunks: usize = assets.iter().map(|a| a.chunks.len()).sum();
     let total_bytes: u64 = assets.iter().map(|a| a.size).sum();
@@ -1750,22 +1825,34 @@ fn cmd_export(args: &[String]) -> Result<()> {
         }
     }
 
+    let cab_cpaths: Vec<HashMap<i64, String>> = if mode == ExportMode::Json {
+        ws.files
+            .par_iter()
+            .map(|cab| {
+                let mut map = HashMap::new();
+                for ab_obj in &cab.sf.objects {
+                    if ab_obj.class_id == 142 {
+                        if let Ok(ab) = UnityAssetBundle::parse(&cab.sf, &cab.raw, ab_obj) {
+                            for (k, p) in ab.container {
+                                if p.file_id == 0 {
+                                    map.entry(p.path_id).or_insert(k);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                map
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     jobs.par_iter().for_each(|job| {
         let cab = &ws.files[job.cab_idx];
         let obj = &cab.sf.objects[job.obj_idx];
         let cname = class_id_name(obj.class_id);
-        let cpath = cab
-            .sf
-            .objects
-            .iter()
-            .find(|o| o.class_id == 142)
-            .and_then(|ab_obj| UnityAssetBundle::parse(&cab.sf, &cab.raw, ab_obj).ok())
-            .and_then(|ab| {
-                ab.container
-                    .into_iter()
-                    .find(|(_, p)| p.file_id == 0 && p.path_id == obj.path_id)
-                    .map(|(k, _)| k)
-            });
 
         let ok = match mode {
             ExportMode::Raw => cab
@@ -1775,7 +1862,11 @@ fn cmd_export(args: &[String]) -> Result<()> {
                 .unwrap_or(false),
             ExportMode::Json => {
                 let oname = cab.sf.read_object_name(&cab.raw, obj).unwrap_or_default();
-                let doc = export_object_json_doc(&ws, job.cab_idx, obj, &oname, cpath.as_deref());
+                let cpath = cab_cpaths
+                    .get(job.cab_idx)
+                    .and_then(|m| m.get(&obj.path_id))
+                    .map(String::as_str);
+                let doc = export_object_json_doc(&ws, job.cab_idx, obj, &oname, cpath);
                 serde_json::to_vec_pretty(&doc)
                     .ok()
                     .and_then(|b| fs::write(&job.dest, b).ok())
@@ -1831,9 +1922,7 @@ fn cmd_export(args: &[String]) -> Result<()> {
                     .is_some(),
                 49 => cab
                     .sf
-                    .extract_text_assets(&cab.raw)
-                    .into_iter()
-                    .find(|ta| ta.path_id == obj.path_id)
+                    .parse_text_asset(&cab.raw, obj)
                     .and_then(|ta| fs::write(&job.dest, &ta.data).ok())
                     .is_some(),
                 74 => {
@@ -2045,6 +2134,13 @@ fn cmd_games(args: &[String]) -> Result<()> {
         "ENCR/mr0k (HSR)",
         "Native OZ Indexer (dump-index)",
         "Native HSR Asset Map (build-asset-map)",
+        "hsr_asset_map_v2",
+        "anim_parse_oganim",
+        "res_dat_diff",
+        "sophon_json_verify",
+        "md5_parallel",
+        "vfx_index_scan",
+        "glb_scene_loader",
         "ACL v2 Animation",
         "WEM->WAV Audio",
         "GLB/OBJ/Scene Export",
@@ -2246,15 +2342,242 @@ fn extract_global_game_flag(args: &[String]) -> Result<(GameProfile, Vec<String>
     Ok((profile, filtered))
 }
 
+fn cmd_parse_anim(args: &[String]) -> Result<()> {
+    let mut input_file: Option<PathBuf> = None;
+    let mut input_dir: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut to_stdout = false;
+    let mut max_keys: usize = 1200;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => input_dir = Some(PathBuf::from(require_arg(args, &mut i, "--dir")?)),
+            "--out" => out_path = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            "--stdout" => to_stdout = true,
+            "--max-keys" => {
+                max_keys = require_arg(args, &mut i, "--max-keys")?
+                    .parse::<usize>()
+                    .map_err(|e| OzError::InvalidFormat(format!("Invalid --max-keys: {e}")))?;
+            }
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => {
+                if input_file.is_some() {
+                    return Err(OzError::InvalidFormat(format!(
+                        "Unexpected argument: {pos}"
+                    )));
+                }
+                input_file = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(dir) = input_dir {
+        let out_dir = out_path
+            .ok_or_else(|| OzError::InvalidFormat("parse-anim --dir requires --out <dir>".into()))?;
+        let (ok, failed) = parse_anim_dir_to_oganim(&dir, &out_dir, max_keys)?;
+        println!("Converted {ok} animation(s) ({failed} failed) -> {}", out_dir.display());
+        return Ok(());
+    }
+
+    let src = input_file
+        .ok_or_else(|| OzError::InvalidFormat("parse-anim requires <in.anim> or --dir <dir>".into()))?;
+    let parsed = parse_unity_anim_file(&src, max_keys)?;
+    if to_stdout {
+        use std::io::Write;
+        let stdout = std::io::stdout();
+        let mut handle = std::io::BufWriter::with_capacity(256 * 1024, stdout.lock());
+        parsed.write_oganim(&mut handle)?;
+        handle.flush()?;
+        return Ok(());
+    }
+    let out_p = out_path
+        .ok_or_else(|| OzError::InvalidFormat("parse-anim requires --stdout or --out <file>".into()))?;
+    parsed.save_oganim(&out_p)?;
+    println!(
+        "Parsed {} (duration={:.3}s, rot={}, pos={}, scale={}, bs={}) -> {}",
+        parsed.name,
+        parsed.duration,
+        parsed.rot.curves.len(),
+        parsed.pos.curves.len(),
+        parsed.scale.curves.len(),
+        parsed.blendshape.curves.len(),
+        out_p.display()
+    );
+    Ok(())
+}
+
+fn cmd_decode_glb(args: &[String]) -> Result<()> {
+    let mut input: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut to_stdout = false;
+    let mut max_tex_dim: u32 = 0;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => out_path = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            "--stdout" => to_stdout = true,
+            "--max-tex-dim" => {
+                max_tex_dim = require_arg(args, &mut i, "--max-tex-dim")?
+                    .parse::<u32>()
+                    .map_err(|e| OzError::InvalidFormat(format!("Invalid --max-tex-dim: {e}")))?;
+            }
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => {
+                if input.is_some() {
+                    return Err(OzError::InvalidFormat(format!(
+                        "Unexpected argument: {pos}"
+                    )));
+                }
+                input = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+    let src = input.ok_or_else(|| OzError::InvalidFormat("decode-glb requires <in.glb>".into()))?;
+    let sc = decode_glb_to_scene(&src, max_tex_dim)?;
+    if to_stdout {
+        use std::io::Write;
+        let stdout = std::io::stdout();
+        let mut bw = std::io::BufWriter::with_capacity(512 * 1024, stdout.lock());
+        sc.write_ogscene(&mut bw)?;
+        bw.flush()?;
+        return Ok(());
+    }
+    let out_p = out_path
+        .ok_or_else(|| OzError::InvalidFormat("decode-glb requires --stdout or --out <file>".into()))?;
+    sc.save_ogscene(&out_p)?;
+    println!(
+        "Decoded GLB {} (submeshes={}, verts={}, tris={}, bones={}, images={}) -> {}",
+        src.display(),
+        sc.submeshes.len(),
+        sc.total_verts,
+        sc.total_tris,
+        sc.bones.len(),
+        sc.images.len(),
+        out_p.display()
+    );
+    Ok(())
+}
+
+fn cmd_diff_res_dat(args: &[String]) -> Result<()> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut as_json = false;
+    let mut out_path: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--out" => out_path = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => files.push(PathBuf::from(pos)),
+        }
+        i += 1;
+    }
+    if files.len() != 2 {
+        return Err(OzError::InvalidFormat(
+            "diff-res-dat requires <old.dat> <new.dat>".into(),
+        ));
+    }
+    let old_res = NapResDat::parse(&fs::read(&files[0])?)?;
+    let new_res = NapResDat::parse(&fs::read(&files[1])?)?;
+    let diff = diff_res_dat(&old_res, &new_res);
+    let body = serde_json::to_string_pretty(&diff)?;
+    if let Some(op) = out_path {
+        if let Some(parent) = op.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp = op.with_file_name(format!(
+            ".{}.{}.tmp",
+            op.file_name().and_then(|s| s.to_str()).unwrap_or("diff.json"),
+            std::process::id()
+        ));
+        fs::write(&tmp, &body)?;
+        og_core::atomic_replace_file(&tmp, &op)?;
+    }
+    if as_json {
+        println!("{}", serde_json::to_string(&diff)?);
+    } else {
+        println!(
+            "Res.dat diff: shared_blocks={} +blocks={} -blocks={} +asset_hashes={} -asset_hashes={} +bundle_hashes={} -bundle_hashes={}",
+            diff.shared_blocks_count,
+            diff.added_blocks.len(),
+            diff.removed_blocks.len(),
+            diff.added_asset_hashes_count,
+            diff.removed_asset_hashes_count,
+            diff.added_bundle_hashes_count,
+            diff.removed_bundle_hashes_count
+        );
+    }
+    Ok(())
+}
+
+fn cmd_scan_vfx(args: &[String]) -> Result<()> {
+    let mut jsonl: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => {
+                if jsonl.is_some() {
+                    return Err(OzError::InvalidFormat(format!(
+                        "Unexpected argument: {pos}"
+                    )));
+                }
+                jsonl = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+    let path = jsonl.ok_or_else(|| {
+        OzError::InvalidFormat("scan-vfx requires <oz_index_records.jsonl>".into())
+    })?;
+    let scan = scan_vfx_index_jsonl(&path)?;
+    if as_json {
+        println!("{}", serde_json::to_string(&scan)?);
+    } else {
+        println!(
+            "VFX scan {}: eff_prefabs={} evpats={}",
+            path.display(),
+            scan.eff_prefabs.len(),
+            scan.evpats.len()
+        );
+    }
+    Ok(())
+}
+
 fn cmd_build_asset_map(args: &[String], _profile: GameProfile) -> Result<()> {
     let mut game_root: Option<PathBuf> = None;
     let mut out_json: Option<PathBuf> = None;
+    let mut from_jsonl: Option<PathBuf> = None;
+    let mut write_jsonl: Option<PathBuf> = None;
     let mut max_blocks: usize = 0;
     let mut chunk_size: usize = 128;
+    let mut blocks_indexed: usize = 0;
+    let mut failed_chunks: usize = 0;
+    let mut emit_progress = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--out" => out_json = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            "--from-jsonl" => {
+                from_jsonl = Some(PathBuf::from(require_arg(args, &mut i, "--from-jsonl")?))
+            }
+            "--write-jsonl" => {
+                write_jsonl = Some(PathBuf::from(require_arg(args, &mut i, "--write-jsonl")?))
+            }
             "--max-blocks" => {
                 max_blocks = require_arg(args, &mut i, "--max-blocks")?
                     .parse::<usize>()
@@ -2265,6 +2588,17 @@ fn cmd_build_asset_map(args: &[String], _profile: GameProfile) -> Result<()> {
                     .parse::<usize>()
                     .map_err(|e| OzError::InvalidFormat(format!("Invalid --chunk-size: {e}")))?;
             }
+            "--blocks-indexed" => {
+                blocks_indexed = require_arg(args, &mut i, "--blocks-indexed")?
+                    .parse::<usize>()
+                    .map_err(|e| OzError::InvalidFormat(format!("Invalid --blocks-indexed: {e}")))?;
+            }
+            "--failed-chunks" => {
+                failed_chunks = require_arg(args, &mut i, "--failed-chunks")?
+                    .parse::<usize>()
+                    .map_err(|e| OzError::InvalidFormat(format!("Invalid --failed-chunks: {e}")))?;
+            }
+            "--progress" => emit_progress = true,
             s if s.starts_with('-') => {
                 return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
             }
@@ -2276,9 +2610,27 @@ fn cmd_build_asset_map(args: &[String], _profile: GameProfile) -> Result<()> {
         .ok_or_else(|| OzError::InvalidFormat("build-asset-map requires <game_root>".into()))?;
     let out_p = out_json
         .ok_or_else(|| OzError::InvalidFormat("build-asset-map requires --out <map.json>".into()))?;
-    let doc = og_core::games::hsr::map::build_hsr_asset_map(&root, &out_p, max_blocks, chunk_size)?;
+    let doc = if let Some(jp) = from_jsonl.as_deref() {
+        og_core::games::hsr::map::build_hsr_asset_map_from_jsonl(
+            jp,
+            &root,
+            &out_p,
+            blocks_indexed,
+            failed_chunks,
+        )?
+    } else {
+        og_core::games::hsr::map::build_hsr_asset_map_with_options(
+            &root,
+            &out_p,
+            max_blocks,
+            chunk_size,
+            write_jsonl.as_deref(),
+            emit_progress,
+        )?
+    };
     println!(
-        "Built HSR asset map: blocks={} failed={} cabs={} assets={} entries={} elapsed_s={:.2} -> {}",
+        "Built HSR asset map (v{}): blocks={} failed={} cabs={} assets={} entries={} elapsed_s={:.2} -> {}",
+        doc.schema_version,
         doc.blocks_indexed,
         doc.failed_blocks,
         doc.total_cabs,
@@ -2312,6 +2664,10 @@ fn run(args: &[String]) -> Result<()> {
         "blk-unpack" | "bundle-unpack" => cmd_blk_unpack(rest, profile),
         "dump-index" => cmd_dump_index(rest, profile),
         "build-asset-map" => cmd_build_asset_map(rest, profile),
+        "parse-anim" => cmd_parse_anim(rest),
+        "decode-glb" => cmd_decode_glb(rest),
+        "diff-res-dat" => cmd_diff_res_dat(rest),
+        "scan-vfx" => cmd_scan_vfx(rest),
         "export" => cmd_export(rest),
         "extract-lights" => cmd_extract_lights(rest),
         "scan-blks" => cmd_scan_blks(rest, profile),

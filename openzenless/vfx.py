@@ -796,6 +796,13 @@ def _scan_eff_and_evpat_index() -> tuple[list[dict], list[dict]]:
     p = cfg.CACHE_DIR / "asset_map" / "oz_index_records.jsonl"
     if not p.is_file():
         return [], []
+    fast_scan = rust_bridge.scan_vfx_index_fast(p)
+    if fast_scan is not None:
+        eff_list, ev_list = fast_scan
+        if st_key is not None:
+            _EFF_PREFAB_CACHE = (st_key, eff_list)
+            _EVPAT_CACHE = (st_key, ev_list)
+        return eff_list, ev_list
     eff_best: dict[str, dict] = {}
     evpats: list[dict] = []
     seen_ev: set[tuple[str, str]] = set()

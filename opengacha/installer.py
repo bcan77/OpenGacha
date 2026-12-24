@@ -468,6 +468,22 @@ def _verify_rust_binary(bin_path: Path) -> bool:
         return False
 
 
+def _atomic_copy(src: Path, dst: Path) -> None:
+    if dst.exists() and src.resolve() == dst.resolve():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 def _install_rust_engine(
     game: GameDescriptor,
     comp: ComponentSpec,
@@ -485,10 +501,10 @@ def _install_rust_engine(
     if bundled is not None:
         _prog(prog_cb, log_cb, 35, f"Installing {bundled.name} into {dest_dir}...")
         if bundled.resolve() != target.resolve():
-            shutil.copy2(bundled, target)
+            _atomic_copy(bundled, target)
             # Copy adjacent MinGW runtime DLLs if any exist next to the bundled Windows binary.
             for dll in bundled.parent.glob("*.dll"):
-                shutil.copy2(dll, dest_dir / dll.name)
+                _atomic_copy(dll, dest_dir / dll.name)
         if not cfg.is_windows():
             target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     else:

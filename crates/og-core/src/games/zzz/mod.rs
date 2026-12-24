@@ -3,3 +3,4 @@
 pub mod audio_map;
 pub mod res_dat;
 pub mod textmap;
+pub mod vfx;

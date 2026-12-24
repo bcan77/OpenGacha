@@ -228,7 +228,7 @@ class RustPhase4BridgeTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         doc = json.loads(proc.stdout)
         self.assertEqual(doc["engine"], "opengacha-rs")
-        self.assertEqual(doc["version"], "2.3.1")
+        self.assertEqual(doc["version"], "2.4.0")
         self.assertIn("Native OZ Indexer (dump-index)", doc["capabilities"])
         self.assertIn("Native ShaderLab Extractor", doc["capabilities"])
         self.assertIn("Native Rigged Character/Map Scene GLB", doc["capabilities"])

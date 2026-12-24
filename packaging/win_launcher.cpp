@@ -348,6 +348,8 @@ static bool RunCmdPipedHiddenW(
 
 static bool CoreFilesPresentW(const std::wstring& app_dir) {
     return (FileExistsW(app_dir + L"\\opengacha.py") || FileExistsW(app_dir + L"\\openzenless.py")) &&
+           FileExistsW(app_dir + L"\\opengacha\\__init__.py") &&
+           FileExistsW(app_dir + L"\\openhkrpg\\__init__.py") &&
            FileExistsW(app_dir + L"\\run.bat") &&
            FileExistsW(app_dir + L"\\requirements.txt");
 }

@@ -252,6 +252,19 @@ fn flip_rows_rgba(src_bottom_up: &[u8], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
+fn flip_rows_rgba_in_place(buf: &mut [u8], w: usize, h: usize) {
+    let row_bytes = w * 4;
+    if row_bytes == 0 || h <= 1 || buf.len() < row_bytes * h {
+        return;
+    }
+    for y in 0..(h / 2) {
+        let top_start = y * row_bytes;
+        let bot_start = (h - 1 - y) * row_bytes;
+        let (head, tail) = buf.split_at_mut(bot_start);
+        head[top_start..top_start + row_bytes].swap_with_slice(&mut tail[..row_bytes]);
+    }
+}
+
 fn unpack_t2d_u32_and_flip(pixels: &[u32], w: usize, h: usize) -> Vec<u8> {
     let mut out = vec![0u8; w * h * 4];
     for y in 0..h {
@@ -404,10 +417,11 @@ pub fn decode_texture_rgba_in_cab(
                 tmp[i * 4 + 2] = 255;
                 tmp[i * 4 + 3] = raw[i];
             }
+            flip_rows_rgba_in_place(&mut tmp, w, h);
             Ok(DecodedImage {
                 width: w as u32,
                 height: h as u32,
-                rgba: flip_rows_rgba(&tmp, w, h),
+                rgba: tmp,
             })
         }
         63 => {
@@ -419,10 +433,11 @@ pub fn decode_texture_rgba_in_cab(
                 tmp[i * 4] = raw[i];
                 tmp[i * 4 + 3] = 255;
             }
+            flip_rows_rgba_in_place(&mut tmp, w, h);
             Ok(DecodedImage {
                 width: w as u32,
                 height: h as u32,
-                rgba: flip_rows_rgba(&tmp, w, h),
+                rgba: tmp,
             })
         }
         62 => {
@@ -435,10 +450,11 @@ pub fn decode_texture_rgba_in_cab(
                 tmp[i * 4 + 1] = raw[i * 2 + 1];
                 tmp[i * 4 + 3] = 255;
             }
+            flip_rows_rgba_in_place(&mut tmp, w, h);
             Ok(DecodedImage {
                 width: w as u32,
                 height: h as u32,
-                rgba: flip_rows_rgba(&tmp, w, h),
+                rgba: tmp,
             })
         }
         3 => {
@@ -452,10 +468,11 @@ pub fn decode_texture_rgba_in_cab(
                 tmp[i * 4 + 2] = raw[i * 3 + 2];
                 tmp[i * 4 + 3] = 255;
             }
+            flip_rows_rgba_in_place(&mut tmp, w, h);
             Ok(DecodedImage {
                 width: w as u32,
                 height: h as u32,
-                rgba: flip_rows_rgba(&tmp, w, h),
+                rgba: tmp,
             })
         }
         4 => {
@@ -479,10 +496,11 @@ pub fn decode_texture_rgba_in_cab(
                 tmp[i * 4 + 2] = raw[i * 4 + 3];
                 tmp[i * 4 + 3] = raw[i * 4];
             }
+            flip_rows_rgba_in_place(&mut tmp, w, h);
             Ok(DecodedImage {
                 width: w as u32,
                 height: h as u32,
-                rgba: flip_rows_rgba(&tmp, w, h),
+                rgba: tmp,
             })
         }
         14 => {
@@ -496,10 +514,11 @@ pub fn decode_texture_rgba_in_cab(
                 tmp[i * 4 + 2] = raw[i * 4];
                 tmp[i * 4 + 3] = raw[i * 4 + 3];
             }
+            flip_rows_rgba_in_place(&mut tmp, w, h);
             Ok(DecodedImage {
                 width: w as u32,
                 height: h as u32,
-                rgba: flip_rows_rgba(&tmp, w, h),
+                rgba: tmp,
             })
         }
         2 => {
@@ -514,10 +533,11 @@ pub fn decode_texture_rgba_in_cab(
                 tmp[i * 4 + 2] = (((v >> 12) & 0xF) * 17) as u8;
                 tmp[i * 4 + 3] = ((v & 0xF) * 17) as u8;
             }
+            flip_rows_rgba_in_place(&mut tmp, w, h);
             Ok(DecodedImage {
                 width: w as u32,
                 height: h as u32,
-                rgba: flip_rows_rgba(&tmp, w, h),
+                rgba: tmp,
             })
         }
         13 => {
@@ -532,10 +552,11 @@ pub fn decode_texture_rgba_in_cab(
                 tmp[i * 4 + 2] = (((v >> 4) & 0xF) * 17) as u8;
                 tmp[i * 4 + 3] = ((v & 0xF) * 17) as u8;
             }
+            flip_rows_rgba_in_place(&mut tmp, w, h);
             Ok(DecodedImage {
                 width: w as u32,
                 height: h as u32,
-                rgba: flip_rows_rgba(&tmp, w, h),
+                rgba: tmp,
             })
         }
         7 => {
@@ -550,10 +571,11 @@ pub fn decode_texture_rgba_in_cab(
                 tmp[i * 4 + 2] = ((v & 0x1F) * 255 / 31) as u8;
                 tmp[i * 4 + 3] = 255;
             }
+            flip_rows_rgba_in_place(&mut tmp, w, h);
             Ok(DecodedImage {
                 width: w as u32,
                 height: h as u32,
-                rgba: flip_rows_rgba(&tmp, w, h),
+                rgba: tmp,
             })
         }
         9 => {
@@ -565,10 +587,11 @@ pub fn decode_texture_rgba_in_cab(
                 tmp[i * 4] = raw[i * 2 + 1];
                 tmp[i * 4 + 3] = 255;
             }
+            flip_rows_rgba_in_place(&mut tmp, w, h);
             Ok(DecodedImage {
                 width: w as u32,
                 height: h as u32,
-                rgba: flip_rows_rgba(&tmp, w, h),
+                rgba: tmp,
             })
         }
         15 => {
@@ -581,10 +604,11 @@ pub fn decode_texture_rgba_in_cab(
                 tmp[i * 4] = f32_to_u8(r);
                 tmp[i * 4 + 3] = 255;
             }
+            flip_rows_rgba_in_place(&mut tmp, w, h);
             Ok(DecodedImage {
                 width: w as u32,
                 height: h as u32,
-                rgba: flip_rows_rgba(&tmp, w, h),
+                rgba: tmp,
             })
         }
         16 => {
@@ -599,10 +623,11 @@ pub fn decode_texture_rgba_in_cab(
                 tmp[i * 4 + 1] = f32_to_u8(g);
                 tmp[i * 4 + 3] = 255;
             }
+            flip_rows_rgba_in_place(&mut tmp, w, h);
             Ok(DecodedImage {
                 width: w as u32,
                 height: h as u32,
-                rgba: flip_rows_rgba(&tmp, w, h),
+                rgba: tmp,
             })
         }
         17 => {
@@ -617,10 +642,11 @@ pub fn decode_texture_rgba_in_cab(
                 tmp[i * 4 + 2] = f32_to_u8(f16::from_le_bytes([b[4], b[5]]).to_f32());
                 tmp[i * 4 + 3] = f32_to_u8(f16::from_le_bytes([b[6], b[7]]).to_f32());
             }
+            flip_rows_rgba_in_place(&mut tmp, w, h);
             Ok(DecodedImage {
                 width: w as u32,
                 height: h as u32,
-                rgba: flip_rows_rgba(&tmp, w, h),
+                rgba: tmp,
             })
         }
         18..=20 => {
@@ -639,10 +665,11 @@ pub fn decode_texture_rgba_in_cab(
                     tmp[i * 4 + c] = f32_to_u8(v);
                 }
             }
+            flip_rows_rgba_in_place(&mut tmp, w, h);
             Ok(DecodedImage {
                 width: w as u32,
                 height: h as u32,
-                rgba: flip_rows_rgba(&tmp, w, h),
+                rgba: tmp,
             })
         }
         74 => {
@@ -656,10 +683,11 @@ pub fn decode_texture_rgba_in_cab(
                 tmp[i * 4 + 2] = raw[i * 8 + 5];
                 tmp[i * 4 + 3] = raw[i * 8 + 7];
             }
+            flip_rows_rgba_in_place(&mut tmp, w, h);
             Ok(DecodedImage {
                 width: w as u32,
                 height: h as u32,
-                rgba: flip_rows_rgba(&tmp, w, h),
+                rgba: tmp,
             })
         }
         other => Err(OzError::InvalidFormat(format!(
@@ -673,7 +701,8 @@ pub fn decode_texture_rgba_in_cab(
 
 /// Encode top-down `RGBA8` pixels as PNG bytes.
 pub fn encode_png_rgba(img: &DecodedImage) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+    let cap = ((img.width as usize).saturating_mul(img.height as usize)).clamp(4096, 4 * 1024 * 1024);
+    let mut out = Vec::with_capacity(cap);
     {
         let mut enc = png::Encoder::new(Cursor::new(&mut out), img.width, img.height);
         enc.set_color(png::ColorType::Rgba);

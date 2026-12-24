@@ -13,6 +13,7 @@ _CAT_ACCENTS = {
     "characters": "#f5d800",
     "monsters": "#ef4444",
     "npcs": "#38bdf8",
+    "weapons": "#f59e0b",
     "props": "#a78bfa",
     "stages": "#22c55e",
     "effects": "#f97316",
@@ -26,6 +27,7 @@ _CAT_ICON_KINDS = {
     "characters": "characters",
     "monsters": "monsters",
     "npcs": "npcs",
+    "weapons": "weapons",
     "props": "props",
     "stages": "maps",
     "effects": "vfx",
@@ -39,6 +41,7 @@ _MAP_CAT_TO_KEY = {
     "Characters": "characters",
     "Monsters": "monsters",
     "NPCs": "npcs",
+    "Weapons": "weapons",
     "Props": "props",
     "Stages": "stages",
     "Effects": "effects",
@@ -48,7 +51,18 @@ _MAP_CAT_TO_KEY = {
     "Other": "other",
 }
 
-_3D_CATS = {"characters", "monsters", "npcs", "props", "stages"}
+_3D_CATS = {"characters", "monsters", "npcs", "weapons", "props", "stages"}
+
+_PORTRAIT_UI_FOLDERS = {
+    "avatarroundicon", "avatariconteam", "avataricon", "avatarshopicon",
+    "monsterfigure", "mostericon", "monsterroundicon", "monstermiddleicon",
+    "itemicon", "skillicons", "bufficon", "tabicon", "mission", "emoji",
+}
+_ART_UI_FOLDERS = {
+    "drawcardpic", "pictalkcg", "quest", "tutorialpic", "mappics",
+    "itemfigures", "chronicle", "trialrole", "tarotbook", "travelbrochure",
+    "collaboration",
+}
 
 
 def classify_hsr_name(name: str) -> str:
@@ -198,8 +212,20 @@ def _open_hsr_settings_dialog(cur: dict, parent=None) -> dict | None:
     local_edit = QLineEdit(str(cur.get("game_root") or ""))
     btn_local = QPushButton("Browse...")
     btn_local.clicked.connect(lambda: _browse(local_edit, "Select Honkai: Star Rail Folder"))
+    btn_detect = QPushButton("Auto-Detect")
+
+    def _auto_detect_local():
+        hits = hsr_cfg.scan_existing_hsr_installs()
+        if hits:
+            local_edit.setText(str(hits[0]))
+            cdn_status.setText(f"Detected HSR install: {hits[0]}")
+        else:
+            cdn_status.setText("No local Honkai: Star Rail install detected.")
+
+    btn_detect.clicked.connect(_auto_detect_local)
     lr = QHBoxLayout()
     lr.addWidget(local_edit, 1)
+    lr.addWidget(btn_detect)
     lr.addWidget(btn_local)
     form.addRow("Local HSR Folder:", lr)
 
@@ -438,6 +464,10 @@ def make_hsr_backend(initial_root: Path | None = None) -> StudioGameBackend:
         cand = Path(initial_root)
         if cand.is_dir() and not state["settings"].get("game_root"):
             state["settings"]["game_root"] = str(cand)
+    elif not state["settings"].get("game_root"):
+        detected = hsr_cfg.auto_detect_hsr_game_root()
+        if detected is not None:
+            state["settings"]["game_root"] = str(detected)
 
     def _active_root() -> Path | None:
         return hsr_cfg.get_hsr_active_source_root(state["settings"])
@@ -501,29 +531,371 @@ def make_hsr_backend(initial_root: Path | None = None) -> StudioGameBackend:
 
     def _get_category_entries() -> list[tuple[str | None, str]]:
         bc = state["by_cat"]
+        char_fams = {
+            e.get("key", "").split("/")[4]
+            for e in bc.get("characters", ())
+            if len(str(e.get("key") or "").split("/")) >= 5
+        }
+        n_chars = len(char_fams) or len(bc.get("characters", ()))
         stage_ents = bc.get("stages", ())
         stage_curated = sum(1 for e in stage_ents if e.get("curated", True))
         stage_count = stage_curated if stage_curated > 0 else len(stage_ents)
         return [
             (None, "3D MODELS"),
-            ("characters", f"Characters ({len(bc.get('characters', ()))})"),
+            ("characters", f"Characters ({n_chars})"),
             ("monsters", f"Enemies & Bosses ({len(bc.get('monsters', ()))})"),
             ("npcs", f"NPCs ({len(bc.get('npcs', ()))})"),
+            ("weapons", f"Light Cones & Weapons ({len(bc.get('weapons', ()))})"),
             ("props", f"Props & World Objects ({len(bc.get('props', ()))})"),
             (None, "WORLDS & EFFECTS"),
-            ("stages", f"Stages & Maps ({stage_count})"),
-            ("effects", f"VFX & Effects ({len(bc.get('effects', ()))})"),
-            ("story", f"Story & Cutscenes ({len(bc.get('story', ()))})"),
+            ("stages", f"Maps & Stages ({stage_count})"),
+            ("effects", f"VFX & Particles ({len(bc.get('effects', ()))})"),
             (None, "2D & AUDIO"),
             ("ui", f"UI & Sprites ({len(bc.get('ui', ()))})"),
             ("audio", f"Audio & Voices ({len(bc.get('audio', ()))})"),
-            (None, "OTHER"),
-            ("other", f"Other Assets ({len(bc.get('other', ()))})"),
+            (None, "TEXT & DATA"),
+            ("story", f"Story & Cutscenes ({len(bc.get('story', ()))})"),
+            ("other", f"Fonts, Shaders & Data ({len(bc.get('other', ()))})"),
         ]
 
     def _load_category_items(cat_key: str) -> tuple[list[dict], list[tuple[str, str]]]:
         ents = state["by_cat"].get(cat_key, ())
         roots = [_export_dir()]
+
+        if cat_key == "characters":
+            families: dict[str, list[dict]] = {}
+            for e in ents:
+                pts = str(e.get("key") or "").lower().split("/")
+                cid = pts[4] if len(pts) >= 5 else str(e.get("key") or "")
+                families.setdefault(cid, []).append(_entry_to_row(e, "characters", roots))
+            rows_out: list[dict] = []
+            for cid, members in sorted(families.items(), key=lambda kv: kv[1][0]["name"].lower()):
+                members.sort(key=lambda r: r["key"])
+                primary = dict(members[0])
+                if len(members) > 1:
+                    primary["children"] = members[1:]
+                    primary["status"] = f"{primary['status']} • +{len(members) - 1} skin(s)"
+                    primary["sub_kinds"] = {"multi"} | ({"animated"} if any(int(m.get("anim_count") or 0) > 0 for m in members) else set())
+                rows_out.append(primary)
+            filters = [
+                ("Playable Characters (default)", "all"),
+                ("Has Skins / Alt Forms", "multi"),
+                ("Has Animations", "animated"),
+                ("✓ Exported Only", "exported"),
+            ]
+            return rows_out, filters
+
+        if cat_key == "monsters":
+            rows_out = []
+            for e in ents:
+                row = _entry_to_row(e, "monsters", roots)
+                tok = row["key"].lower().rsplit("/", 1)[-1]
+                if any(t in tok for t in ("boss", "cocolia", "phantylia", "sunday", "feixiao", "svarog", "doomsday", "weekly")):
+                    kk, lbl = "boss", "Boss"
+                elif any(t in tok for t in ("elite", "automaton", "guardian", "shadow", "sanctus", "aurumaton")):
+                    kk, lbl = "elite", "Elite"
+                else:
+                    kk, lbl = "enemy", "Enemy"
+                row["kind_key"] = kk
+                row["status"] = f"{lbl} • {row['status']}"
+                rows_out.append(row)
+            return rows_out, [
+                ("All Enemies & Bosses", "all"),
+                ("Bosses", "boss"),
+                ("Elites", "elite"),
+                ("Regular Enemies", "enemy"),
+                ("Has Animations", "animated"),
+                ("✓ Exported Only", "exported"),
+            ]
+
+        if cat_key == "npcs":
+            rows_out = []
+            for e in ents:
+                row = _entry_to_row(e, "npcs", roots)
+                pts = row["key"].lower().split("/")
+                sub = pts[4] if len(pts) >= 5 else ""
+                if sub == "full":
+                    kk, lbl, sk = "named", "Story NPC", {"named", "named_world"}
+                elif sub == "normal":
+                    kk, lbl, sk = "crowd", "World NPC", {"crowd", "named_world"}
+                elif sub == "special":
+                    kk, lbl, sk = "special", "Special NPC", {"special"}
+                elif sub == "possession":
+                    kk, lbl, sk = "possession", "Possession", {"possession"}
+                else:
+                    kk, lbl, sk = "common", "Common", {"common"}
+                if int(row.get("anim_count") or 0) > 0:
+                    sk.add("animated")
+                row["kind_key"] = kk
+                row["sub_kinds"] = sk
+                row["status"] = f"{lbl} • {row['status']}"
+                rows_out.append(row)
+            return rows_out, [
+                ("Named & World NPCs (default)", "named_world"),
+                ("All NPCs", "all"),
+                ("Story & Named NPCs", "named"),
+                ("World / Crowd NPCs", "crowd"),
+                ("Special / Creature NPCs", "special"),
+                ("Handheld & Possessions", "possession"),
+                ("Has Animations", "animated"),
+                ("✓ Exported Only", "exported"),
+            ]
+
+        if cat_key == "weapons":
+            rows_out = []
+            for e in ents:
+                row = _entry_to_row(e, "weapons", roots)
+                kl = row["key"].lower()
+                if "relic" in kl:
+                    kk = "relic"
+                elif "/characters/weapon/" in kl:
+                    kk = "weapon3d"
+                else:
+                    kk = "lightcone"
+                row["kind_key"] = kk
+                rows_out.append(row)
+            return rows_out, [
+                ("All Light Cones & Weapons", "all"),
+                ("Light Cone Art & Icons", "lightcone"),
+                ("Relics & Ornaments", "relic"),
+                ("3D Weapons", "weapon3d"),
+                ("✓ Exported Only", "exported"),
+            ]
+
+        if cat_key == "props":
+            _prop_labels = {
+                "interactive": "Interactive Props",
+                "activity": "Activity Props",
+                "story_prop": "Cutscene & Story Props",
+                "chap00": "Herta Space Station Props",
+                "chap01": "Jarilo-VI Props",
+                "chap02": "The Xianzhou Luofu Props",
+                "chap03": "Penacony Props",
+                "chap04": "Amphoreus Props",
+                "chap05": "Planarcadia Props",
+                "shared": "Shared & Rogue Props",
+            }
+            buckets: dict[str, dict] = {}
+            for e in ents:
+                row = _entry_to_row(e, "props", roots)
+                kl = row["key"].lower()
+                if "/activityprop/" in kl:
+                    gid, kk = "activity", "activity"
+                elif "/cutsceneprop/" in kl or "/storyprop/" in kl:
+                    gid, kk = "story_prop", "story_prop"
+                elif "/interactiveprop/" in kl:
+                    gid, kk = "interactive", "interactive"
+                else:
+                    kk = "world_prop"
+                    gid = next((c for c in ("chap00", "chap01", "chap02", "chap03", "chap04", "chap05") if f"/{c}/" in kl), "shared")
+                row["kind_key"] = kk
+                bkt = buckets.setdefault(gid, {"label": _prop_labels.get(gid, gid), "children": [], "sub_kinds": set()})
+                bkt["children"].append(row)
+                bkt["sub_kinds"].add(kk)
+            folder_rows = [
+                {
+                    "cat": "props",
+                    "is_folder": True,
+                    "id": f"props:{gid}",
+                    "name": bkt["label"],
+                    "status": f"{len(bkt['children'])} item(s)",
+                    "blocks": [],
+                    "children": bkt["children"],
+                    "kind_key": next(iter(bkt["sub_kinds"])),
+                    "sub_kinds": bkt["sub_kinds"],
+                    "exported": any(c.get("exported") for c in bkt["children"]),
+                    "search_extra": bkt["label"].lower(),
+                }
+                for gid, bkt in sorted(buckets.items(), key=lambda kv: kv[1]["label"].lower())
+            ]
+            return folder_rows, [
+                ("All Props & Objects", "all"),
+                ("Interactive Props", "interactive"),
+                ("World Props", "world_prop"),
+                ("Activity Props", "activity"),
+                ("Cutscene & Story Props", "story_prop"),
+                ("✓ Exported Only", "exported"),
+            ]
+
+        if cat_key == "effects":
+            rows_out = []
+            for e in ents:
+                row = _entry_to_row(e, "effects", roots)
+                kl = row["key"].lower()
+                if "eff_animation" in kl or "/animation" in kl:
+                    kk = "anim"
+                elif "eff_material" in kl or "eff_texture" in kl:
+                    kk = "mat_tex"
+                elif "enviroprofile" in kl:
+                    kk = "env"
+                else:
+                    kk = "prefab"
+                row["kind_key"] = kk
+                rows_out.append(row)
+            return rows_out, [
+                ("All Effects", "all"),
+                ("Prefabs & Models", "prefab"),
+                ("Animations", "anim"),
+                ("Materials & Textures", "mat_tex"),
+                ("Environment Profiles", "env"),
+                ("✓ Exported Only", "exported"),
+            ]
+
+        if cat_key == "ui":
+            sprite_children: list[dict] = []
+            prefab_children: list[dict] = []
+            for e in ents:
+                row = _entry_to_row(e, "ui", roots)
+                kl = row["key"].lower()
+                folder = kl.rsplit("/", 1)[-1]
+                if kl.startswith("assets/asbres/spriteoutput/"):
+                    sk = {"sprite_pack"}
+                    if folder in _PORTRAIT_UI_FOLDERS:
+                        sk.add("portrait")
+                    if folder in _ART_UI_FOLDERS:
+                        sk.add("art")
+                    row["kind_key"] = "sprite_pack"
+                    row["sub_kinds"] = sk
+                    sprite_children.append(row)
+                else:
+                    row["kind_key"] = "ui_prefab"
+                    row["sub_kinds"] = {"ui_prefab"}
+                    prefab_children.append(row)
+            folder_rows = []
+            if sprite_children:
+                sk_all = set().union(*(c["sub_kinds"] for c in sprite_children))
+                folder_rows.append({
+                    "cat": "ui",
+                    "is_folder": True,
+                    "id": "group:ui_sprites",
+                    "name": "UI Sprite Packs",
+                    "status": f"{len(sprite_children)} pack(s)",
+                    "blocks": [],
+                    "children": sprite_children,
+                    "kind_key": "sprite_pack",
+                    "sub_kinds": sk_all,
+                    "exported": any(c.get("exported") for c in sprite_children),
+                    "search_extra": " ".join(c["name"].lower() for c in sprite_children),
+                })
+            if prefab_children:
+                folder_rows.append({
+                    "cat": "ui",
+                    "is_folder": True,
+                    "id": "group:ui_prefabs",
+                    "name": "UI Screen Prefabs",
+                    "status": f"{len(prefab_children)} pack(s)",
+                    "blocks": [],
+                    "children": prefab_children,
+                    "kind_key": "ui_prefab",
+                    "sub_kinds": {"ui_prefab"},
+                    "exported": any(c.get("exported") for c in prefab_children),
+                    "search_extra": " ".join(c["name"].lower() for c in prefab_children),
+                })
+            return folder_rows, [
+                ("UI Sprites & Prefabs (default)", "all"),
+                ("UI Sprite Packs", "sprite_pack"),
+                ("UI Screen Prefabs", "ui_prefab"),
+                ("Portraits & Icons", "portrait"),
+                ("CG, Splash & Story Art", "art"),
+                ("✓ Exported Only", "exported"),
+            ]
+
+        if cat_key == "audio":
+            rows_out = []
+            for e in ents:
+                row = _entry_to_row(e, "audio", roots)
+                kl = row["key"].lower()
+                if "banks" in kl:
+                    kk = "banks"
+                elif "sfx" in kl or "minimum" in kl:
+                    kk = "sfx"
+                else:
+                    kk = "voice_music"
+                row["kind_key"] = kk
+                rows_out.append(row)
+            return rows_out, [
+                ("All Audio Packages", "all"),
+                ("SoundBanks (Banks*.pck)", "banks"),
+                ("SFX & Streamed Audio", "sfx"),
+                ("Voice & Music Packs", "voice_music"),
+                ("✓ Exported Only", "exported"),
+            ]
+
+        if cat_key == "story":
+            buckets: dict[str, list[dict]] = {}
+            _story_labels = {
+                "mission": "Story Missions",
+                "battle": "Battle Performances",
+                "cutscene": "Cutscenes & Emotions",
+                "other": "Other Story Data",
+            }
+            for e in ents:
+                row = _entry_to_row(e, "story", roots)
+                kl = row["key"].lower()
+                if "/mission/" in kl:
+                    kk = "mission"
+                elif "/battleperformance/" in kl:
+                    kk = "battle"
+                elif any(t in kl for t in ("emotion", "crpcamera", "talk", "pose", "blendshape")):
+                    kk = "cutscene"
+                else:
+                    kk = "other"
+                row["kind_key"] = kk
+                buckets.setdefault(kk, []).append(row)
+            folder_rows = [
+                {
+                    "cat": "story",
+                    "is_folder": True,
+                    "id": f"story:{kk}",
+                    "name": _story_labels.get(kk, kk.title()),
+                    "status": f"{len(ch)} item(s)",
+                    "blocks": [],
+                    "children": ch,
+                    "kind_key": kk,
+                    "sub_kinds": {kk},
+                    "exported": False,
+                    "search_extra": _story_labels.get(kk, kk).lower(),
+                }
+                for kk, ch in buckets.items()
+            ]
+            return folder_rows, [
+                ("All Story & Cutscenes", "all"),
+                ("Story Missions", "mission"),
+                ("Battle Performances", "battle"),
+                ("Cutscenes & Emotions", "cutscene"),
+            ]
+
+        if cat_key == "other":
+            rows_out = []
+            for e in ents:
+                row = _entry_to_row(e, "other", roots)
+                types = e.get("types") or {}
+                disp = row["name"]
+                kl = row["key"].lower()
+                if types.get("Shader", 0) > 0 or "shader" in kl:
+                    kk, sk = "shader", {"shader", "shader_font"}
+                elif types.get("Font", 0) > 0 or "font" in kl:
+                    kk, sk = "font", {"font", "shader_font"}
+                elif disp.startswith("Anim/Mat •"):
+                    kk, sk = "char_data", {"char_data"}
+                elif disp.startswith(("Stage Data •", "Level Data")):
+                    kk, sk = "stage_data", {"stage_data"}
+                elif disp.startswith(("Monster Data •", "NPC Data •")):
+                    kk, sk = "npc_monster_data", {"npc_monster_data"}
+                else:
+                    kk, sk = "misc", {"misc"}
+                row["kind_key"] = kk
+                row["sub_kinds"] = sk
+                rows_out.append(row)
+            return rows_out, [
+                ("All Technical Data", "all"),
+                ("Shaders & Fonts", "shader_font"),
+                ("Character Anim/Mat Data", "char_data"),
+                ("Stage & Level Data", "stage_data"),
+                ("Monster & NPC Data", "npc_monster_data"),
+                ("Misc Assets", "misc"),
+            ]
+
         if cat_key == "stages":
             worlds: dict[str, dict] = {}
             for e in ents:
@@ -822,8 +1194,9 @@ def make_hsr_backend(initial_root: Path | None = None) -> StudioGameBackend:
             ("characters", "Characters"),
             ("monsters", "Enemies & Bosses"),
             ("npcs", "NPCs"),
+            ("weapons", "Light Cones & Weapons"),
             ("props", "Props & Objects"),
-            ("stages", "Stages & Maps"),
+            ("stages", "Maps & Stages"),
             ("audio", "Audio (.pck / .bnk)"),
         ):
             ents = state["by_cat"].get(ck, ())

@@ -192,6 +192,9 @@ jobs:
     needs: [build-linux, build-windows, sign-windows]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download Linux AppImage artifact
         uses: actions/download-artifact@v4
         with:
@@ -212,8 +215,32 @@ jobs:
           (cd final && sha256sum OpenGacha-* > SHA256SUMS.txt)
           ls -lh final/
 
-      - name: Publish GitHub Release
+      - name: Prepare release metadata
+        id: meta
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          NOTES="docs/changelogs/PATCH_NOTES_v${VER}.md"
+          echo "name=OpenGacha v${VER}" >> "$GITHUB_OUTPUT"
+          if [ -f "$NOTES" ]; then
+            echo "notes_file=$NOTES" >> "$GITHUB_OUTPUT"
+            echo "use_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release (with patch notes)
+        if: ${{ steps.meta.outputs.use_notes == 'true' }}
         uses: softprops/action-gh-release@v2
         with:
+          name: ${{ steps.meta.outputs.name }}
+          body_path: ${{ steps.meta.outputs.notes_file }}
+          files: final/*
+          generate_release_notes: false
+
+      - name: Publish GitHub Release (auto-generated notes)
+        if: ${{ steps.meta.outputs.use_notes != 'true' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ steps.meta.outputs.name }}
           files: final/*
           generate_release_notes: true

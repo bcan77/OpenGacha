@@ -8234,12 +8234,11 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             lay = QVBoxLayout(dlg)
             tabs = QTabWidget()
             doc_pages = [
-                ("Quick Guide", cfg.APP_DIR / "docs" / "QUICK_GUIDE.md"),
+                ("User Guide", cfg.APP_DIR / "docs" / "USER_GUIDE.md"),
                 ("Overview", cfg.DOC_FILE),
-                ("GUI Guide", cfg.APP_DIR / "docs" / "GUI.md"),
                 ("CLI Reference", cfg.APP_DIR / "docs" / "CLI.md"),
-                ("PC Guide", cfg.APP_DIR / "docs" / "PC_GUIDE.md"),
-                ("Mobile ADB", cfg.APP_DIR / "docs" / "MOBILE_EXTRACTION.md"),
+                ("Branches", cfg.APP_DIR / "docs" / "BRANCHES.md"),
+                ("Code Signing", cfg.APP_DIR / "docs" / "WINDOWS_CODE_SIGNING.md"),
             ]
             for label, doc_path in doc_pages:
                 view = QTextBrowser()

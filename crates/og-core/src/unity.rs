@@ -918,27 +918,28 @@ impl SerializedFile {
         }
     }
 
+    /// Parse a single `TextAsset` (`class_id == 49`) object without scanning the whole CAB.
+    pub fn parse_text_asset(&self, raw: &[u8], obj: &UnityObjectInfo) -> Option<UnityTextAsset> {
+        if obj.class_id != 49 {
+            return None;
+        }
+        let mut r = self.object_reader(raw, obj)?;
+        let name = read_named_object_header(&mut r, self).ok()?;
+        let data = r.read_u8_array().ok()?;
+        Some(UnityTextAsset {
+            path_id: obj.path_id,
+            name,
+            data,
+        })
+    }
+
     /// Extract all `TextAsset` (`class_id == 49`) payloads from the backing `SerializedFile` bytes.
     pub fn extract_text_assets(&self, raw: &[u8]) -> Vec<UnityTextAsset> {
         let mut out = Vec::new();
         for obj in &self.objects {
-            if obj.class_id != 49 {
-                continue;
+            if let Some(ta) = self.parse_text_asset(raw, obj) {
+                out.push(ta);
             }
-            let Some(mut r) = self.object_reader(raw, obj) else {
-                continue;
-            };
-            let Ok(name) = read_named_object_header(&mut r, self) else {
-                continue;
-            };
-            let Ok(data) = r.read_u8_array() else {
-                continue;
-            };
-            out.push(UnityTextAsset {
-                path_id: obj.path_id,
-                name,
-                data,
-            });
         }
         out
     }

@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use og_acl::{decompress_sr_acl, decompress_zzz_acl};
+use rayon::prelude::*;
 
 use crate::mesh::UnityMesh;
 use crate::unity::{
@@ -139,9 +140,10 @@ pub fn build_workspace_tos(ws: &UnityWorkspace, collect_blend_shapes: bool) -> W
 
     let mut go_map: HashMap<(usize, i64), UnityGameObject> = HashMap::new();
     let mut tr_map: HashMap<(usize, i64), UnityTransform> = HashMap::new();
+    let mut mesh_jobs: Vec<(usize, usize)> = Vec::new();
 
     for (ci, cab) in ws.files.iter().enumerate() {
-        for obj in &cab.sf.objects {
+        for (oi, obj) in cab.sf.objects.iter().enumerate() {
             match obj.class_id {
                 1 => {
                     if let Ok(go) = UnityGameObject::parse(&cab.sf, &cab.raw, obj) {
@@ -154,17 +156,34 @@ pub fn build_workspace_tos(ws: &UnityWorkspace, collect_blend_shapes: bool) -> W
                     }
                 }
                 43 if collect_blend_shapes => {
-                    if let Ok(umesh) =
-                        UnityMesh::parse_in_cab(&cab.sf, &cab.raw, obj, Some(ws), Some(ci))
-                    {
-                        for bs in umesh.blend_shapes {
-                            if !bs.name.is_empty() {
-                                blend_shapes.entry(unity_crc32(&bs.name)).or_insert(bs.name);
-                            }
-                        }
-                    }
+                    mesh_jobs.push((ci, oi));
                 }
                 _ => {}
+            }
+        }
+    }
+
+    if collect_blend_shapes && !mesh_jobs.is_empty() {
+        let per_mesh: Vec<Vec<String>> = mesh_jobs
+            .par_iter()
+            .map(|&(ci, oi)| {
+                let cab = &ws.files[ci];
+                let obj = &cab.sf.objects[oi];
+                UnityMesh::parse_in_cab(&cab.sf, &cab.raw, obj, Some(ws), Some(ci))
+                    .map(|umesh| {
+                        umesh
+                            .blend_shapes
+                            .into_iter()
+                            .filter(|bs| !bs.name.is_empty())
+                            .map(|bs| bs.name)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        for names in per_mesh {
+            for name in names {
+                blend_shapes.entry(unity_crc32(&name)).or_insert(name);
             }
         }
     }

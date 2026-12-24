@@ -126,6 +126,11 @@ def _resolve_emotion_block_paths(game_root: Path, entry: dict) -> list[Path]:
     char_tok = parts[4]
     var_tok = parts[5]
     suffix = var_tok.split("_")[-1] if "_" in var_tok else "00"
+    doc = hsr_idx.load_hsr_asset_map()
+    if isinstance(doc, dict) and isinstance(doc.get("emotion_blocks"), dict):
+        pre = doc["emotion_blocks"].get(f"{char_tok}_{suffix}")
+        if isinstance(pre, list) and pre:
+            return _resolve_block_paths(game_root, [str(x) for x in pre if x])
     needles = (
         f"characters/emotionclip/avatar/{char_tok}_{suffix}/",
         f"characters/emotion/avatar/{char_tok}_{suffix}/",
@@ -157,6 +162,10 @@ _PLAYER_PREFAB_RE = re.compile(r"^player_([a-z]+)_([a-z0-9_]+)_([a-z0-9]+)$", re
 
 def _load_player_body_types(raw_jsonl: Path | None = None) -> dict[str, str]:
     """Build a cached map of `char_suffix` -> archetype body type (`lady`, `maid`, ...) from HSR index."""
+    if raw_jsonl is None:
+        doc = hsr_idx.load_hsr_asset_map()
+        if isinstance(doc, dict) and isinstance(doc.get("player_body_types"), dict) and doc["player_body_types"]:
+            return {str(k): str(v) for k, v in doc["player_body_types"].items()}
     jp = Path(raw_jsonl) if raw_jsonl else hsr_idx.HSR_RAW_INDEX_PATH
     if not jp.is_file():
         return {}
@@ -230,11 +239,18 @@ def ensure_hsr_common_anims(
     if bin_p is None:
         return None
 
-    jp = Path(raw_jsonl) if raw_jsonl else hsr_idx.HSR_RAW_INDEX_PATH
-    needle = f"characters/avatar/00_common/animation/{bt}/"
     blk_names: list[str] = []
     seen_b: set[str] = set()
-    if jp.is_file():
+    if raw_jsonl is None:
+        doc = hsr_idx.load_hsr_asset_map()
+        if isinstance(doc, dict) and isinstance(doc.get("common_anim_blocks"), dict):
+            pre = doc["common_anim_blocks"].get(bt)
+            if isinstance(pre, list) and pre:
+                blk_names = [str(x) for x in pre if x]
+                seen_b.update(blk_names)
+    jp = Path(raw_jsonl) if raw_jsonl else hsr_idx.HSR_RAW_INDEX_PATH
+    needle = f"characters/avatar/00_common/animation/{bt}/"
+    if not blk_names and jp.is_file():
         try:
             with jp.open("r", encoding="utf-8", errors="replace") as fh:
                 for ln in fh:
