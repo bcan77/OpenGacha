@@ -15,10 +15,10 @@
 
   <p>
     <a href="https://github.com/bcan77/OpenGacha/releases">
-      <img src="https://img.shields.io/badge/Version-v2.4.1-F5D800?style=for-the-badge&labelColor=0B0C0F" alt="Version v2.4.1" />
+      <img src="https://img.shields.io/badge/Version-v2.5.0-F5D800?style=for-the-badge&labelColor=0B0C0F" alt="Version v2.5.0" />
     </a>
     <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows-111318?style=for-the-badge" alt="Platforms Linux and Windows" />
-    <img src="https://img.shields.io/badge/Rust%20Engine-Phases%201%E2%80%9310-DEA584?style=for-the-badge&logo=rust&logoColor=white" alt="Rust Engine Phases 1 to 10" />
+    <img src="https://img.shields.io/badge/Rust%20Engine-Phases%201%E2%80%9320%20%2B%20og--ffi-DEA584?style=for-the-badge&logo=rust&logoColor=white" alt="Rust Engine Phases 1 to 20 plus og-ffi" />
     <img src="https://img.shields.io/badge/Python-3.10%2B%20%7C%20PySide6-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+ PySide6" />
     <img src="https://img.shields.io/badge/Blender-.blend%20%2F%20.glb-EA7600?style=for-the-badge&logo=blender&logoColor=white" alt="Blender Export" />
     <a href="LICENSE">
@@ -210,12 +210,12 @@ See [branch_manifest.json](branch_manifest.json) for file ownership and [docs/BR
 
 ## Native Rust Engine
 
-`opengacha-rs` is a 3-crate Cargo workspace (`og-acl`, `og-core`, `og-cli`) implementing Phases 1–10 with zero runtime dependency on .NET or Wine:
+`opengacha-rs` is a 4-crate Cargo workspace (`og-acl`, `og-core`, `og-cli`, `og-ffi`) implementing Phases 1–20 + in-process C-ABI FFI (`39,543` Rust LOC, 44 `.rs` files) with zero runtime dependency on .NET, Wine, or Blender:
 
 | Phase / Subsystem | Module | What It Replaces / Provides |
 | :--- | :--- | :--- |
 | **Containers &amp; Crypto** | `bundle.rs`, `mhy.rs`, `games/hsr/` | `UnityFS` (head/tail `blocksInfo`, parallel LZ4/LZ4HC), `mhy0`/`mhy1`, and HSR `ENCR` containers |
-| **Unity Asset Export** | `unity.rs`, `texture.rs`, `mesh.rs` | `Texture2D` (in-place row flip), `Sprite`, `Material`, `Shader` (ShaderLab), `TextAsset` (O(1) single-object parse), `Font`, deterministic rigged `.glb`/`.obj` export with parallel texture/mesh/anim decode |
+| **Unity Asset Export** | `unity.rs`, `texture.rs`, `mesh.rs` | `Texture2D` (in-place row flip), `Sprite`, `Material`, `Shader` (ShaderLab), `TextAsset`, `Font`, deterministic rigged `.glb`/`.obj` export with parallel texture/mesh/anim decode |
 | **Animation (ACL v1/v2)** | `og-acl`, `anim.rs` | Statically linked C++ HoYo ACL v1/v2 decompression (zero MinGW DLLs), `Streamed`/`Dense`/`Constant` curves, YAML `.anim` export, parallel `BlendShape` name collection |
 | **Wwise Audio** | `containers.rs`, `audio_decode.rs`, `games/zzz/audio_map.rs` | AKPK `.pck` / `.bnk` parsing, `.ozam` hash mapping, parallel `.wem → .wav` PCM16 decoding |
 | **Lighting &amp; Indexers** | `indexer.rs`, `lighting.rs` | Parallel Rayon `dump-index` JSONL scanner and `Light` / `RenderSettings` extraction |
@@ -224,28 +224,48 @@ See [branch_manifest.json](branch_manifest.json) for file ownership and [docs/BR
 | **Phase 8 — Hash, `Res.dat` &amp; Sophon** | `hash.rs`, `games/zzz/res_dat.rs`, `sophon.rs` | Zero-dep RFC 1321 MD5, XXH64, Wwise FNV-1, `diff-res-dat`, Sophon protobuf JSON, parallel `sophon verify` |
 | **Phase 9 — Parallel VFX Scanner** | `games/zzz/vfx.rs` | Parallel Rayon newline-chunked `Eff_*` / `AnimatorEventPattern_*_Effect` scanner + raw Transform/ParticleSystem parsers |
 | **Phase 10 — GLB Pre-Decoder** | `glb_loader.rs` | Parallel glTF 2.0 / GLB scene + PNG pre-decoder (`OGSCEN01`) feeding the 3D viewer |
+| **Phase 11 — GLB Merge, `Res.dat`, VFX &amp; CABMap** | `glb_merge.rs`, `games/zzz/res_dat.rs`, `vfx.rs`, `cab_map.rs` | Image/sampler dedup + co-planar culling, v3.3/v3.4+ dependency closure solver, OdinSerializer VFX parser, streaming constant-RAM CABMap retarget/writer |
+| **Phase 12 — OZ v5 Indexer &amp; TextMap** | `games/zzz/oz_index.rs`, `games/zzz/textmap.rs` | `merge-oz-jsonl`, `build-zzz-index`, `rebuild-zzz-media`, FlatBuffer TextMap decode, search &amp; subset export |
+| **Phase 13 — Parallel Wwise Indexer** | `games/zzz/audio_index.rs`, `containers.rs` | Parallel `audio-index` (voices/tracks/groups), `audio-extract-entries`, `bnk-info` |
+| **Phase 14 — VFX Bundles &amp; Patch Diff** | `games/zzz/vfx.rs`, `games/zzz/diff.rs` | Parallel `build-vfx-bundle` and `diff-catalog` manifest/catalog diffing |
+| **Phase 15 — Streaming OBJ Decoder** | `obj_loader.rs` | `decode-obj` emitting compact binary `OGOBJ01` |
+| **Phase 16 — `og-ffi` &amp; 60 FPS Skinning** | `crates/og-ffi/`, `viewer_skin.rs` | In-process `cdylib` (`libopengacha_ffi.so` / `opengacha_ffi.dll`, 0 MinGW DLLs): curve eval, GPU bone palette, Rayon k-bone skinning, morph blending, lazy `.ozam` handle, `og_parse_akpk_file` |
+| **Phase 17 — Materials, FS &amp; ZIP/ZIP64** | `materials.rs`, `fs_scan.rs`, `zip_io.rs` | Zero-DOM streaming `tex_pathid_auto.json` lookup, parallel dir/block scanner, pure-Rust ZIP/ZIP64 using existing `flate2` |
+| **Phase 18 — Index Validator &amp; Bundler** | `games/zzz/oz_validate.rs`, `cab_map.rs` | Passes 1–5 index validation/repair, in-process JSONL dump, prebuilt index snapshot bundler, transitive CAB dep BFS |
+| **Phase 19 — Catalog &amp; Portraits** | `games/zzz/catalog.rs`, `games/zzz/portraits.rs` | Pure-Rust classifiers, character family tree, portrait catalog matcher (`catalog`, `og_catalog_dispatch`) |
+| **Phase 20 — App Utilities** | `app_utils.rs` | FIPS 180-4 SHA-256, semver compare, log redaction/sanitization, fingerprint, progress hint, error extraction |
 
 ---
 
 ## Benchmarks
 
-Measured locally on real game files (`release` builds, multi-core Linux host). All individual file exports verified **byte-for-byte identical (SHA-256)** against `v2.3.1` (`dea354d`).
+Measured locally on real ZZZ 3.4 (`6,164` `.blk` / `30 GB`), HSR 4.7.0 (`Banks0.pck`, `72.6 MB`), and exported assets (`release` builds, multi-core Linux host) against the **oldest git tag producing the same output**:
 
-| Workload | Baseline | Optimized (`v2.4.0`) | Speedup | Parity |
+| Workload | Baseline (Oldest Same-Output) | `v2.5.0` | Speedup | Parity |
 | :--- | ---: | ---: | ---: | :--- |
-| **Phase 7** — `parse-anim` (91.96 MB YAML `.anim` → `OGANIM01`) | `2.115 s` | `0.235 s` | **9.01×** | `max_delta = 0.00e+00` |
-| **Phase 8** — Parallel MD5 (`120` `.block` files, 801 MB) | `15.431 s` | `0.842 s` | **18.33×** | Exact RFC 1321 digest |
-| **Phase 8** — `sophon --json` manifest decode | `2.42×` slower | — | **2.42×** | Exact JSON parity |
-| **Phase 9** — `scan-vfx` (144.2 MB OZ JSONL) | Python scan | Parallel Rayon | **2.22×** | Exact set parity |
-| **Phase 10 + Viewer** — `Base_Zone_N101.glb` (1,023 submeshes, 48 tex) | `4.80 s` (Py) / `3.82 s` (v1) | `0.85–0.98 s` | **4.9–5.6×** | `py_post`: `3.18 s → 0.32 s` |
-| **Phase 6** — `build-asset-map --from-jsonl` (388.7 MB JSONL) | `3.498 s` (seq) | `1.061 s` (par) | **3.30×** | 5,969/5,969 entries match* |
-| **GLB Export** — HSR `Firefly` (individual + 281 MB scene) | `12.714 s` (`v2.3.1`) | `8.629 s` | **1.47×** | 268/268 files SHA-256 + GLB `diffs=[]` |
-| **GLB Export** — HSR `Firefly.glb` scene-only | `7.674 s` (`v2.3.1`) | `4.483 s` | **1.71×** | Deterministic SHA-256 across runs |
-| **GLB Export** — HSR `Base_Zone N101` (32 `.block`s + 63 MB scene) | `43.038 s` (`v2.3.1`) | `24.619 s` | **1.75×** | 3,384/3,384 files SHA-256 + GLB `diffs=[]` |
-| **Wwise Audio** — `Music21.pck` (43.6 MB, `.wem → .wav`) | `3.176 s` (`v2.3.1`) | `1.947 s` | **1.63×** | 34/34 `.wav` SHA-256 |
-| **TextAsset / Material** — `convert` mode (149 objects) | `2.844 s` (`v2.3.1`) | `1.808 s` | **1.57×** | 149/149 SHA-256 (`convert`/`raw`/`json`) |
+| **3D Viewer: 60 FPS bone eval** (150 bones × 60 frames) | `667.19 ms` (`v1.1.5`) | **`12.80 ms`** | **52.14×** | Exact (`sum_diff=1.53e-05`) |
+| **HSR Audio: `Banks0.pck` BNK/WEM scan** (72.6 MB, 1,069 BNKs) | `1,589.43 ms` (`v2.3.0`) | **`64.53 ms`** | **24.63×** | Exact (`1,069` BNKs / WEMs) |
+| **`Res.dat` full parse** (ZZZ 3.4, 44 MB, 606k assets / 831k bundles) | `1,707.27 ms` (`v1.0.0`) | **`111.79 ms`** | **15.27×** | Exact (`6,427` blocks) |
+| **Storage scanner** (full 30 GB ZZZ 3.4 install) | `115.12 ms` (`v1.4.0`) | **`7.76 ms`** | **14.83×** | Exact (`==`) |
+| **Character Export: Anbi** (28,873 tris, 7 sm, 144 anims) | `87,445.4 ms` (`v1.4.1`\*) | **`5,907.4 ms`** | **14.80×+**\* | Same tris/sm + 159 `.anim`s, 0 Blender |
+| **3D Viewer: 60 FPS CPU skinning** (25k verts × 60 frames, k=4) | `779.84 ms` (`v1.1.5`) | **`68.48 ms`** | **11.39×** | Exact (`dp=0.00e+00`) |
+| **3D Viewer: `.anim` YAML load ×10** (Anbi, 153.6 MB) | `4,608.21 ms` (`v1.1.5`) | **`433.90 ms`** | **10.62×** | Exact curves + blendshapes |
+| **Ordered `.blk` discovery** (6,164 `.blk`s, uncached) | `662.66 ms` (`v0.4.0`) | **`81.77 ms`** | **8.10×** | Exact SHA-256 order |
+| **3D Viewer: `.obj` load** (50k verts / 99,102 tris, 6.14 MB) | `295.92 ms` (`v0.3.0`) | **`46.81 ms`** | **6.32×** | Exact (`50k` v, `99,102` tri) |
+| **Material texture resolution** (Anbi, 5.8 MB `tex_pathid_auto.json`) | `126.58 ms` (`v0.4.0`) | **`22.52 ms`** | **5.62×** | Exact (`7.26×` vs Py `163.56 ms`) |
+| **Audio Map `.ozam` lazy load** (4.79 MB, 383,664 EXT keys) | `301.06 ms` (`v1.2.0`) | **`66.73 ms`** | **4.51×** | Exact (`383,664` EXT, `95,916` paths) |
+| **Character Export: Butler** (9,173 tris, 8 sm, 69 bones) | `13,009.6 ms` (`v1.4.1`\*) | **`3,033.8 ms`** | **4.29×+**\* | Same tris/sm/bones + 64 `.anim`s, 0 Blender |
+| **OZ v5 index build** (150 `.blk`s / 12 MB → 8 JSONs + `ZZZ.bin`) | `1,780.03 ms` (`v1.3.0`) | **`497.42 ms`** | **3.58×**† | Exact (`[32, 28, 0]`) |
+| **Wwise `.wem → .wav` ×50** (real ZZZ voice clips) | `848.22 ms` (`v0.3.0`) | **`238.32 ms`** | **3.56×** | `50/50` decoded (no `vgmstream-cli`) |
+| **Index validation + 144 MB `ZZZ.bin`** (200 chars, 330 maps) | `13,546.99 ms` (`v1.3.0`) | **`4,412.34 ms`** | **3.07×** | Exact report (`==`) |
+| **3D Viewer: GLB load (`Anbi`, 20 MB)** | `247.42 ms` (`v0.3.0`) | **`96.18 ms`** | **2.57×** | Exact (`24,366` v, `28,873` tri, `144` b) |
+| **Material JSON loading** (`MainCityStreet`, 330 JSONs) | `212.06 ms` (`v1.2.0`) | **`84.25 ms`** | **2.52×** | `330/330` mats (`3.47×` vs current Py) |
+| **3D Viewer: GLB load (`Butler`, 1.4 MB)** | `157.49 ms` (`v0.3.0`) | **`70.96 ms`** | **2.22×** | Exact (`9,428` v, `9,173` tri, `69` b) |
+| **CABMap retarget** (`7e77108618c1.bin`, 143.9 MB, 639k entries) | `165.39 ms` (`v0.4.0`) | **`94.77 ms`** | **1.75×** | Bit-exact SHA-256 |
+| **Wwise `.pck` extract** (ZZZ `10208.pck`, 16.6 MB, 244 files) | `30.70 ms` (`v0.3.0`) | **`17.99 ms`** | **1.71×** | Exact (`244/244` files) |
 
-<sub>\*All 5,969 entries and metadata maps match identically; 361 entries capped at 64 preview CAB strings differ only in which 64 CAB names were kept by the cap. Scene `.glb` files in `v2.3.1` had non-deterministic `HashMap` node traversal order; `v2.4.0` outputs identical SHA-256 hashes on repeated runs while matching all nodes, meshes, materials, embedded PNG bytes, skins, and animation tracks (`diffs=[]`).</sub>
+<sub>\* `v1.4.1` character export times measure only the Blender FBX → GLB assembly stage on already-extracted directories (excluding the Wine + `.NET` `AnimeStudio.CLI` step). `v2.5.0` covers the full end-to-end export from raw encrypted `.blk` files with zero Wine, `.NET`, or Blender (optional `.blend` toon shader remains opt-in).  
+† On the full 464.3 MB ZZZ JSONL measured in Phase 12, `build-zzz-index` reaches **10.84×**.</sub>
 
 ---
 
@@ -292,7 +312,7 @@ Full CLI reference: [docs/CLI.md](docs/CLI.md).
 
 ### Prebuilt Releases
 
-- **Windows** — download `OpenGacha-2.4.1-x86_64.exe` from [Releases](https://github.com/bcan77/OpenGacha/releases), or run `run.bat` from source. The cross-compiled `opengacha-rs.exe` statically links C++/pthread runtimes with **0 MinGW DLL dependencies** (system/UCRT DLLs only).
+- **Windows** — download `OpenGacha-2.5.0-x86_64.exe` from [Releases](https://github.com/bcan77/OpenGacha/releases), or run `run.bat` from source. Both cross-compiled `opengacha-rs.exe` and `opengacha_ffi.dll` statically link C++/pthread runtimes with **0 MinGW DLL dependencies** (system/UCRT DLLs only).
 - **Linux** — run the AppImage from Releases, or launch directly from source:
 
 ```bash
@@ -306,13 +326,13 @@ python3 opengacha.py
 cargo test --workspace
 python3 -m unittest discover -s tests
 
-# Compile native Rust engine (Linux + Windows GNU cross-compile)
-cargo build --release -p og-cli
-cargo build --release --target x86_64-pc-windows-gnu -p og-cli
+# Compile native Rust engine & in-process FFI library (Linux + Windows GNU cross-compile)
+cargo build --release -p og-cli -p og-ffi
+cargo build --release --target x86_64-pc-windows-gnu -p og-cli -p og-ffi
 
 # Build release packages
-./packaging/build_appimage.sh 2.4.1
-./packaging/build_windows_exe.sh 2.4.1
+./packaging/build_appimage.sh 2.5.0
+./packaging/build_windows_exe.sh 2.5.0
 ```
 
 ---
@@ -323,7 +343,7 @@ cargo build --release --target x86_64-pc-windows-gnu -p og-cli
 - [CLI Reference](docs/CLI.md) — Python & Rust command options
 - [Branch Topology](docs/BRANCHES.md) — `MainLauncher`, `ZenlessZoneZero`, `HonkaiStarRail` ownership
 - [Windows Code Signing](docs/WINDOWS_CODE_SIGNING.md) — Authenticode & packaging notes
-- [Changelogs](docs/changelogs/) — release notes (`v2.0.0`–`v2.4.1`, latest: [v2.4.1](docs/changelogs/PATCH_NOTES_v2.4.1.md))
+- [Changelogs](docs/changelogs/) — release notes (`v2.0.0`–`v2.5.0`, latest: [v2.5.0](docs/changelogs/PATCH_NOTES_v2.5.0.md))
 
 ---
 

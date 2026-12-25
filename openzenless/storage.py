@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 
 from . import config as cfg
+from . import rust_bridge
 
 
 _COMPONENT_SPECS: tuple[tuple[str, str, str, bool], ...] = (
@@ -24,6 +25,9 @@ _COMPONENT_SPECS: tuple[tuple[str, str, str, bool], ...] = (
 def dir_size_bytes(path: Path) -> int:
     """Safely sum file sizes under `path` without following symlinks."""
     p = Path(path)
+    fast = rust_bridge.dir_stats_fast([p])
+    if fast and len(fast) == 1:
+        return int(fast[0].get("bytes") or 0)
     if p.is_file():
         try:
             return p.stat().st_size
@@ -46,39 +50,7 @@ def dir_size_bytes(path: Path) -> int:
 def scan_storage_components(game_root: Path | None = None) -> dict:
     """Measure disk usage of installed tools in `TOOLS_DIR` and removable OpenZenless caches."""
     groot = Path(game_root) if game_root else cfg.GAME_ROOT
-    components: list[dict] = []
-    tools_total = 0
-    for cid, label, subdir, reinstallable in _COMPONENT_SPECS:
-        tpath = cfg.TOOLS_DIR / subdir
-        exists = tpath.exists()
-        sz = dir_size_bytes(tpath) if exists else 0
-        tools_total += sz
-        components.append({
-            "id": cid,
-            "name": label,
-            "path": str(tpath),
-            "installed": exists,
-            "size_bytes": sz,
-            "can_remove": exists,
-            "can_reinstall": reinstallable,
-        })
-
-    if cfg.GAMES_DIR.is_dir():
-        for gdir in sorted(cfg.GAMES_DIR.iterdir()):
-            if not gdir.is_dir():
-                continue
-            sz = dir_size_bytes(gdir)
-            tools_total += sz
-            components.append({
-                "id": f"game:{gdir.name}",
-                "name": f"Game Module: {gdir.name}",
-                "path": str(gdir),
-                "installed": True,
-                "size_bytes": sz,
-                "can_remove": True,
-                "can_reinstall": False,
-            })
-
+    game_dirs = sorted(d for d in cfg.GAMES_DIR.iterdir() if d.is_dir()) if cfg.GAMES_DIR.is_dir() else []
     cache_specs: list[tuple[str, str, Path, bool, str]] = [
         ("audio_preview", "Audio Preview WAV Cache", cfg.CACHE_DIR / "audio_preview", True, "Temporary decoded .wav audio previews"),
         ("preview_2d", "2D Sprite & Texture Previews", cfg.CACHE_DIR / "preview_2d", True, "Cached thumbnail PNG previews"),
@@ -99,10 +71,52 @@ def scan_storage_components(game_root: Path | None = None) -> dict:
             ("cdn_blks", "Game Install Blocks (Protected)", cfg.resolve_files_root(groot) / "Blocks", False, "Local game install — never deleted by OpenZenless"),
         )
 
+    batch_paths: list[Path] = [cfg.TOOLS_DIR / s[2] for s in _COMPONENT_SPECS] + game_dirs + [c[2] for c in cache_specs]
+    batch_stats = rust_bridge.dir_stats_fast(batch_paths)
+    size_by_path: dict[str, int] = {}
+    if batch_stats and len(batch_stats) == len(batch_paths):
+        for bp, st in zip(batch_paths, batch_stats):
+            size_by_path[str(bp)] = int(st.get("bytes") or 0)
+
+    def _sz(p: Path) -> int:
+        if str(p) in size_by_path:
+            return size_by_path[str(p)]
+        return dir_size_bytes(p) if p.exists() else 0
+
+    components: list[dict] = []
+    tools_total = 0
+    for cid, label, subdir, reinstallable in _COMPONENT_SPECS:
+        tpath = cfg.TOOLS_DIR / subdir
+        exists = tpath.exists()
+        sz = _sz(tpath) if exists else 0
+        tools_total += sz
+        components.append({
+            "id": cid,
+            "name": label,
+            "path": str(tpath),
+            "installed": exists,
+            "size_bytes": sz,
+            "can_remove": exists,
+            "can_reinstall": reinstallable,
+        })
+
+    for gdir in game_dirs:
+        sz = _sz(gdir)
+        tools_total += sz
+        components.append({
+            "id": f"game:{gdir.name}",
+            "name": f"Game Module: {gdir.name}",
+            "path": str(gdir),
+            "installed": True,
+            "size_bytes": sz,
+            "can_remove": True,
+            "can_reinstall": False,
+        })
+
     caches: list[dict] = []
     cache_total = 0
     for bid, label, bpath, safe_clear, note in cache_specs:
-        sz = dir_size_bytes(bpath) if bpath.exists() else 0
+        sz = _sz(bpath) if bpath.exists() else 0
         if safe_clear:
             cache_total += sz
         caches.append({

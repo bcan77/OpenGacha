@@ -74,6 +74,19 @@ if [ -f "$ROOT_DIR/target/x86_64-pc-windows-gnu/release/opengacha-rs.exe" ]; the
         bash "$ROOT_DIR/packaging/sign_windows.sh" "$PDIR/bin/opengacha-rs.exe"
     fi
 fi
+if [ -f "$ROOT_DIR/target/x86_64-pc-windows-gnu/release/opengacha_ffi.dll" ]; then
+    mkdir -p "$PDIR/bin"
+    cp "$ROOT_DIR/target/x86_64-pc-windows-gnu/release/opengacha_ffi.dll" "$PDIR/bin/opengacha_ffi.dll"
+    if command -v "${MINGW_OBJDUMP:-x86_64-w64-mingw32-objdump}" >/dev/null 2>&1; then
+        _ffi_dlls="$("${MINGW_OBJDUMP:-x86_64-w64-mingw32-objdump}" -p "$PDIR/bin/opengacha_ffi.dll" 2>/dev/null | sed -n 's/.*DLL Name: //p' | tr -d '\r')"
+        for _dll in libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll; do
+            if printf '%s\n' "$_ffi_dlls" | grep -iqx "$_dll"; then
+                echo "[build_windows_exe] ERROR: opengacha_ffi.dll unexpectedly imports MinGW DLL: $_dll" >&2
+                exit 1
+            fi
+        done
+    fi
+fi
 
 mkdir -p "$PDIR/packaging"
 cp "$ROOT_DIR/packaging/bootstrap_env.sh" "$PDIR/packaging/"

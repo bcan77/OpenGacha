@@ -17,13 +17,29 @@ use og_core::audio_map::{
     parse_voicedata_text, scan_audio_pcks, AudioMap,
 };
 use og_core::containers::{
-    detect_magic, extract_bnk_wems, extract_pck_entries, format_hex_dump, human_size, parse_akpk,
-    parse_bnk, AkpkEntryKind,
+    detect_magic, extract_audio_entries_batch, extract_bnk_wems, extract_pck_entries,
+    extract_pck_openzenless, format_hex_dump, human_size, parse_akpk, parse_bnk, AkpkEntryKind,
+    AudioEntryJob, PckExtractOptions,
 };
 use og_core::hash::FastU64Set;
 use og_core::bundle::parse_any_bundle;
 use og_core::game::GameProfile;
+use og_core::games::zzz::audio_index::{
+    index_local_audio_tracks, index_local_voice_lines, scan_audio_groups,
+};
+use og_core::games::zzz::cab_map::{retarget_cab_map_base, write_cab_map_from_tsv};
+use og_core::games::zzz::diff::{map_blocks_to_catalog_assets, CatalogDiffRequest};
+use og_core::games::zzz::oz_index::{
+    build_oz_indexes_from_jsonl, merge_incremental_oz_jsonl, rebuild_media_index_from_asset_map,
+    OzIndexBuildOptions, TextMapMeta,
+};
+use og_core::games::zzz::vfx::{
+    build_vfx_bundles_batch, parse_animator_event_pattern_raw, parse_vfx_raw_dir,
+    scan_vfx_index_jsonl, VfxBatchSpec,
+};
 use og_core::glb_loader::decode_glb_to_scene;
+use og_core::glb_merge::merge_glb_files;
+use og_core::obj_loader::{decode_obj_to_bytes, ObjDecodeMode};
 use og_core::indexer::{dump_oz_index_jsonl, scan_blocks_dir_for};
 use og_core::lighting::extract_scene_lights;
 use og_core::mesh::{
@@ -33,8 +49,10 @@ use og_core::res_dat::{diff_res_dat, NapResDat};
 use og_core::sophon::{
     decode_sophon_manifest, verify_sophon_files_parallel, SophonVerifyItem,
 };
-use og_core::games::zzz::vfx::scan_vfx_index_jsonl;
-use og_core::textmap::parse_zzz_flatbuffer_textmap;
+use og_core::textmap::{
+    build_textmap_catalog_names, export_subtitles_from_entries, is_english_textmap_sample,
+    parse_zzz_flatbuffer_textmap, to_python_json_pretty_ascii,
+};
 use og_core::texture::{
     crop_sprite_rgba, decode_texture_rgba_in_cab, texture_format_name, write_png_rgba, UnitySprite,
     UnityTexture2D,
@@ -53,7 +71,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn print_help() {
     println!(
         "\
-opengacha-rs {VERSION} (Phase 10 — multi-game UnityFS + mhy0/mhy1 + HSR ENCR + native indexer + ACL v1/v2 + WEM->WAV + GLB/anim/MD5/VFX)
+opengacha-rs {VERSION} (Phases 1–20 + og-ffi — multi-game UnityFS + mhy0/mhy1 + HSR ENCR + native OZ v5/HSR indexers + TextMap/subtitles + Wwise suite + VFX/diff + GLB/OBJ/anim/MD5 + materials/fs/zip/catalog/app-utils)
 
 USAGE:
     opengacha-rs [--game <auto|zzz|genshin|hsr|hi3|unity>] <COMMAND> [OPTIONS]
@@ -82,6 +100,31 @@ COMMANDS:
         Compare two ZZZ `Res.dat` manifests natively.
     scan-vfx <oz_index_records.jsonl> [--json]
         Fast streaming scan for ZZZ `Eff_*` prefabs and `AnimatorEventPattern_*_Effect`.
+    merge-glb [<chunk.glb>...] [--list <chunks.txt>] --out <merged.glb> [--json]
+        Merge multiple GLB chunks with image/sampler/texture dedup and co-planar mesh culling.
+    parse-vfx [--evpat <file_or_dir>]... [--raw-dir <dir>]
+        Parse OdinSerializer AnimatorEventPattern `.dat` files and/or raw VFX prefab directories (JSON stdout).
+    cab-map retarget <ZZZ.bin> --base <new_base_win>
+    cab-map write --entries-tsv <tsv> --base <base_win> --out <ZZZ.bin>
+        Stream-retarget or atomically write AnimeStudio CABMap (`Maps/ZZZ.bin`).
+    merge-oz-jsonl --old <old.jsonl> --unchanged-file <rels.txt> [--shard <s.jsonl>]... --out <out.jsonl> [--json]
+        Merge unchanged OZ index JSONL rows with new shard outputs atomically.
+    build-zzz-index <in.jsonl>... --out-dir <dir> [--prio-json <p.json>] [--order-json <o.json>] [--cab-out <ZZZ.bin> --cab-base <base_win>] [--meta-json <m.json>] [--json]
+        Build all 8 ZZZ OZ v5 index JSON files + optional `Maps/ZZZ.bin` natively.
+    rebuild-zzz-media <zzz_assets_map.json> --out-dir <dir> [--prio-json <p.json>] [--meta-json <m.json>] [--json]
+        Stream `zzz_assets_map.json` to rebuild `oz_media_index.json` & `shaders_index_auto.json`.
+    audio-index <root> [--map <ozam>] --mode voices|tracks|groups [--json]
+        Parallel Wwise `.pck` / `.bnk` voice, music/SFX, soundbank, and group indexer.
+    audio-extract-entries --jobs <jobs.json> --out <dir> [--map <ozam>] [--extract-bnk] [--wav] [--json]
+        Extract selected `.pck` audio entries in parallel (with optional BNK unpack & WAV decode).
+    bnk-info <file.bnk> [--json]
+        Parse Wwise SoundBank headers (`BKHD` / `DIDX` / `DATA`).
+    build-vfx-bundle --spec <spec.json>
+        Build one or more `vfx_bundle.json` outputs in parallel with native Material/PNG/OBJ parsing.
+    diff-catalog --spec <spec.json>
+        Diff `Res.dat` and/or map changed `.blk`s and hashes onto OZ catalog JSONs.
+    decode-obj <in.obj> (--stdout | --out <out.ogobj>) [--mode scene|vfx]
+        Stream-decode Wavefront `.obj` geometry into compact binary `OGOBJ01`.
     export <blk_or_dir>... --out <dir> [OPTIONS]
         Drop-in pure-Rust AnimeStudio.CLI replacement (no Wine / .NET).
         Options: --blk-list <file> --types <csv> --mode convert|raw|json --filter <substr>
@@ -104,7 +147,7 @@ COMMANDS:
         Resolve one or more 16-hex EXT hashes or 32-bit WEM IDs.
     audio-map build --out <ozam> [--root <game_root>] [--voicedata <file_or_dir>...]
         Build an .ozam map directly from a game install (--root) or extracted VoiceData files.
-    res-dat <file.dat> [--resolve-path <u64>]... [--resolve-bundle <u64>]... [--no-deps]
+    res-dat <file.dat> [--extract-out <out.dat>] [--resolve-path <u64>]... [--resolve-bundle <u64>]... [--resolve-file <req.json>] [--hops <N>] [--no-deps] [--json]
         Parse ZZZ Res.dat (v3.3 44B / v3.4+ 36B) and resolve .blk dependency closures.
     textmap <file.bin_or_blk> [--search <query>] [--limit <N>] [--out <file.json|.srt>]
         Decode a ZZZ FlatBuffer localization TextMap TextAsset (raw binary or inside a .blk).
@@ -235,6 +278,7 @@ fn cmd_pck_list(args: &[String]) -> Result<()> {
     let mut file: Option<PathBuf> = None;
     let mut map_path: Option<PathBuf> = None;
     let mut limit: usize = 25;
+    let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -244,6 +288,7 @@ fn cmd_pck_list(args: &[String]) -> Result<()> {
                     .parse::<usize>()
                     .map_err(|e| OzError::InvalidFormat(format!("Invalid --limit: {e}")))?;
             }
+            "--json" => as_json = true,
             s if s.starts_with('-') => {
                 return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
             }
@@ -269,6 +314,36 @@ fn cmd_pck_list(args: &[String]) -> Result<()> {
     let t0 = Instant::now();
     let ak = parse_akpk(&pck_path)?;
     let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if as_json {
+        let entries: Vec<_> = ak
+            .entries
+            .iter()
+            .map(|e| {
+                json!({
+                    "type": e.kind.as_type_str(),
+                    "name": e.name,
+                    "id": e.id.to_string(),
+                    "offset": e.offset,
+                    "size": e.size,
+                    "lang_id": e.lang_id,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "header_size": ak.header_size,
+                "version": ak.version,
+                "lang_map_size": ak.lang_map_size,
+                "bnk_table_size": ak.bnk_table_size,
+                "wem_table_size": ak.wem_table_size,
+                "ext_table_size": ak.ext_table_size,
+                "entries": entries,
+            }))?
+        );
+        return Ok(());
+    }
 
     let mut n_bnk = 0usize;
     let mut n_wem = 0usize;
@@ -360,11 +435,23 @@ fn cmd_pck_extract(args: &[String]) -> Result<()> {
     let mut ext_only = false;
     let mut decode_wav = false;
     let mut extract_bnk = false;
+    let mut layout = String::new();
+    let mut limit: usize = 0;
+    let mut multi_pck = false;
+    let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--out" => out_dir = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
             "--map" => map_path = Some(PathBuf::from(require_arg(args, &mut i, "--map")?)),
+            "--layout" => layout = require_arg(args, &mut i, "--layout")?.to_ascii_lowercase(),
+            "--limit" => {
+                limit = require_arg(args, &mut i, "--limit")?
+                    .parse::<usize>()
+                    .map_err(|e| OzError::InvalidFormat(format!("Invalid --limit: {e}")))?;
+            }
+            "--multi-pck" => multi_pck = true,
+            "--json" => as_json = true,
             "--ext-only" => ext_only = true,
             "--wav" => decode_wav = true,
             "--extract-bnk" => extract_bnk = true,
@@ -384,13 +471,44 @@ fn cmd_pck_extract(args: &[String]) -> Result<()> {
     }
 
     let pck_path =
-        file.ok_or_else(|| OzError::InvalidFormat("pck-extract requires <file.pck>".into()))?;
+        file.ok_or_else(|| OzError::InvalidFormat("pck-extract requires <file.pck|.bnk>".into()))?;
     let out =
         out_dir.ok_or_else(|| OzError::InvalidFormat("pck-extract requires --out <dir>".into()))?;
     let amap: Option<AudioMap> = match &map_path {
         Some(mp) => Some(load_ozam(mp)?),
         None => None,
     };
+
+    if layout == "openzenless" || layout == "opengacha" {
+        let t0 = Instant::now();
+        let st = extract_pck_openzenless(
+            &pck_path,
+            &out,
+            amap.as_ref(),
+            &PckExtractOptions {
+                limit,
+                multi_pck,
+                extract_bnk,
+                decode_wav,
+            },
+        )?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "stats": st,
+                    "elapsed_ms": elapsed_ms,
+                }))?
+            );
+        } else {
+            println!(
+                "Extracted {} entries (+{} .bnk WEMs, mapped={}, wav_decoded={}, wav_failed={}) in {elapsed_ms:.1} ms",
+                st.entries_extracted, st.bnk_wems, st.mapped, st.wav_decoded, st.wav_failed
+            );
+        }
+        return Ok(());
+    }
 
     let t0 = Instant::now();
     let stats = extract_pck_entries(&pck_path, &out, amap.as_ref(), ext_only)?;
@@ -805,17 +923,125 @@ fn cmd_audio_map(args: &[String]) -> Result<()> {
     }
 }
 
+fn parse_json_u64_id(v: &serde_json::Value) -> Option<u64> {
+    match v {
+        serde_json::Value::Number(n) => n.as_u64().or_else(|| n.as_i64().map(|x| x as u64)),
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                t.parse::<u64>()
+                    .ok()
+                    .or_else(|| t.parse::<i64>().ok().map(|x| x as u64))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn collect_json_u64_ids(arr: Option<&serde_json::Value>) -> Vec<u64> {
+    let mut out = Vec::new();
+    if let Some(serde_json::Value::Array(items)) = arr {
+        for item in items {
+            if let Some(id) = parse_json_u64_id(item) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+fn map_index_bhashes_to_names(
+    res: &NapResDat,
+    idx_jsonl: &Path,
+    target_bhashes: &HashSet<u64>,
+) -> Result<BTreeMap<String, Vec<String>>> {
+    use std::collections::BTreeSet;
+    use std::io::BufRead;
+
+    let mut mapped: HashMap<u64, BTreeSet<String>> = HashMap::new();
+    if target_bhashes.is_empty() || !idx_jsonl.is_file() {
+        return Ok(BTreeMap::new());
+    }
+    let f = File::open(idx_jsonl)?;
+    let reader = BufReader::with_capacity(1 << 20, f);
+    for line_res in reader.lines() {
+        let line = line_res?;
+        if !(line.contains("\"Texture2D\"")
+            || line.contains("\"Mesh\"")
+            || line.contains("\"AnimationClip\"")
+            || line.contains("\"Material\""))
+        {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let ty = v.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+        if !matches!(ty, "Texture2D" | "Mesh" | "AnimationClip" | "Material") {
+            continue;
+        }
+        let nm = v
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if nm.is_empty() {
+            continue;
+        }
+        let Some(key_u64) = v.get("key").and_then(parse_json_u64_id) else {
+            continue;
+        };
+        let matched = if target_bhashes.contains(&key_u64) {
+            Some(key_u64)
+        } else if let Some(&bi) = res.ph_to_bundle.get(&key_u64) {
+            let bidx = bi as usize;
+            if bidx < res.n_bundles {
+                let bh = res.bundles[bidx].bundle_hash_name;
+                if target_bhashes.contains(&bh) {
+                    Some(bh)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(bh) = matched {
+            mapped.entry(bh).or_default().insert(nm);
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (bh, set) in mapped {
+        out.insert(bh.to_string(), set.into_iter().collect());
+    }
+    Ok(out)
+}
+
 fn cmd_res_dat(args: &[String]) -> Result<()> {
     let mut file: Option<PathBuf> = None;
     let mut extract_out: Option<PathBuf> = None;
+    let mut resolve_file: Option<PathBuf> = None;
     let mut resolve_paths: Vec<u64> = Vec::new();
     let mut resolve_bundles: Vec<u64> = Vec::new();
     let mut include_deps = true;
+    let mut max_hops: Option<usize> = None;
+    let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--extract-out" => {
                 extract_out = Some(PathBuf::from(require_arg(args, &mut i, "--extract-out")?))
+            }
+            "--resolve-file" => {
+                resolve_file = Some(PathBuf::from(require_arg(args, &mut i, "--resolve-file")?))
             }
             "--resolve-path" => {
                 resolve_paths.push(parse_u64_id(require_arg(args, &mut i, "--resolve-path")?)?)
@@ -825,7 +1051,15 @@ fn cmd_res_dat(args: &[String]) -> Result<()> {
                 &mut i,
                 "--resolve-bundle",
             )?)?),
+            "--hops" => {
+                max_hops = Some(
+                    require_arg(args, &mut i, "--hops")?
+                        .parse::<usize>()
+                        .map_err(|e| OzError::InvalidFormat(format!("Invalid --hops: {e}")))?,
+                );
+            }
             "--no-deps" => include_deps = false,
+            "--json" => as_json = true,
             s if s.starts_with('-') => {
                 return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
             }
@@ -913,6 +1147,121 @@ fn cmd_res_dat(args: &[String]) -> Result<()> {
         og_core::atomic_replace_file(&tmp_dest, &dest)?;
     }
     let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if let Some(req_path) = resolve_file {
+        let req_raw = fs::read_to_string(&req_path)?;
+        let req: serde_json::Value = serde_json::from_str(&req_raw)?;
+        let default_deps = req
+            .get("include_deps")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(include_deps);
+        let default_hops = match req.get("hops") {
+            Some(serde_json::Value::Number(n)) => n.as_u64().map(|v| v as usize),
+            Some(serde_json::Value::Null) => None,
+            _ => max_hops,
+        };
+        let map_idx = req
+            .get("map_index_jsonl")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let t1 = Instant::now();
+        if let Some(queries) = req.get("queries").and_then(serde_json::Value::as_array) {
+            let mut results = serde_json::Map::new();
+            let mut all_bhs: HashSet<u64> = HashSet::new();
+            for q in queries {
+                let qid = q
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let phs = collect_json_u64_ids(q.get("path_hashes"));
+                let bhs = collect_json_u64_ids(q.get("bundle_hashes"));
+                let deps = q
+                    .get("include_deps")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(default_deps);
+                let hops = match q.get("hops") {
+                    Some(serde_json::Value::Number(n)) => n.as_u64().map(|v| v as usize),
+                    Some(serde_json::Value::Null) => None,
+                    _ => default_hops,
+                };
+                let (blks, bhashes) = res.resolve_blks_and_bundles(&phs, &bhs, deps, hops);
+                for &bh in &bhashes {
+                    all_bhs.insert(bh);
+                }
+                let bh_strs: Vec<String> = bhashes.into_iter().map(|h| h.to_string()).collect();
+                results.insert(
+                    qid,
+                    json!({ "blks": blks, "bundle_hashes": bh_strs }),
+                );
+            }
+            let bh_to_names = if let Some(idxp) = map_idx {
+                map_index_bhashes_to_names(&res, &idxp, &all_bhs)?
+            } else {
+                BTreeMap::new()
+            };
+            let res_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "stats": res.stats(),
+                    "parse_ms": parse_ms,
+                    "resolve_ms": res_ms,
+                    "results": results,
+                    "bh_to_names": bh_to_names,
+                }))?
+            );
+            return Ok(());
+        } else {
+            let phs = collect_json_u64_ids(req.get("path_hashes"));
+            let bhs = collect_json_u64_ids(req.get("bundle_hashes"));
+            let (blks, bhashes) = res.resolve_blks_and_bundles(&phs, &bhs, default_deps, default_hops);
+            let bh_set: HashSet<u64> = bhashes.iter().copied().collect();
+            let bh_to_names = if let Some(idxp) = map_idx {
+                map_index_bhashes_to_names(&res, &idxp, &bh_set)?
+            } else {
+                BTreeMap::new()
+            };
+            let bh_strs: Vec<String> = bhashes.into_iter().map(|h| h.to_string()).collect();
+            let res_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "stats": res.stats(),
+                    "parse_ms": parse_ms,
+                    "resolve_ms": res_ms,
+                    "blks": blks,
+                    "bundle_hashes": bh_strs,
+                    "bh_to_names": bh_to_names,
+                }))?
+            );
+            return Ok(());
+        }
+    }
+
+    if as_json {
+        let t1 = Instant::now();
+        let (blks, bhashes) = if !resolve_paths.is_empty() || !resolve_bundles.is_empty() {
+            res.resolve_blks_and_bundles(&resolve_paths, &resolve_bundles, include_deps, max_hops)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let bh_strs: Vec<String> = bhashes.into_iter().map(|h| h.to_string()).collect();
+        let res_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "stats": res.stats(),
+                "parse_ms": parse_ms,
+                "resolve_ms": res_ms,
+                "blks": blks,
+                "bundle_hashes": bh_strs,
+            }))?
+        );
+        return Ok(());
+    }
+
     println!(
         "Res.dat {}: stride={} assets={} bundles={} blocks={} children={} bytes={} (parsed in {parse_ms:.2} ms)",
         path.display(),
@@ -926,7 +1275,8 @@ fn cmd_res_dat(args: &[String]) -> Result<()> {
 
     if !resolve_paths.is_empty() || !resolve_bundles.is_empty() {
         let t1 = Instant::now();
-        let blks = res.resolve_blks(&resolve_paths, &resolve_bundles, include_deps);
+        let (blks, _) =
+            res.resolve_blks_and_bundles(&resolve_paths, &resolve_bundles, include_deps, max_hops);
         let res_ms = t1.elapsed().as_secs_f64() * 1000.0;
         println!(
             "Resolved {} .blk file(s) (include_deps={include_deps}) in {res_ms:.3} ms:",
@@ -944,6 +1294,11 @@ fn cmd_textmap(args: &[String], profile: GameProfile) -> Result<()> {
     let mut search: Option<String> = None;
     let mut limit: usize = 25;
     let mut out_path: Option<PathBuf> = None;
+    let mut detect_english = false;
+    let mut catalog_names_out: Option<PathBuf> = None;
+    let mut blk_rel = String::new();
+    let mut export_subtitles_dir: Option<PathBuf> = None;
+    let mut json_kv_out: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -956,6 +1311,15 @@ fn cmd_textmap(args: &[String], profile: GameProfile) -> Result<()> {
                     .map_err(|e| OzError::InvalidFormat(format!("Invalid --limit: {e}")))?;
             }
             "--out" => out_path = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            "--detect-english" => detect_english = true,
+            "--catalog-names" => {
+                catalog_names_out = Some(PathBuf::from(require_arg(args, &mut i, "--catalog-names")?))
+            }
+            "--blk-rel" => blk_rel = require_arg(args, &mut i, "--blk-rel")?.to_string(),
+            "--export-subtitles" => {
+                export_subtitles_dir = Some(PathBuf::from(require_arg(args, &mut i, "--export-subtitles")?))
+            }
+            "--json-kv" => json_kv_out = Some(PathBuf::from(require_arg(args, &mut i, "--json-kv")?)),
             s if s.starts_with('-') => {
                 return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
             }
@@ -974,6 +1338,7 @@ fn cmd_textmap(args: &[String], profile: GameProfile) -> Result<()> {
     let path = file.ok_or_else(|| OzError::InvalidFormat("textmap requires <file.bin_or_blk>".into()))?;
     let raw = fs::read(&path)?;
     let t0 = Instant::now();
+    let parse_lim = if detect_english { 5 } else { 0 };
     let entries = if path
         .extension()
         .and_then(|e| e.to_str())
@@ -989,7 +1354,15 @@ fn cmd_textmap(args: &[String], profile: GameProfile) -> Result<()> {
                     continue;
                 };
                 for ta in sf.extract_text_assets(&f.data) {
-                    let cand = parse_zzz_flatbuffer_textmap(&ta.data, 0);
+                    if detect_english && ta.data.len() < 5_000_000 {
+                        continue;
+                    }
+                    if (catalog_names_out.is_some() || export_subtitles_dir.is_some() || json_kv_out.is_some())
+                        && ta.data.len() < 1_000_000
+                    {
+                        continue;
+                    }
+                    let cand = parse_zzz_flatbuffer_textmap(&ta.data, parse_lim);
                     if cand.len() > best.len() {
                         best = cand;
                     }
@@ -998,9 +1371,97 @@ fn cmd_textmap(args: &[String], profile: GameProfile) -> Result<()> {
         }
         best
     } else {
-        parse_zzz_flatbuffer_textmap(&raw, 0)
+        parse_zzz_flatbuffer_textmap(&raw, parse_lim)
     };
     let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if detect_english {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "is_english": is_english_textmap_sample(&entries),
+                "sample_count": entries.len(),
+                "elapsed_ms": dt_ms,
+            }))?
+        );
+        return Ok(());
+    }
+
+    if let Some(cat_out) = catalog_names_out {
+        if entries.is_empty() {
+            return Err(OzError::InvalidFormat("No TextMap entries decoded".into()));
+        }
+        let doc = build_textmap_catalog_names(&entries, &blk_rel);
+        if let Some(par) = cat_out.parent() {
+            if !par.as_os_str().is_empty() {
+                fs::create_dir_all(par)?;
+            }
+        }
+        let tmp = cat_out.with_file_name(format!(
+            "{}.tmp",
+            cat_out.file_name().and_then(|s| s.to_str()).unwrap_or("oz_textmap_names.json")
+        ));
+        fs::write(&tmp, to_python_json_pretty_ascii(&doc))?;
+        og_core::atomic_replace_file(&tmp, &cat_out)?;
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "out": cat_out.display().to_string(),
+                "total_text_entries": doc["total_text_entries"],
+                "cutscene_subtitle_count": doc["cutscene_subtitle_count"],
+                "wengines": doc["wengines"].as_object().map_or(0, |m| m.len()),
+                "avatars": doc["avatars"].as_object().map_or(0, |m| m.len()),
+                "elapsed_ms": dt_ms,
+            }))?
+        );
+        return Ok(());
+    }
+
+    if let Some(sub_dir) = export_subtitles_dir {
+        if entries.is_empty() {
+            return Err(OzError::InvalidFormat("No TextMap entries decoded".into()));
+        }
+        let (cs_total, dlg_total) = export_subtitles_from_entries(&entries, &sub_dir)?;
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "cutscene_lines": cs_total,
+                "dialogue_lines": dlg_total,
+                "elapsed_ms": dt_ms,
+            }))?
+        );
+        return Ok(());
+    }
+
+    if let Some(kv_out) = json_kv_out {
+        if entries.is_empty() {
+            return Err(OzError::InvalidFormat("No TextMap entries decoded".into()));
+        }
+        let mut sorted_kv: BTreeMap<&str, &str> = BTreeMap::new();
+        for (k, v) in &entries {
+            sorted_kv.insert(k.as_str(), v.as_str());
+        }
+        if let Some(par) = kv_out.parent() {
+            if !par.as_os_str().is_empty() {
+                fs::create_dir_all(par)?;
+            }
+        }
+        let tmp = kv_out.with_file_name(format!(
+            "{}.tmp",
+            kv_out.file_name().and_then(|s| s.to_str()).unwrap_or("textmap_en.json")
+        ));
+        fs::write(&tmp, serde_json::to_vec_pretty(&sorted_kv)?)?;
+        og_core::atomic_replace_file(&tmp, &kv_out)?;
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "out": kv_out.display().to_string(),
+                "count": sorted_kv.len(),
+                "elapsed_ms": dt_ms,
+            }))?
+        );
+        return Ok(());
+    }
 
     let mut map: HashMap<&str, &str> = HashMap::with_capacity(entries.len());
     for (k, v) in &entries {
@@ -2198,6 +2659,621 @@ fn cmd_extract_lights(args: &[String], profile: GameProfile) -> Result<()> {
     Ok(())
 }
 
+fn cmd_merge_glb(args: &[String]) -> Result<()> {
+    let mut chunks: Vec<PathBuf> = Vec::new();
+    let mut list_file: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--list" => list_file = Some(PathBuf::from(require_arg(args, &mut i, "--list")?)),
+            "--out" => out_path = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            "--json" => as_json = true,
+            s if s.starts_with('-') => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+            pos => chunks.push(PathBuf::from(pos)),
+        }
+        i += 1;
+    }
+    if let Some(lp) = list_file {
+        let text = fs::read_to_string(&lp)?;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                chunks.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    let out = out_path.ok_or_else(|| OzError::InvalidFormat("merge-glb requires --out <merged.glb>".into()))?;
+    let t0 = Instant::now();
+    let stats = merge_glb_files(&chunks, &out)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "out": out.display().to_string(),
+                "elapsed_ms": elapsed_ms,
+                "stats": stats,
+            }))?
+        );
+    } else {
+        println!(
+            "Merged {} GLB chunk(s) -> {} ({} unique images, {} nodes, {} culled) in {elapsed_ms:.1} ms",
+            stats.chunks,
+            out.display(),
+            stats.images,
+            stats.nodes,
+            stats.culled_mesh_nodes
+        );
+    }
+    Ok(())
+}
+
+fn collect_dat_paths_recursive(target: &Path, out: &mut Vec<PathBuf>) {
+    if target.is_file() {
+        if target
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dat"))
+        {
+            out.push(target.to_path_buf());
+        }
+        return;
+    }
+    let Ok(rd) = fs::read_dir(target) else { return };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            collect_dat_paths_recursive(&p, out);
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dat"))
+        {
+            out.push(p);
+        }
+    }
+}
+
+fn cmd_parse_vfx(args: &[String]) -> Result<()> {
+    let mut evpat_targets: Vec<PathBuf> = Vec::new();
+    let mut raw_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--evpat" => evpat_targets.push(PathBuf::from(require_arg(args, &mut i, "--evpat")?)),
+            "--raw-dir" => raw_dir = Some(PathBuf::from(require_arg(args, &mut i, "--raw-dir")?)),
+            s => {
+                return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+            }
+        }
+        i += 1;
+    }
+    if evpat_targets.is_empty() && raw_dir.is_none() {
+        return Err(OzError::InvalidFormat(
+            "parse-vfx requires --evpat <file_or_dir> and/or --raw-dir <dir>".into(),
+        ));
+    }
+
+    let mut evpat_files = Vec::new();
+    for t in &evpat_targets {
+        collect_dat_paths_recursive(t, &mut evpat_files);
+    }
+    let mut merged_events: BTreeMap<String, Vec<og_core::games::zzz::vfx::EffectTrigger>> =
+        BTreeMap::new();
+    if !evpat_files.is_empty() {
+        let parsed_all: Vec<_> = evpat_files
+            .par_iter()
+            .filter_map(|p| fs::read(p).ok().map(|b| parse_animator_event_pattern_raw(&b)))
+            .collect();
+        for map in parsed_all {
+            for (st, trigs) in map {
+                merged_events.entry(st).or_default().extend(trigs);
+            }
+        }
+    }
+
+    let raw_parsed = raw_dir.as_deref().map(parse_vfx_raw_dir);
+    println!(
+        "{}",
+        serde_json::to_string(&json!({
+            "events": merged_events,
+            "raw": raw_parsed,
+        }))?
+    );
+    Ok(())
+}
+
+fn cmd_cab_map(args: &[String]) -> Result<()> {
+    let sub = args
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| OzError::InvalidFormat("cab-map requires subcommand: retarget | write".into()))?;
+    let rest = &args[1..];
+    match sub {
+        "retarget" => {
+            let mut bin_path: Option<PathBuf> = None;
+            let mut base_win: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--base" => base_win = Some(require_arg(rest, &mut i, "--base")?.to_string()),
+                    s if s.starts_with('-') => {
+                        return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+                    }
+                    pos => {
+                        if bin_path.is_some() {
+                            return Err(OzError::InvalidFormat(format!("Unexpected argument: {pos}")));
+                        }
+                        bin_path = Some(PathBuf::from(pos));
+                    }
+                }
+                i += 1;
+            }
+            let bp = bin_path.ok_or_else(|| OzError::InvalidFormat("cab-map retarget requires <ZZZ.bin>".into()))?;
+            let base = base_win.ok_or_else(|| OzError::InvalidFormat("cab-map retarget requires --base <new_base_win>".into()))?;
+            let t0 = Instant::now();
+            let changed = retarget_cab_map_base(&bp, &base)?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "changed": changed,
+                    "elapsed_ms": elapsed_ms,
+                }))?
+            );
+            Ok(())
+        }
+        "write" => {
+            let mut tsv_path: Option<PathBuf> = None;
+            let mut base_win: Option<String> = None;
+            let mut out_bin: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--entries-tsv" => {
+                        tsv_path = Some(PathBuf::from(require_arg(rest, &mut i, "--entries-tsv")?))
+                    }
+                    "--base" => base_win = Some(require_arg(rest, &mut i, "--base")?.to_string()),
+                    "--out" => out_bin = Some(PathBuf::from(require_arg(rest, &mut i, "--out")?)),
+                    s => {
+                        return Err(OzError::InvalidFormat(format!("Unknown option: {s}")));
+                    }
+                }
+                i += 1;
+            }
+            let tp = tsv_path.ok_or_else(|| OzError::InvalidFormat("cab-map write requires --entries-tsv <tsv>".into()))?;
+            let base = base_win.ok_or_else(|| OzError::InvalidFormat("cab-map write requires --base <base_win>".into()))?;
+            let ob = out_bin.ok_or_else(|| OzError::InvalidFormat("cab-map write requires --out <ZZZ.bin>".into()))?;
+            let t0 = Instant::now();
+            let count = write_cab_map_from_tsv(&tp, &base, &ob)?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "count": count,
+                    "elapsed_ms": elapsed_ms,
+                }))?
+            );
+            Ok(())
+        }
+        other => Err(OzError::InvalidFormat(format!(
+            "Unknown cab-map subcommand: {other}"
+        ))),
+    }
+}
+
+fn load_prio_json_map(path: Option<&Path>) -> Result<HashMap<String, (i64, f64)>> {
+    let Some(p) = path else { return Ok(HashMap::new()) };
+    let val: serde_json::Value = serde_json::from_slice(&fs::read(p)?)?;
+    let mut out = HashMap::new();
+    if let Some(obj) = val.as_object() {
+        for (k, v) in obj {
+            if let Some(arr) = v.as_array() {
+                if arr.len() >= 2 {
+                    let a = arr[0].as_i64().unwrap_or(999_999);
+                    let b = arr[1].as_f64().unwrap_or(0.0);
+                    out.insert(k.clone(), (a, b));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn load_order_json_map(path: Option<&Path>) -> Result<HashMap<String, i64>> {
+    let Some(p) = path else { return Ok(HashMap::new()) };
+    let val: serde_json::Value = serde_json::from_slice(&fs::read(p)?)?;
+    let mut out = HashMap::new();
+    if let Some(obj) = val.as_object() {
+        for (k, v) in obj {
+            if let Some(i) = v.as_i64() {
+                out.insert(k.clone(), i);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn load_oz_meta_json(path: Option<&Path>) -> Result<(Vec<String>, Vec<String>, Option<TextMapMeta>)> {
+    let Some(p) = path else { return Ok((Vec::new(), Vec::new(), None)) };
+    let val: serde_json::Value = serde_json::from_slice(&fs::read(p)?)?;
+    let sub_blocks = val
+        .get("sub_sec_blocks")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| a.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let sub_samples = val
+        .get("sub_sec_samples")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| a.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let tm_meta = val
+        .get("textmap_meta")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value::<TextMapMeta>(v.clone()).ok());
+    Ok((sub_blocks, sub_samples, tm_meta))
+}
+
+fn cmd_merge_oz_jsonl(args: &[String]) -> Result<()> {
+    let mut old_p: Option<PathBuf> = None;
+    let mut unchanged_p: Option<PathBuf> = None;
+    let mut shards: Vec<PathBuf> = Vec::new();
+    let mut out_p: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--old" => old_p = Some(PathBuf::from(require_arg(args, &mut i, "--old")?)),
+            "--unchanged-file" => unchanged_p = Some(PathBuf::from(require_arg(args, &mut i, "--unchanged-file")?)),
+            "--shard" => shards.push(PathBuf::from(require_arg(args, &mut i, "--shard")?)),
+            "--out" => out_p = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            "--json" => as_json = true,
+            s => return Err(OzError::InvalidFormat(format!("Unknown option: {s}"))),
+        }
+        i += 1;
+    }
+    let out = out_p.ok_or_else(|| OzError::InvalidFormat("merge-oz-jsonl requires --out".into()))?;
+    let old = old_p.unwrap_or_default();
+    let mut unchanged: HashSet<String> = HashSet::new();
+    if let Some(up) = unchanged_p {
+        if up.is_file() {
+            for ln in fs::read_to_string(&up)?.lines() {
+                let t = ln.trim();
+                if !t.is_empty() {
+                    unchanged.insert(t.to_string());
+                }
+            }
+        }
+    }
+    let t0 = Instant::now();
+    let st = merge_incremental_oz_jsonl(&old, &shards, &unchanged, &out)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if as_json {
+        println!("{}", serde_json::to_string(&json!({"stats": st, "elapsed_ms": elapsed_ms}))?);
+    } else {
+        println!("Merged OZ JSONL: kept={} new={} in {elapsed_ms:.1} ms", st.kept_old, st.appended_new);
+    }
+    Ok(())
+}
+
+fn cmd_build_zzz_index(args: &[String]) -> Result<()> {
+    let mut jsonls: Vec<PathBuf> = Vec::new();
+    let mut out_dir: Option<PathBuf> = None;
+    let mut prio_p: Option<PathBuf> = None;
+    let mut order_p: Option<PathBuf> = None;
+    let mut meta_p: Option<PathBuf> = None;
+    let mut game_root: Option<PathBuf> = None;
+    let mut cab_out: Option<PathBuf> = None;
+    let mut cab_base: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out-dir" => out_dir = Some(PathBuf::from(require_arg(args, &mut i, "--out-dir")?)),
+            "--prio-json" => prio_p = Some(PathBuf::from(require_arg(args, &mut i, "--prio-json")?)),
+            "--order-json" => order_p = Some(PathBuf::from(require_arg(args, &mut i, "--order-json")?)),
+            "--meta-json" => meta_p = Some(PathBuf::from(require_arg(args, &mut i, "--meta-json")?)),
+            "--game-root" => game_root = Some(PathBuf::from(require_arg(args, &mut i, "--game-root")?)),
+            "--cab-out" => cab_out = Some(PathBuf::from(require_arg(args, &mut i, "--cab-out")?)),
+            "--cab-base" => cab_base = Some(require_arg(args, &mut i, "--cab-base")?.to_string()),
+            "--json" => as_json = true,
+            s if s.starts_with('-') => return Err(OzError::InvalidFormat(format!("Unknown option: {s}"))),
+            pos => jsonls.push(PathBuf::from(pos)),
+        }
+        i += 1;
+    }
+    let od = out_dir.ok_or_else(|| OzError::InvalidFormat("build-zzz-index requires --out-dir".into()))?;
+    if jsonls.is_empty() {
+        return Err(OzError::InvalidFormat("build-zzz-index requires at least one JSONL path".into()));
+    }
+    let prio_map = load_prio_json_map(prio_p.as_deref())?;
+    let order_map = load_order_json_map(order_p.as_deref())?;
+    let (sub_sec_blocks, sub_sec_samples, textmap_meta) = load_oz_meta_json(meta_p.as_deref())?;
+    let t0 = Instant::now();
+    let sum = build_oz_indexes_from_jsonl(&OzIndexBuildOptions {
+        jsonl_paths: jsonls,
+        out_dir: od,
+        prio_map,
+        order_map,
+        game_root,
+        cab_out,
+        cab_base_win: cab_base,
+        sub_sec_blocks,
+        sub_sec_samples,
+        textmap_meta,
+    })?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if as_json {
+        println!("{}", serde_json::to_string(&json!({"summary": sum, "elapsed_ms": elapsed_ms}))?);
+    } else {
+        println!(
+            "Built OZ v5 indexes: chars={} maps={} spine={} fonts={} shaders={} cabs={} in {elapsed_ms:.1} ms",
+            sum.characters, sum.maps, sum.spine, sum.fonts, sum.shaders, sum.cabs
+        );
+    }
+    Ok(())
+}
+
+fn cmd_rebuild_zzz_media(args: &[String]) -> Result<()> {
+    let mut am_path: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut prio_p: Option<PathBuf> = None;
+    let mut meta_p: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out-dir" => out_dir = Some(PathBuf::from(require_arg(args, &mut i, "--out-dir")?)),
+            "--prio-json" => prio_p = Some(PathBuf::from(require_arg(args, &mut i, "--prio-json")?)),
+            "--meta-json" => meta_p = Some(PathBuf::from(require_arg(args, &mut i, "--meta-json")?)),
+            "--json" => as_json = true,
+            s if s.starts_with('-') => return Err(OzError::InvalidFormat(format!("Unknown option: {s}"))),
+            pos => {
+                if am_path.is_some() {
+                    return Err(OzError::InvalidFormat(format!("Unexpected argument: {pos}")));
+                }
+                am_path = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+    let am = am_path.ok_or_else(|| OzError::InvalidFormat("rebuild-zzz-media requires <zzz_assets_map.json>".into()))?;
+    let od = out_dir.ok_or_else(|| OzError::InvalidFormat("rebuild-zzz-media requires --out-dir".into()))?;
+    let prio_map = load_prio_json_map(prio_p.as_deref())?;
+    let (sub_blocks, sub_samples, tm_meta) = load_oz_meta_json(meta_p.as_deref())?;
+    let t0 = Instant::now();
+    let sum = rebuild_media_index_from_asset_map(&am, &od, &prio_map, &sub_blocks, &sub_samples, tm_meta.as_ref())?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if as_json {
+        println!("{}", serde_json::to_string(&json!({"summary": sum, "elapsed_ms": elapsed_ms}))?);
+    } else {
+        println!("Rebuilt ZZZ media index: spine={} shaders={} in {elapsed_ms:.1} ms", sum.spine, sum.shaders);
+    }
+    Ok(())
+}
+
+fn cmd_bnk_info(args: &[String]) -> Result<()> {
+    let mut file: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            s if s.starts_with('-') => return Err(OzError::InvalidFormat(format!("Unknown option: {s}"))),
+            pos => {
+                if file.is_some() {
+                    return Err(OzError::InvalidFormat(format!("Unexpected argument: {pos}")));
+                }
+                file = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+    let bp = file.ok_or_else(|| OzError::InvalidFormat("bnk-info requires <file.bnk>".into()))?;
+    let raw = fs::read(&bp)?;
+    let parsed = parse_bnk(&raw)?;
+    if as_json {
+        let entries: Vec<_> = parsed
+            .entries
+            .iter()
+            .map(|e| {
+                json!({
+                    "type": "Wwise BNK WEM",
+                    "name": e.name,
+                    "id": e.id.to_string(),
+                    "offset": e.offset,
+                    "size": e.size,
+                    "lang_id": 0,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "version": parsed.version,
+                "bank_id": parsed.bank_id,
+                "chunks": parsed.chunks,
+                "entries": entries,
+            }))?
+        );
+    } else {
+        println!(
+            "BNK {}: version={} bank_id={} chunks={:?} wems={}",
+            bp.display(), parsed.version, parsed.bank_id, parsed.chunks, parsed.entries.len()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_audio_index(args: &[String]) -> Result<()> {
+    let mut root: Option<PathBuf> = None;
+    let mut map_path: Option<PathBuf> = None;
+    let mut mode = String::from("tracks");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--map" => map_path = Some(PathBuf::from(require_arg(args, &mut i, "--map")?)),
+            "--mode" => mode = require_arg(args, &mut i, "--mode")?.to_ascii_lowercase(),
+            "--json" => {}
+            s if s.starts_with('-') => return Err(OzError::InvalidFormat(format!("Unknown option: {s}"))),
+            pos => {
+                if root.is_some() {
+                    return Err(OzError::InvalidFormat(format!("Unexpected argument: {pos}")));
+                }
+                root = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+    let r = root.ok_or_else(|| OzError::InvalidFormat("audio-index requires <root>".into()))?;
+    let amap = match &map_path {
+        Some(mp) => Some(load_ozam(mp)?),
+        None => None,
+    };
+    match mode.as_str() {
+        "voices" => {
+            let v = index_local_voice_lines(&r, amap.as_ref())?;
+            println!("{}", serde_json::to_string(&v)?);
+        }
+        "tracks" => {
+            let t = index_local_audio_tracks(&r, amap.as_ref())?;
+            println!("{}", serde_json::to_string(&t)?);
+        }
+        "groups" => {
+            let g = scan_audio_groups(&r, amap.as_ref())?;
+            println!("{}", serde_json::to_string(&g)?);
+        }
+        other => return Err(OzError::InvalidFormat(format!("Unknown --mode: {other}"))),
+    }
+    Ok(())
+}
+
+fn cmd_audio_extract_entries(args: &[String]) -> Result<()> {
+    let mut jobs_p: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut map_path: Option<PathBuf> = None;
+    let mut extract_bnk = false;
+    let mut decode_wav = false;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--jobs" => jobs_p = Some(PathBuf::from(require_arg(args, &mut i, "--jobs")?)),
+            "--out" => out_dir = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            "--map" => map_path = Some(PathBuf::from(require_arg(args, &mut i, "--map")?)),
+            "--extract-bnk" => extract_bnk = true,
+            "--wav" => decode_wav = true,
+            "--json" => as_json = true,
+            s => return Err(OzError::InvalidFormat(format!("Unknown option: {s}"))),
+        }
+        i += 1;
+    }
+    let jp = jobs_p.ok_or_else(|| OzError::InvalidFormat("audio-extract-entries requires --jobs".into()))?;
+    let od = out_dir.ok_or_else(|| OzError::InvalidFormat("audio-extract-entries requires --out".into()))?;
+    let jobs: Vec<AudioEntryJob> = serde_json::from_slice(&fs::read(jp)?)?;
+    let amap = match &map_path {
+        Some(mp) => Some(load_ozam(mp)?),
+        None => None,
+    };
+    let t0 = Instant::now();
+    let st = extract_audio_entries_batch(&jobs, &od, amap.as_ref(), extract_bnk, decode_wav)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if as_json {
+        println!("{}", serde_json::to_string(&json!({"stats": st, "elapsed_ms": elapsed_ms}))?);
+    } else {
+        println!("Extracted {} audio file(s) in {elapsed_ms:.1} ms", st.entries_extracted);
+    }
+    Ok(())
+}
+
+fn cmd_build_vfx_bundle(args: &[String]) -> Result<()> {
+    let mut spec_p: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--spec" => spec_p = Some(PathBuf::from(require_arg(args, &mut i, "--spec")?)),
+            s => return Err(OzError::InvalidFormat(format!("Unknown option: {s}"))),
+        }
+        i += 1;
+    }
+    let sp = spec_p.ok_or_else(|| OzError::InvalidFormat("build-vfx-bundle requires --spec <spec.json>".into()))?;
+    let spec: VfxBatchSpec = serde_json::from_slice(&fs::read(sp)?)?;
+    let out = build_vfx_bundles_batch(&spec)?;
+    println!("{}", serde_json::to_string(&json!({"bundles": out}))?);
+    Ok(())
+}
+
+fn cmd_diff_catalog(args: &[String]) -> Result<()> {
+    let mut spec_p: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--spec" => spec_p = Some(PathBuf::from(require_arg(args, &mut i, "--spec")?)),
+            s => return Err(OzError::InvalidFormat(format!("Unknown option: {s}"))),
+        }
+        i += 1;
+    }
+    let sp = spec_p.ok_or_else(|| OzError::InvalidFormat("diff-catalog requires --spec <spec.json>".into()))?;
+    let req: CatalogDiffRequest = serde_json::from_slice(&fs::read(sp)?)?;
+    let res = map_blocks_to_catalog_assets(&req)?;
+    println!("{}", serde_json::to_string(&res)?);
+    Ok(())
+}
+
+fn cmd_decode_obj(args: &[String]) -> Result<()> {
+    use std::io::Write as _;
+    let mut file: Option<PathBuf> = None;
+    let mut out_p: Option<PathBuf> = None;
+    let mut to_stdout = false;
+    let mut mode = ObjDecodeMode::Scene;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--stdout" => to_stdout = true,
+            "--out" => out_p = Some(PathBuf::from(require_arg(args, &mut i, "--out")?)),
+            "--mode" => {
+                mode = match require_arg(args, &mut i, "--mode")?.to_ascii_lowercase().as_str() {
+                    "scene" => ObjDecodeMode::Scene,
+                    "vfx" => ObjDecodeMode::Vfx,
+                    other => return Err(OzError::InvalidFormat(format!("Invalid --mode: {other}"))),
+                };
+            }
+            s if s.starts_with('-') => return Err(OzError::InvalidFormat(format!("Unknown option: {s}"))),
+            pos => {
+                if file.is_some() {
+                    return Err(OzError::InvalidFormat(format!("Unexpected argument: {pos}")));
+                }
+                file = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+    let fp = file.ok_or_else(|| OzError::InvalidFormat("decode-obj requires <in.obj>".into()))?;
+    let bytes = decode_obj_to_bytes(&fp, mode)?;
+    if to_stdout {
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&bytes)?;
+        stdout.flush()?;
+    } else if let Some(op) = out_p {
+        if let Some(par) = op.parent() {
+            if !par.as_os_str().is_empty() {
+                fs::create_dir_all(par)?;
+            }
+        }
+        let tmp = op.with_extension("ogobj.tmp");
+        fs::write(&tmp, &bytes)?;
+        og_core::atomic_replace_file(&tmp, &op)?;
+    } else {
+        return Err(OzError::InvalidFormat("decode-obj requires --stdout or --out <file>".into()));
+    }
+    Ok(())
+}
+
 fn cmd_games(args: &[String]) -> Result<()> {
     let as_json = args.iter().any(|a| a == "--json");
     let caps = vec![
@@ -2213,6 +3289,17 @@ fn cmd_games(args: &[String]) -> Result<()> {
         "md5_parallel",
         "vfx_index_scan",
         "glb_scene_loader",
+        "glb_merge",
+        "res_dat_batch_resolve",
+        "vfx_odin_raw_parse",
+        "cab_map_writer_retarget",
+        "oz_v5_indexer",
+        "oz_jsonl_merge",
+        "textmap_subtitles_catalog",
+        "wwise_audio_index_export",
+        "vfx_bundle_builder",
+        "patch_diff_catalog",
+        "obj_binary_loader",
         "ACL v2 Animation",
         "WEM->WAV Audio",
         "GLB/OBJ/Scene Export",
@@ -2714,6 +3801,223 @@ fn cmd_build_asset_map(args: &[String], _profile: GameProfile) -> Result<()> {
     Ok(())
 }
 
+fn cmd_load_materials(args: &[String]) -> Result<()> {
+    let dir = args.first().ok_or_else(|| OzError::InvalidFormat("Usage: load-materials <model_dir>".into()))?;
+    let mats = og_core::materials::load_game_materials(Path::new(dir))?;
+    println!("{}", serde_json::to_string(&mats)?);
+    Ok(())
+}
+
+fn cmd_resolve_mat_tex(args: &[String]) -> Result<()> {
+    let mut dest_dir: Option<PathBuf> = None;
+    let mut tex_pid: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tex-pathid" => { tex_pid = args.get(i + 1).map(PathBuf::from); i += 2; }
+            other => { if dest_dir.is_none() { dest_dir = Some(PathBuf::from(other)); } i += 1; }
+        }
+    }
+    let (Some(dd), Some(tp)) = (dest_dir, tex_pid) else {
+        return Err(OzError::InvalidFormat("Usage: resolve-mat-tex <dest_dir> --tex-pathid <json>".into()));
+    };
+    let res = og_core::materials::resolve_material_textures(&dd, &tp)?;
+    println!("{}", serde_json::to_string(&res)?);
+    Ok(())
+}
+
+fn cmd_scan_blocks(args: &[String]) -> Result<()> {
+    let mut game_root: Option<PathBuf> = None;
+    let mut files_root: Option<PathBuf> = None;
+    let mut blk_dirs: Vec<PathBuf> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--files-root" => { files_root = args.get(i + 1).map(PathBuf::from); i += 2; }
+            "--blk-dir" => { if let Some(d) = args.get(i + 1) { blk_dirs.push(PathBuf::from(d)); } i += 2; }
+            other => { if game_root.is_none() { game_root = Some(PathBuf::from(other)); } i += 1; }
+        }
+    }
+    let gr = game_root.ok_or_else(|| OzError::InvalidFormat("Usage: scan-blocks <game_root> --files-root <dir> --blk-dir <dir>".into()))?;
+    let fr = files_root.unwrap_or_else(|| gr.clone());
+    let res = og_core::fs_scan::collect_ordered_blks_with_prio(&gr, &fr, &blk_dirs)?;
+    println!("{}", serde_json::to_string(&res)?);
+    Ok(())
+}
+
+fn cmd_dir_sizes(args: &[String]) -> Result<()> {
+    let paths: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
+    let stats = og_core::fs_scan::dir_stats_parallel(&paths);
+    println!("{}", serde_json::to_string(&stats)?);
+    Ok(())
+}
+
+fn cmd_extract_apk_blks(args: &[String]) -> Result<()> {
+    if args.len() < 2 {
+        return Err(OzError::InvalidFormat("Usage: extract-apk-blks <apk_path> <extract_root>".into()));
+    }
+    let st = og_core::zip_io::extract_apk_asset_blocks(Path::new(&args[0]), Path::new(&args[1]))?;
+    println!("{}", serde_json::to_string(&st)?);
+    Ok(())
+}
+
+fn cmd_validate_zzz_index(args: &[String]) -> Result<()> {
+    let mut map_dir: Option<PathBuf> = None;
+    let mut game_root: Option<PathBuf> = None;
+    let mut files_root: Option<PathBuf> = None;
+    let mut blk_dirs: Vec<PathBuf> = Vec::new();
+    let mut cab_bin: Option<PathBuf> = None;
+    let mut target_base: Option<String> = None;
+    let mut sections_file: Option<PathBuf> = None;
+    let mut fix = true;
+    let mut allow_scan = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--game-root" => { game_root = args.get(i + 1).map(PathBuf::from); i += 2; }
+            "--files-root" => { files_root = args.get(i + 1).map(PathBuf::from); i += 2; }
+            "--blk-dir" => { if let Some(d) = args.get(i + 1) { blk_dirs.push(PathBuf::from(d)); } i += 2; }
+            "--cab-bin" => { cab_bin = args.get(i + 1).map(PathBuf::from); i += 2; }
+            "--target-base" => { target_base = args.get(i + 1).cloned(); i += 2; }
+            "--sections-file" => { sections_file = args.get(i + 1).map(PathBuf::from); i += 2; }
+            "--no-fix" => { fix = false; i += 1; }
+            "--no-scan" => { allow_scan = false; i += 1; }
+            other => { if map_dir.is_none() { map_dir = Some(PathBuf::from(other)); } i += 1; }
+        }
+    }
+    let mdir = map_dir.ok_or_else(|| OzError::InvalidFormat("Usage: validate-zzz-index <map_dir> [options]".into()))?;
+    let report = og_core::games::zzz::oz_validate::validate_and_repair_indexes(&og_core::games::zzz::oz_validate::ValidateOptions {
+        map_dir: mdir,
+        game_root,
+        files_root,
+        blk_dirs,
+        cab_bin,
+        target_base_win: target_base,
+        sections_index_file: sections_file,
+        fix,
+        allow_scan,
+    })?;
+    println!("{}", serde_json::to_string(&report)?);
+    Ok(())
+}
+
+fn cmd_bundle_prebuilt_index(args: &[String]) -> Result<()> {
+    let mut map_dir: Option<PathBuf> = None;
+    let mut out_zip: Option<PathBuf> = None;
+    let mut game_root: Option<PathBuf> = None;
+    let mut files_root: Option<PathBuf> = None;
+    let mut blk_dirs: Vec<PathBuf> = Vec::new();
+    let mut cab_bin: Option<PathBuf> = None;
+    let mut target_base: Option<String> = None;
+    let mut sections_file: Option<PathBuf> = None;
+    let mut res_dat_cache: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => { out_zip = args.get(i + 1).map(PathBuf::from); i += 2; }
+            "--game-root" => { game_root = args.get(i + 1).map(PathBuf::from); i += 2; }
+            "--files-root" => { files_root = args.get(i + 1).map(PathBuf::from); i += 2; }
+            "--blk-dir" => { if let Some(d) = args.get(i + 1) { blk_dirs.push(PathBuf::from(d)); } i += 2; }
+            "--cab-bin" => { cab_bin = args.get(i + 1).map(PathBuf::from); i += 2; }
+            "--target-base" => { target_base = args.get(i + 1).cloned(); i += 2; }
+            "--sections-file" => { sections_file = args.get(i + 1).map(PathBuf::from); i += 2; }
+            "--res-dat-cache" => { res_dat_cache = args.get(i + 1).map(PathBuf::from); i += 2; }
+            other => { if map_dir.is_none() { map_dir = Some(PathBuf::from(other)); } i += 1; }
+        }
+    }
+    let (Some(mdir), Some(oz)) = (map_dir, out_zip) else {
+        return Err(OzError::InvalidFormat("Usage: bundle-prebuilt-index <map_dir> --out <zip> [options]".into()));
+    };
+    let done = og_core::games::zzz::oz_validate::bundle_prebuilt_index_snapshot(&og_core::games::zzz::oz_validate::BundlePrebuiltOptions {
+        map_dir: mdir,
+        out_zip: oz,
+        game_root,
+        files_root,
+        blk_dirs,
+        cab_bin,
+        target_base_win: target_base,
+        sections_index_file: sections_file,
+        res_dat_cache,
+    })?;
+    println!("{}", done.display());
+    Ok(())
+}
+
+fn cmd_build_zzz_supplementary(args: &[String]) -> Result<()> {
+    let dir = args.first().ok_or_else(|| OzError::InvalidFormat("Usage: build-zzz-supplementary <map_dir>".into()))?;
+    let summary = og_core::games::zzz::oz_index::build_supplementary_indexes_from_asset_map(Path::new(dir))?;
+    println!("{}", serde_json::to_string(&summary)?);
+    Ok(())
+}
+
+fn cmd_catalog(args: &[String]) -> Result<()> {
+    let Some(op) = args.first().map(String::as_str) else {
+        return Err(OzError::InvalidFormat("Usage: catalog <op> --input <json> [--textmap-names <json>]".into()));
+    };
+    let mut input: Option<PathBuf> = None;
+    let mut tmn: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" => { input = args.get(i + 1).map(PathBuf::from); i += 2; }
+            "--textmap-names" => { tmn = args.get(i + 1).map(PathBuf::from); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+    let inp = input.ok_or_else(|| OzError::InvalidFormat("Missing --input".into()))?;
+    let val: serde_json::Value = serde_json::from_str(&fs::read_to_string(inp)?)?;
+    let out = og_core::games::zzz::catalog::dispatch_catalog_op(op, &val, tmn.as_deref())
+        .map_err(OzError::InvalidFormat)?;
+    println!("{}", serde_json::to_string(&out)?);
+    Ok(())
+}
+
+fn cmd_textmap_export_subset(args: &[String]) -> Result<()> {
+    let mut input: Option<PathBuf> = None;
+    let mut out_p: Option<PathBuf> = None;
+    let mut fmt = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" => { input = args.get(i + 1).map(PathBuf::from); i += 2; }
+            "--out" => { out_p = args.get(i + 1).map(PathBuf::from); i += 2; }
+            "--fmt" => { fmt = args.get(i + 1).cloned().unwrap_or_default(); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+    let (Some(inp), Some(op)) = (input, out_p) else {
+        return Err(OzError::InvalidFormat("Usage: textmap-export-subset --input <rows.json> --out <file> [--fmt json|txt|srt]".into()));
+    };
+    let rows: Vec<(String, String)> = serde_json::from_str(&fs::read_to_string(inp)?)?;
+    let res = og_core::textmap::export_textmap_subset(&rows, &op, &fmt)?;
+    println!("{}", res.display());
+    Ok(())
+}
+
+fn cmd_app_util(args: &[String]) -> Result<()> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(OzError::InvalidFormat("Usage: app-util <sha256|parse-version|log-tail> ...".into()));
+    };
+    match sub {
+        "sha256" => {
+            let p = args.get(1).ok_or_else(|| OzError::InvalidFormat("Missing file path".into()))?;
+            println!("{}", og_core::app_utils::sha256_file(Path::new(p))?);
+        }
+        "parse-version" => {
+            let v = args.get(1).map(String::as_str).unwrap_or("");
+            println!("{}", serde_json::to_string(&og_core::app_utils::parse_version(v))?);
+        }
+        "log-tail" => {
+            let p = args.get(1).ok_or_else(|| OzError::InvalidFormat("Missing log path".into()))?;
+            let max_lines: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(200);
+            let max_bytes: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(65_536);
+            print!("{}", og_core::app_utils::read_log_tail(Path::new(p), max_lines, max_bytes)?);
+        }
+        other => return Err(OzError::InvalidFormat(format!("Unknown app-util op: {other}"))),
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<()> {
     let (profile, clean_args) = extract_global_game_flag(args)?;
     let Some(cmd) = clean_args.first().map(String::as_str) else {
@@ -2740,6 +4044,29 @@ fn run(args: &[String]) -> Result<()> {
         "decode-glb" => cmd_decode_glb(rest),
         "diff-res-dat" => cmd_diff_res_dat(rest),
         "scan-vfx" => cmd_scan_vfx(rest),
+        "merge-glb" => cmd_merge_glb(rest),
+        "parse-vfx" => cmd_parse_vfx(rest),
+        "cab-map" => cmd_cab_map(rest),
+        "merge-oz-jsonl" => cmd_merge_oz_jsonl(rest),
+        "build-zzz-index" => cmd_build_zzz_index(rest),
+        "rebuild-zzz-media" => cmd_rebuild_zzz_media(rest),
+        "audio-index" => cmd_audio_index(rest),
+        "audio-extract-entries" => cmd_audio_extract_entries(rest),
+        "bnk-info" => cmd_bnk_info(rest),
+        "build-vfx-bundle" => cmd_build_vfx_bundle(rest),
+        "diff-catalog" => cmd_diff_catalog(rest),
+        "decode-obj" => cmd_decode_obj(rest),
+        "load-materials" => cmd_load_materials(rest),
+        "resolve-mat-tex" => cmd_resolve_mat_tex(rest),
+        "scan-blocks" => cmd_scan_blocks(rest),
+        "dir-sizes" => cmd_dir_sizes(rest),
+        "extract-apk-blks" => cmd_extract_apk_blks(rest),
+        "validate-zzz-index" => cmd_validate_zzz_index(rest),
+        "bundle-prebuilt-index" => cmd_bundle_prebuilt_index(rest),
+        "build-zzz-supplementary" => cmd_build_zzz_supplementary(rest),
+        "catalog" => cmd_catalog(rest),
+        "textmap-export-subset" => cmd_textmap_export_subset(rest),
+        "app-util" => cmd_app_util(rest),
         "export" => cmd_export(rest, profile),
         "extract-lights" => cmd_extract_lights(rest, profile),
         "scan-blks" => cmd_scan_blks(rest, profile),

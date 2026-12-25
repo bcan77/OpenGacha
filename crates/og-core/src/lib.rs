@@ -2,21 +2,28 @@
 
 pub mod anim;
 pub mod anim_parse;
+pub mod app_utils;
 pub mod audio_decode;
 pub mod bundle;
 pub mod containers;
 pub mod encr;
+pub mod fs_scan;
 pub mod game;
 pub mod games;
 pub mod glb_loader;
+pub mod glb_merge;
 pub mod hash;
 pub mod indexer;
 pub mod lighting;
+pub mod materials;
 pub mod mesh;
 pub mod mhy;
+pub mod obj_loader;
 pub mod sophon;
 pub mod texture;
 pub mod unity;
+pub mod viewer_skin;
+pub mod zip_io;
 
 // Re-export ZZZ adapters at crate root for ergonomic compatibility with existing callers.
 pub use games::zzz::{audio_map, res_dat, textmap};

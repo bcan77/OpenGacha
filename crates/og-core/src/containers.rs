@@ -6,8 +6,12 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
+use crate::audio_decode::decode_wem_files_parallel;
 use crate::audio_map::AudioMap;
+use crate::games::zzz::audio_index::infer_audio_lang_hint;
 use crate::{OzError, Result};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 /// Format byte count using 1024-based units matching OpenZenless Python UI.
 pub fn human_size(n: u64) -> String {
@@ -424,6 +428,334 @@ pub fn extract_pck_entries(
         stats.bytes_written += u64::from(e.size);
     }
 
+    Ok(stats)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PckExtractOptions {
+    pub limit: usize,
+    pub multi_pck: bool,
+    pub extract_bnk: bool,
+    pub decode_wav: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct OpenZenlessExtractStats {
+    pub entries_extracted: usize,
+    pub bnk_wems: usize,
+    pub mapped: usize,
+    pub wav_decoded: usize,
+    pub wav_failed: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AudioEntryJob {
+    pub pck_path: String,
+    pub offset: u64,
+    pub size: u32,
+    pub rel_dest: String,
+    #[serde(default)]
+    pub is_bnk: bool,
+}
+
+/// Resolve destination path matching `openzenless/exporters.py::_resolve_wem_dest` identically.
+pub fn resolve_wem_dest_openzenless(
+    out_dir: &Path,
+    lang_hint: &str,
+    pck_stem: &str,
+    entry_name: &str,
+    map: Option<&AudioMap>,
+    multi_pck: bool,
+    bank_stem: &str,
+) -> (PathBuf, bool) {
+    let stem = Path::new(entry_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(entry_name)
+        .to_lowercase();
+    let is_wem = entry_name.to_lowercase().ends_with(".wem");
+    if let (Some(m), true) = (map, is_wem) {
+        if let Some((rel_path, raw_lang)) = m.get_key(&stem) {
+            let eff_lang = if raw_lang.is_empty() { lang_hint } else { raw_lang };
+            let lang = eff_lang.split('(').next().unwrap_or(eff_lang).trim();
+            let mut dest = out_dir.to_path_buf();
+            if !lang.is_empty() {
+                dest.push(sanitize_rel_components(lang));
+            }
+            let rel_norm = format!("{}.wem", rel_path.replace('\\', "/").trim_start_matches('/'));
+            dest.push(sanitize_rel_components(&rel_norm));
+            return (dest, true);
+        }
+    }
+    if !bank_stem.is_empty() {
+        return (
+            out_dir
+                .join(lang_hint)
+                .join("SoundBanks")
+                .join(pck_stem)
+                .join(bank_stem)
+                .join(entry_name),
+            false,
+        );
+    }
+    if map.is_some() {
+        return (
+            out_dir
+                .join(lang_hint)
+                .join("_Unresolved")
+                .join(pck_stem)
+                .join(entry_name),
+            false,
+        );
+    }
+    let sub = if multi_pck {
+        out_dir.join(pck_stem)
+    } else {
+        out_dir.to_path_buf()
+    };
+    (sub.join(entry_name), false)
+}
+
+fn write_slice_file(dest: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(par) = dest.parent() {
+        if !par.as_os_str().is_empty() {
+            fs::create_dir_all(par)?;
+        }
+    }
+    let f = File::create(dest)?;
+    let mut w = BufWriter::new(f);
+    w.write_all(bytes)?;
+    w.flush()?;
+    Ok(())
+}
+
+/// Extract a single `.pck` or `.bnk` matching `openzenless/exporters.py::export_audio_pck` layout.
+pub fn extract_pck_openzenless(
+    source_path: &Path,
+    out_dir: &Path,
+    map: Option<&AudioMap>,
+    opts: &PckExtractOptions,
+) -> Result<OpenZenlessExtractStats> {
+    fs::create_dir_all(out_dir)?;
+    let mut stats = OpenZenlessExtractStats::default();
+    let mut wav_jobs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let lang_hint = infer_audio_lang_hint(source_path);
+    let src_stem = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("audio");
+
+    let is_single_bnk = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bnk"));
+
+    if is_single_bnk {
+        let raw = fs::read(source_path)?;
+        let wems = extract_bnk_wems(&raw)?;
+        for (wid, wbytes) in wems {
+            let (dest, is_map) = resolve_wem_dest_openzenless(
+                out_dir,
+                &lang_hint,
+                src_stem,
+                &format!("{wid}.wem"),
+                map,
+                false,
+                src_stem,
+            );
+            if is_map {
+                stats.mapped += 1;
+            }
+            write_slice_file(&dest, wbytes)?;
+            stats.bnk_wems += 1;
+            if opts.decode_wav {
+                let wav = dest.with_extension("wav");
+                wav_jobs.push((dest, wav));
+            }
+        }
+    } else {
+        let ak = parse_akpk(source_path)?;
+        let mut fh = File::open(source_path)?;
+        let entries = if opts.limit > 0 {
+            &ak.entries[..opts.limit.min(ak.entries.len())]
+        } else {
+            &ak.entries[..]
+        };
+        let mut buf = Vec::new();
+        for e in entries {
+            buf.resize(e.size as usize, 0);
+            fh.seek(SeekFrom::Start(e.offset))?;
+            fh.read_exact(&mut buf)?;
+            let is_bnk = e.name.to_lowercase().ends_with(".bnk") || buf.starts_with(b"BKHD");
+            if opts.extract_bnk && is_bnk {
+                if let Ok(wems) = extract_bnk_wems(&buf) {
+                    if !wems.is_empty() {
+                        let bank_stem = Path::new(&e.name)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&e.name);
+                        for (wid, wbytes) in wems {
+                            let (dest, is_map) = resolve_wem_dest_openzenless(
+                                out_dir,
+                                &lang_hint,
+                                src_stem,
+                                &format!("{wid}.wem"),
+                                map,
+                                opts.multi_pck,
+                                bank_stem,
+                            );
+                            if is_map {
+                                stats.mapped += 1;
+                            }
+                            write_slice_file(&dest, wbytes)?;
+                            stats.bnk_wems += 1;
+                            if opts.decode_wav {
+                                let wav = dest.with_extension("wav");
+                                wav_jobs.push((dest, wav));
+                            }
+                        }
+                        stats.entries_extracted += 1;
+                        continue;
+                    }
+                }
+            }
+            let (dest, is_map) = resolve_wem_dest_openzenless(
+                out_dir,
+                &lang_hint,
+                src_stem,
+                &e.name,
+                map,
+                opts.multi_pck,
+                "",
+            );
+            if is_map {
+                stats.mapped += 1;
+            }
+            write_slice_file(&dest, &buf)?;
+            stats.entries_extracted += 1;
+            if opts.decode_wav
+                && dest
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| x.eq_ignore_ascii_case("wem"))
+            {
+                let wav = dest.with_extension("wav");
+                wav_jobs.push((dest, wav));
+            }
+        }
+    }
+
+    if opts.decode_wav && !wav_jobs.is_empty() {
+        let ws = decode_wem_files_parallel(&wav_jobs, true);
+        stats.wav_decoded = ws.decoded;
+        stats.wav_failed = ws.failed;
+    }
+    Ok(stats)
+}
+
+/// Extract selected audio entry jobs grouped by `.pck` in parallel matching `export_audio_entries`.
+pub fn extract_audio_entries_batch(
+    jobs: &[AudioEntryJob],
+    out_dir: &Path,
+    map: Option<&AudioMap>,
+    extract_bnk: bool,
+    decode_wav: bool,
+) -> Result<OpenZenlessExtractStats> {
+    use std::collections::BTreeMap;
+
+    if jobs.is_empty() {
+        return Ok(OpenZenlessExtractStats::default());
+    }
+    fs::create_dir_all(out_dir)?;
+
+    let mut by_pck: BTreeMap<&str, Vec<&AudioEntryJob>> = BTreeMap::new();
+    for j in jobs {
+        by_pck.entry(j.pck_path.as_str()).or_default().push(j);
+    }
+
+    let groups: Vec<(&str, Vec<&AudioEntryJob>)> = by_pck.into_iter().collect();
+    let per_pck: Vec<Result<(usize, usize, usize, Vec<(PathBuf, PathBuf)>)>> = groups
+        .par_iter()
+        .map(|(pck_s, pjobs)| {
+            let pck = Path::new(pck_s);
+            if !pck.is_file() {
+                return Ok((0, 0, 0, Vec::new()));
+            }
+            let lang_hint = infer_audio_lang_hint(pck);
+            let pck_stem = pck.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let mut fh = File::open(pck)?;
+            let mut buf = Vec::new();
+            let mut written = 0usize;
+            let mut bnk_wems = 0usize;
+            let mut mapped = 0usize;
+            let mut wav_jobs = Vec::new();
+            for j in pjobs {
+                buf.resize(j.size as usize, 0);
+                fh.seek(SeekFrom::Start(j.offset))?;
+                fh.read_exact(&mut buf)?;
+                if extract_bnk && (j.is_bnk || buf.starts_with(b"BKHD")) {
+                    if let Ok(wems) = extract_bnk_wems(&buf) {
+                        if !wems.is_empty() {
+                            let b_stem = Path::new(&j.rel_dest)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("");
+                            for (wid, wbytes) in wems {
+                                let (dest, is_map) = resolve_wem_dest_openzenless(
+                                    out_dir,
+                                    &lang_hint,
+                                    pck_stem,
+                                    &format!("{wid}.wem"),
+                                    map,
+                                    false,
+                                    b_stem,
+                                );
+                                if is_map {
+                                    mapped += 1;
+                                }
+                                write_slice_file(&dest, wbytes)?;
+                                written += 1;
+                                bnk_wems += 1;
+                                if decode_wav {
+                                    let wav = dest.with_extension("wav");
+                                    wav_jobs.push((dest, wav));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let dest = out_dir.join(sanitize_rel_components(&j.rel_dest));
+                write_slice_file(&dest, &buf)?;
+                written += 1;
+                if decode_wav
+                    && dest
+                        .extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| x.eq_ignore_ascii_case("wem"))
+                {
+                    let wav = dest.with_extension("wav");
+                    wav_jobs.push((dest, wav));
+                }
+            }
+            Ok((written, bnk_wems, mapped, wav_jobs))
+        })
+        .collect();
+
+    let mut stats = OpenZenlessExtractStats::default();
+    let mut all_wavs = Vec::new();
+    for res in per_pck {
+        let (w, bw, mp, mut wj) = res?;
+        stats.entries_extracted += w;
+        stats.bnk_wems += bw;
+        stats.mapped += mp;
+        all_wavs.append(&mut wj);
+    }
+    if decode_wav && !all_wavs.is_empty() {
+        let ws = decode_wem_files_parallel(&all_wavs, true);
+        stats.wav_decoded = ws.decoded;
+        stats.wav_failed = ws.failed;
+    }
     Ok(stats)
 }
 

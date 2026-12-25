@@ -2059,6 +2059,24 @@ def load_glb_scene(path: Path) -> GLScene:
 
 
 def load_obj_scene(path: Path) -> GLScene:
+    fast = rust_bridge.decode_obj_fast(path, mode="scene")
+    if fast is not None:
+        pos = fast["positions"]
+        idx = fast["indices"]
+        nrm = np.tile(np.array([0.0, 1.0, 0.0], dtype=np.float32), (len(pos), 1))
+        center = fast["center"]
+        radius = float(fast["radius"])
+        bmin_y = float(fast["bmin_y"])
+        sub = GLSubMesh(pos, nrm, None, idx, (0.78, 0.80, 0.85, 1.0), center=tuple(center.tolist()), bound_radius=radius) if len(idx) else None
+        return GLScene(
+            source_path=path,
+            submeshes=[sub] if sub else [],
+            center=center,
+            radius=radius,
+            bmin_y=bmin_y,
+            vertex_count=len(pos),
+            triangle_count=len(idx) // 3,
+        )
     verts: list[tuple[float, float, float]] = []
     faces: list[int] = []
     for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -2722,6 +2740,14 @@ def _load_vfx_obj_arrays(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray
     """Parse an AnimeStudio-exported VFX `.obj` mesh into `(positions, uvs, indices)` arrays."""
     if not path.is_file():
         return None
+    fast = rust_bridge.decode_obj_fast(path, mode="vfx")
+    if fast is not None:
+        pos = fast["positions"]
+        uvs_arr = fast["uvs"]
+        idx = fast["indices"]
+        if len(pos) == 0 or len(idx) == 0 or uvs_arr is None:
+            return None
+        return pos, uvs_arr, idx
     raw_pos: list[tuple[float, float, float]] = []
     raw_uv: list[tuple[float, float]] = []
     verts: list[tuple[float, float, float]] = []
@@ -5615,7 +5641,24 @@ class GLBViewport(QOpenGLWidget):
                     else:
                         delta += w * d_arr
             if sm.skin_idx >= 0 and sm.bind_positions is not None:
-                morphed = (sm.bind_positions + delta).astype(np.float32) if delta is not None else sm.bind_positions
+                morphed = None
+                active_morphs = [
+                    (tidx, w)
+                    for bs_key, w in weights.items()
+                    if abs(w) > 1e-4
+                    and (tidx := sm.morph_crc_map.get(bs_key, sm.morph_crc_map.get(bs_key.lower()))) is not None
+                    and 0 <= tidx < len(sm.morph_targets)
+                ]
+                if len(active_morphs) >= 2 and rust_bridge.is_rust_ffi_available():
+                    t_deltas = np.ascontiguousarray(np.stack([sm.morph_targets[ti][1] for ti, _ in active_morphs], axis=0), dtype=np.float32)
+                    t_weights = np.ascontiguousarray([w for _, w in active_morphs], dtype=np.float32)
+                    bp_c = np.ascontiguousarray(sm.bind_positions, dtype=np.float32)
+                    m_out = np.empty_like(bp_c)
+                    if rust_bridge.apply_morph_targets_ffi(bp_c, t_deltas, t_weights, m_out):
+                        morphed = m_out
+                        delta = m_out - bp_c
+                if morphed is None:
+                    morphed = (sm.bind_positions + delta).astype(np.float32) if delta is not None else sm.bind_positions
                 if delta is not None and morphed_bind is not None:
                     morphed_bind[sm_idx] = morphed
                 if vbo_upds is not None:
@@ -5653,19 +5696,25 @@ class GLBViewport(QOpenGLWidget):
             self._apply_morph_targets()
         if not self.scene or not self._rest_mesh_poses or not self.scene.bones:
             return
-        worlds = self._eval_animated_bones()
+        if hasattr(self, "_eval_bones_and_deltas_fast"):
+            worlds, delta_mats_rs = self._eval_bones_and_deltas_fast()
+        else:
+            worlds, delta_mats_rs = self._eval_animated_bones(), None
         self._last_anim_worlds = worlds
         bones = self.scene.bones
-        if not worlds or len(worlds) != len(bones):
+        if len(worlds) == 0 or len(worlds) != len(bones):
             return
         n_b = len(bones)
-        delta_mats = np.repeat(np.eye(4, dtype=np.float32)[None, :, :], n_b, axis=0)
         disp = self._display_scale
-        for i in self._primary_bones:
-            m = (worlds[i] @ self._inv_u_rest[i]).astype(np.float32)
-            if disp != 1.0:
-                m[:3, 3] *= disp
-            delta_mats[i] = m
+        if delta_mats_rs is not None:
+            delta_mats = delta_mats_rs
+        else:
+            delta_mats = np.repeat(np.eye(4, dtype=np.float32)[None, :, :], n_b, axis=0)
+            for i in self._primary_bones:
+                m = (worlds[i] @ self._inv_u_rest[i]).astype(np.float32)
+                if disp != 1.0:
+                    m[:3, 3] *= disp
+                delta_mats[i] = m
 
         if (
             self.anim_clip is not None
@@ -5693,6 +5742,9 @@ class GLBViewport(QOpenGLWidget):
         if self._gpu_skin_active and self._bone_palette is not None and not self.wireframe:
             pal = self._bone_palette
             if len(pal) >= n_b:
+                if self._build_gpu_bone_palette_rust(delta_mats, n_b, skins, pal):
+                    self._bone_tex_dirty = True
+                    return
                 pal[:n_b] = delta_mats.transpose(0, 2, 1)
                 ident4 = np.eye(4, dtype=np.float32)
                 for sidx, off in enumerate(self._skin_palette_offsets):
@@ -5730,17 +5782,26 @@ class GLBViewport(QOpenGLWidget):
                         else:
                             mskin[k] = rest_skin_mats[k]
                     skin_mats_cache[sm.skin_idx] = mskin
-                J = sm.skin_joints
-                W = sm.skin_weights
-                pos_out = np.zeros_like(bp, dtype=np.float32)
-                nrm_out = np.zeros_like(bn, dtype=np.float32)
+                J = np.ascontiguousarray(sm.skin_joints, dtype=np.int32)
+                W = np.ascontiguousarray(sm.skin_weights, dtype=np.float32)
+                bp_c = np.ascontiguousarray(bp, dtype=np.float32)
+                bn_c = np.ascontiguousarray(bn, dtype=np.float32)
+                ms_c = np.ascontiguousarray(mskin, dtype=np.float32)
+                pos_out = np.empty_like(bp_c)
+                nrm_out = np.empty_like(bn_c)
+                if rust_bridge.skin_mesh_kbone_ffi(bp_c, bn_c, J, W, ms_c, pos_out, nrm_out):
+                    sm.positions = pos_out
+                    sm.normals = nrm_out
+                    continue
+                pos_out.fill(0.0)
+                nrm_out.fill(0.0)
                 for c in range(J.shape[1]):
                     wc = W[:, c : c + 1]
                     if not np.any(wc > 1e-6):
                         continue
-                    M = mskin[J[:, c]]
-                    pos_out += wc * (np.einsum("vij,vj->vi", M[:, :3, :3], bp) + M[:, :3, 3])
-                    nrm_out += wc * np.einsum("vij,vj->vi", M[:, :3, :3], bn)
+                    M = ms_c[J[:, c]]
+                    pos_out += wc * (np.einsum("vij,vj->vi", M[:, :3, :3], bp_c) + M[:, :3, 3])
+                    nrm_out += wc * np.einsum("vij,vj->vi", M[:, :3, :3], bn_c)
                 n_len = np.linalg.norm(nrm_out, axis=1, keepdims=True)
                 sm.positions = np.ascontiguousarray(pos_out, dtype=np.float32)
                 sm.normals = np.ascontiguousarray(np.divide(nrm_out, np.maximum(n_len, 1e-6)), dtype=np.float32)
@@ -5749,14 +5810,27 @@ class GLBViewport(QOpenGLWidget):
                 if len(rp_eff) == 0:
                     continue
                 bi0, bi1, w0, w1 = lbind
-                M0 = delta_mats[bi0]
-                M1 = delta_mats[bi1]
-                p0 = np.einsum("vij,vj->vi", M0[:, :3, :3], rp_eff) + M0[:, :3, 3]
-                p1 = np.einsum("vij,vj->vi", M1[:, :3, :3], rp_eff) + M1[:, :3, 3]
-                n0 = np.einsum("vij,vj->vi", M0[:, :3, :3], rn)
-                n1 = np.einsum("vij,vj->vi", M1[:, :3, :3], rn)
-                sm.positions = np.ascontiguousarray(w0[:, None] * p0 + w1[:, None] * p1, dtype=np.float32)
-                n_mix = w0[:, None] * n0 + w1[:, None] * n1
+                rp_c = np.ascontiguousarray(rp_eff, dtype=np.float32)
+                rn_c = np.ascontiguousarray(rn, dtype=np.float32)
+                bi0_c = np.ascontiguousarray(bi0, dtype=np.int32)
+                bi1_c = np.ascontiguousarray(bi1, dtype=np.int32)
+                w0_c = np.ascontiguousarray(w0, dtype=np.float32)
+                w1_c = np.ascontiguousarray(w1, dtype=np.float32)
+                dm_c = np.ascontiguousarray(delta_mats, dtype=np.float32)
+                pos_out = np.empty_like(rp_c)
+                nrm_out = np.empty_like(rn_c)
+                if rust_bridge.skin_mesh_2bone_legacy_ffi(rp_c, rn_c, bi0_c, bi1_c, w0_c, w1_c, dm_c, pos_out, nrm_out):
+                    sm.positions = pos_out
+                    sm.normals = nrm_out
+                    continue
+                M0 = dm_c[bi0_c]
+                M1 = dm_c[bi1_c]
+                p0 = np.einsum("vij,vj->vi", M0[:, :3, :3], rp_c) + M0[:, :3, 3]
+                p1 = np.einsum("vij,vj->vi", M1[:, :3, :3], rp_c) + M1[:, :3, 3]
+                n0 = np.einsum("vij,vj->vi", M0[:, :3, :3], rn_c)
+                n1 = np.einsum("vij,vj->vi", M1[:, :3, :3], rn_c)
+                sm.positions = np.ascontiguousarray(w0_c[:, None] * p0 + w1_c[:, None] * p1, dtype=np.float32)
+                n_mix = w0_c[:, None] * n0 + w1_c[:, None] * n1
                 n_len = np.linalg.norm(n_mix, axis=1, keepdims=True)
                 sm.normals = np.ascontiguousarray(np.divide(n_mix, np.maximum(n_len, 1e-6)), dtype=np.float32)
 
@@ -5766,6 +5840,185 @@ class GLBViewport(QOpenGLWidget):
             if k in curves:
                 return curves[k]
         return None
+
+    def _get_rust_eval_plan(self):
+        bones = self.scene.bones if self.scene and self.scene.bones else []
+        clip = self.anim_clip
+        face_clip = getattr(self, "face_anim_clip", None)
+        if not bones or (clip is None and face_clip is None) or not self._u_rest:
+            return None
+        if not rust_bridge.is_rust_ffi_available():
+            return None
+        ox, oz = self._anim_bip_xz_offset
+        rx_off, rz_off = getattr(self, "_anim_root_xz_offset", (0.0, 0.0))
+        plan_key = (
+            id(bones), id(clip), id(face_clip), len(self._u_rest), len(self._u_rest_local),
+            id(self._anim_bip_roots), len(self._anim_bip_roots), self._anim_bip_root,
+            self._anim_y_offset_bone, self._anim_y_offset, ox, oz, rx_off, rz_off,
+            len(self._primary_bones), id(self._inv_u_rest),
+        )
+        cached = getattr(self, "_rust_eval_plan", None)
+        if cached is not None and cached["key"] == plan_key:
+            return cached
+        n_b = len(bones)
+        if len(self._u_rest) < n_b or len(self._u_rest_local) < n_b or len(self._inv_u_rest) < n_b:
+            return None
+        parents = np.array([int(b.parent) for b in bones], dtype=np.int32)
+        for i in range(n_b):
+            if parents[i] >= i:
+                return None
+        is_prim = np.array(
+            [1 if (not self._root_of or self._root_of[i] == self._primary_root) else 0 for i in range(n_b)],
+            dtype=np.uint8,
+        )
+        u_rest = np.ascontiguousarray(np.stack(self._u_rest[:n_b], axis=0), dtype=np.float32)
+        u_rest_local = np.ascontiguousarray(np.stack(self._u_rest_local[:n_b], axis=0), dtype=np.float32)
+        inv_u_rest = np.ascontiguousarray(np.stack(self._inv_u_rest[:n_b], axis=0), dtype=np.float32)
+        pto = np.zeros(n_b, dtype=np.uint32); ptl = np.zeros(n_b, dtype=np.uint32); pvo = np.zeros(n_b, dtype=np.uint32)
+        rto = np.zeros(n_b, dtype=np.uint32); rtl = np.zeros(n_b, dtype=np.uint32); rvo = np.zeros(n_b, dtype=np.uint32)
+        sto = np.zeros(n_b, dtype=np.uint32); stl = np.zeros(n_b, dtype=np.uint32); svo = np.zeros(n_b, dtype=np.uint32)
+        is_face_mask = np.zeros(n_b, dtype=bool)
+        rm_mode = np.zeros(n_b, dtype=np.uint8)
+        y_off = np.zeros(n_b, dtype=np.float32)
+        x_off = np.zeros(n_b, dtype=np.float32)
+        z_off = np.zeros(n_b, dtype=np.float32)
+        times_chunks: list[np.ndarray] = []
+        vec3_chunks: list[np.ndarray] = []
+        quat_chunks: list[np.ndarray] = []
+        t_cur = 0; v_cur = 0; q_cur = 0
+        for i, b in enumerate(bones):
+            if b.parent < 0 or not is_prim[i]:
+                continue
+            keys = self._bone_keys[i] if i < len(self._bone_keys) else (b.name,)
+            pc = rc = sc_c = None
+            use_face = False
+            if face_clip is not None and _FACE_BONE_RE.search(b.name):
+                fpc = self._lookup_curve(face_clip.pos_curves, keys)
+                frc = self._lookup_curve(face_clip.rot_curves, keys)
+                fsc = self._lookup_curve(face_clip.scale_curves, keys)
+                if fpc is not None or frc is not None or fsc is not None:
+                    pc, rc, sc_c, use_face = fpc, frc, fsc, True
+            if pc is None and rc is None and sc_c is None and clip is not None:
+                pc = self._lookup_curve(clip.pos_curves, keys)
+                rc = self._lookup_curve(clip.rot_curves, keys)
+                sc_c = self._lookup_curve(clip.scale_curves, keys)
+            is_face_mask[i] = use_face
+            if pc is not None:
+                ts_a = np.ascontiguousarray(pc[0], dtype=np.float32)
+                vs_a = np.ascontiguousarray(pc[1], dtype=np.float32).reshape(-1)
+                if ts_a.size > 0 and vs_a.size >= ts_a.size * 3:
+                    pto[i] = t_cur; ptl[i] = ts_a.size; pvo[i] = v_cur
+                    times_chunks.append(ts_a); vec3_chunks.append(vs_a[: ts_a.size * 3])
+                    t_cur += ts_a.size; v_cur += ts_a.size * 3
+            if sc_c is not None:
+                ts_a = np.ascontiguousarray(sc_c[0], dtype=np.float32)
+                vs_a = np.ascontiguousarray(sc_c[1], dtype=np.float32).reshape(-1)
+                if ts_a.size > 0 and vs_a.size >= ts_a.size * 3:
+                    sto[i] = t_cur; stl[i] = ts_a.size; svo[i] = v_cur
+                    times_chunks.append(ts_a); vec3_chunks.append(vs_a[: ts_a.size * 3])
+                    t_cur += ts_a.size; v_cur += ts_a.size * 3
+            if rc is not None:
+                ts_a = np.ascontiguousarray(rc[0], dtype=np.float32)
+                qs_a = np.ascontiguousarray(rc[1], dtype=np.float32).reshape(-1)
+                if ts_a.size > 0 and qs_a.size >= ts_a.size * 4:
+                    rto[i] = t_cur; rtl[i] = ts_a.size; rvo[i] = q_cur
+                    times_chunks.append(ts_a); quat_chunks.append(qs_a[: ts_a.size * 4])
+                    t_cur += ts_a.size; q_cur += ts_a.size * 4
+            bl = re.sub(r"\.\d+$", "", b.name).lower()
+            if bl in ("bone_root", "root", "main") and i != self._anim_bip_root and i not in self._anim_bip_roots:
+                rm_mode[i] = 1
+                y_off[i] = float(self._anim_y_offset if i == self._anim_y_offset_bone else 0.0)
+                x_off[i] = float(rx_off); z_off[i] = float(rz_off)
+            elif i in self._anim_bip_roots:
+                by_o, box, boz, _ = self._anim_bip_roots[i]
+                rm_mode[i] = 2
+                y_off[i] = float(by_o); x_off[i] = float(box); z_off[i] = float(boz)
+            elif i == self._anim_bip_root or bool(re.fullmatch(r"bip\d+", bl)):
+                rm_mode[i] = 2
+                y_off[i] = float(self._anim_y_offset if i == self._anim_y_offset_bone else 0.0)
+                x_off[i] = float(ox); z_off[i] = float(oz)
+        all_times = np.ascontiguousarray(np.concatenate(times_chunks), dtype=np.float32) if times_chunks else np.zeros(0, dtype=np.float32)
+        all_vec3 = np.ascontiguousarray(np.concatenate(vec3_chunks), dtype=np.float32) if vec3_chunks else np.zeros(0, dtype=np.float32)
+        all_quat = np.ascontiguousarray(np.concatenate(quat_chunks), dtype=np.float32) if quat_chunks else np.zeros(0, dtype=np.float32)
+        p_bones = np.ascontiguousarray(self._primary_bones, dtype=np.int32)
+        plan = {
+            "key": plan_key, "n_bones": n_b, "parents": parents, "is_prim": is_prim,
+            "u_rest": u_rest, "u_rest_local": u_rest_local, "inv_u_rest": inv_u_rest,
+            "pto": pto, "ptl": ptl, "pvo": pvo, "rto": rto, "rtl": rtl, "rvo": rvo,
+            "sto": sto, "stl": stl, "svo": svo, "is_face_mask": is_face_mask,
+            "bone_eval_t": np.zeros(n_b, dtype=np.float32), "rm_mode": rm_mode,
+            "y_off": y_off, "x_off": x_off, "z_off": z_off,
+            "all_times": all_times, "all_vec3": all_vec3, "all_quat": all_quat,
+            "primary_bones": p_bones,
+            "out_worlds": np.empty((n_b, 4, 4), dtype=np.float32),
+            "out_deltas": np.empty((n_b, 4, 4), dtype=np.float32),
+        }
+        self._rust_eval_plan = plan
+        return plan
+
+    def _build_gpu_bone_palette_rust(self, delta_mats, n_b: int, skins, pal) -> bool:
+        if not rust_bridge.is_rust_ffi_available():
+            return False
+        skey = (id(skins), len(skins), tuple(self._skin_palette_offsets))
+        cached = getattr(self, "_rust_skin_pal_cache", None)
+        if cached is None or cached[0] != skey:
+            jb_list: list[np.ndarray] = []
+            rm_list: list[np.ndarray] = []
+            offs: list[int] = []
+            cnts: list[int] = []
+            for sidx, off in enumerate(self._skin_palette_offsets):
+                if sidx >= len(skins):
+                    break
+                jbones, rest_skin_mats = skins[sidx]
+                nj = len(jbones)
+                if nj == 0 or off + nj > len(pal):
+                    continue
+                jb_list.append(np.ascontiguousarray(jbones, dtype=np.int32))
+                rm_list.append(np.ascontiguousarray(rest_skin_mats, dtype=np.float32))
+                offs.append(int(off)); cnts.append(int(nj))
+            jb_all = np.ascontiguousarray(np.concatenate(jb_list), dtype=np.int32) if jb_list else np.zeros(0, dtype=np.int32)
+            rm_all = np.ascontiguousarray(np.concatenate(rm_list), dtype=np.float32) if rm_list else np.zeros((0, 4, 4), dtype=np.float32)
+            cached = (skey, jb_all, rm_all, np.array(offs, dtype=np.uint32), np.array(cnts, dtype=np.uint32))
+            self._rust_skin_pal_cache = cached
+        _, jb_all, rm_all, offs_a, cnts_a = cached
+        dm_c = np.ascontiguousarray(delta_mats, dtype=np.float32)
+        if not pal.flags["C_CONTIGUOUS"]:
+            return False
+        return rust_bridge.build_gpu_bone_palette_ffi(
+            dm_c, n_b, jb_all, rm_all, offs_a, cnts_a, int(self._skin_ident_row), pal, int(len(pal)),
+        )
+
+    def _eval_bones_and_deltas_fast(self):
+        bones = self.scene.bones if self.scene and self.scene.bones else []
+        clip = self.anim_clip
+        face_clip = getattr(self, "face_anim_clip", None)
+        if not bones or (clip is None and face_clip is None):
+            return [], None
+        if not self._u_rest:
+            self._prepare_bone_binding()
+        plan = self._get_rust_eval_plan()
+        if plan is not None:
+            t = float(self.anim_time % max(clip.duration, 0.001)) if clip is not None else 0.0
+            ft = float(getattr(self, "face_anim_time", 0.0) % max(face_clip.duration, 0.001)) if face_clip is not None else 0.0
+            et = plan["bone_eval_t"]
+            et.fill(t)
+            if face_clip is not None:
+                et[plan["is_face_mask"]] = ft
+            ok = rust_bridge.eval_skeleton_frame_ffi(
+                plan["n_bones"], plan["parents"], plan["is_prim"],
+                plan["u_rest"], plan["u_rest_local"], plan["inv_u_rest"],
+                plan["pto"], plan["ptl"], plan["pvo"],
+                plan["rto"], plan["rtl"], plan["rvo"],
+                plan["sto"], plan["stl"], plan["svo"],
+                et, plan["rm_mode"], plan["y_off"], plan["x_off"], plan["z_off"],
+                plan["all_times"], plan["all_vec3"], plan["all_quat"],
+                float(self._anim_pos_scale), bool(getattr(self, "root_motion_enabled", True)),
+                float(self._display_scale), plan["primary_bones"],
+                plan["out_worlds"], plan["out_deltas"],
+            )
+            if ok:
+                return plan["out_worlds"], plan["out_deltas"]
+        return self._eval_animated_bones(), None
 
     def _eval_animated_bones(self) -> list[np.ndarray]:
         bones = self.scene.bones if self.scene and self.scene.bones else []

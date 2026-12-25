@@ -920,6 +920,48 @@ def download_targeted_assets(
     return out_paths
 
 
+def ensure_cdn_nap_res_dat_file(
+    dest_root: Path,
+    region: str | None = None,
+    log_cb: Callable[[str], None] | None = None,
+    progress_cb: Callable[[int, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    ignore_space_check: bool = False,
+) -> Path | None:
+    """Ensure the live PC `NapAssetBundleIndexAsset` (`Res.dat` from `2837526243.blk`) file is cached on disk."""
+    from . import indexer
+
+    reg = (region or cfg.get_cdn_region() or "global").strip().lower()
+    info = fetch_zzz_cdn_info(region=reg, parse_game_manifest=False)
+    ver = str(info.get("version") or "latest")
+    res_cache_file = cfg.CACHE_DIR / "cdn_manifests" / f"nap_res_{reg}_{ver}.dat"
+    if res_cache_file.is_file() and res_cache_file.stat().st_size > 1_000_000:
+        return res_cache_file
+
+    pc_idx_blk = Path(dest_root).expanduser() / "ZenlessZoneZero_Data" / "StreamingAssets" / "Blocks" / indexer.NAP_INDEX_BLK_NAME
+    if not pc_idx_blk.is_file():
+        _emit_log(
+            log_cb,
+            f"[CDN] Fetching PC bundle index {indexer.NAP_INDEX_BLK_NAME} (~28 MB) to resolve exact PC CDN .blk hashes...",
+        )
+        dl_paths = download_targeted_assets(
+            dest_root,
+            [indexer.NAP_INDEX_BLK_NAME],
+            region=reg,
+            workers=2,
+            log_cb=log_cb,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            ignore_space_check=ignore_space_check,
+        )
+        pc_idx_blk = next((p for p in dl_paths if p.name == indexer.NAP_INDEX_BLK_NAME), pc_idx_blk)
+    if pc_idx_blk.is_file():
+        indexer.extract_nap_res_dat(pc_idx_blk, cache_file=res_cache_file)
+    if res_cache_file.is_file() and res_cache_file.stat().st_size > 1_000_000:
+        return res_cache_file
+    return None
+
+
 def ensure_cdn_nap_index(
     dest_root: Path,
     region: str | None = None,
@@ -939,31 +981,17 @@ def ensure_cdn_nap_index(
     if cached is not None:
         return cached
 
-    res_cache_file = cfg.CACHE_DIR / "cdn_manifests" / f"nap_res_{reg}_{ver}.dat"
-    raw_res: bytes | None = None
-    if res_cache_file.is_file() and res_cache_file.stat().st_size > 1_000_000:
-        raw_res = res_cache_file.read_bytes()
-    else:
-        pc_idx_blk = Path(dest_root).expanduser() / "ZenlessZoneZero_Data" / "StreamingAssets" / "Blocks" / indexer.NAP_INDEX_BLK_NAME
-        if not pc_idx_blk.is_file():
-            _emit_log(
-                log_cb,
-                f"[CDN] Fetching PC bundle index {indexer.NAP_INDEX_BLK_NAME} (~28 MB) to resolve exact PC CDN .blk hashes...",
-            )
-            dl_paths = download_targeted_assets(
-                dest_root,
-                [indexer.NAP_INDEX_BLK_NAME],
-                region=reg,
-                workers=2,
-                log_cb=log_cb,
-                progress_cb=progress_cb,
-                cancel_event=cancel_event,
-                ignore_space_check=ignore_space_check,
-            )
-            pc_idx_blk = next((p for p in dl_paths if p.name == indexer.NAP_INDEX_BLK_NAME), pc_idx_blk)
-        if pc_idx_blk.is_file():
-            raw_res = indexer.extract_nap_res_dat(pc_idx_blk, cache_file=res_cache_file)
-
+    res_cache_file = ensure_cdn_nap_res_dat_file(
+        dest_root,
+        region=reg,
+        log_cb=log_cb,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+        ignore_space_check=ignore_space_check,
+    )
+    if res_cache_file is None:
+        return None
+    raw_res = res_cache_file.read_bytes()
     if not raw_res:
         return None
     parsed = indexer.parse_nap_res_dat(raw_res)
@@ -1030,7 +1058,13 @@ def resolve_and_download_targeted_blks(
         _add_target(b)
 
     if has_hashes or unmapped:
-        nap_idx = ensure_cdn_nap_index(
+        all_bhs: list[int | str] = [x for x in bundle_hashes if x is not None and x != ""]
+        if unmapped and not all_bhs:
+            blk_bh_map = indexer.load_blk_bundle_hashes()
+            for ub in unmapped:
+                all_bhs.extend(blk_bh_map.get(ub.lower(), ()))
+
+        res_dat_file = ensure_cdn_nap_res_dat_file(
             dest_root,
             region=reg,
             log_cb=log_cb,
@@ -1038,39 +1072,73 @@ def resolve_and_download_targeted_blks(
             cancel_event=cancel_event,
             ignore_space_check=ignore_space_check,
         )
-        if nap_idx is None:
-            _emit_log(
-                log_cb,
-                f"[CDN] WARNING: Could not extract or parse PC bundle index {indexer.NAP_INDEX_BLK_NAME} "
-                f"(want_names={len(want_names)}, path_hashes={len(path_hashes)}, bundle_hashes={len(bundle_hashes)}).",
-            )
-        else:
-            all_bhs: list[int | str] = [x for x in bundle_hashes if x is not None and x != ""]
-            if unmapped and not all_bhs:
-                blk_bh_map = indexer.load_blk_bundle_hashes()
-                for ub in unmapped:
-                    all_bhs.extend(blk_bh_map.get(ub.lower(), ()))
-            pc_blks = (
-                nap_idx["resolve_blks"](
+        rust_blks: list[str] | None = None
+        if res_dat_file is not None:
+            if has_hashes or all_bhs:
+                rr = rust_bridge.resolve_nap_res_dat_fast(
+                    res_dat_file,
                     path_hashes=path_hashes,
                     bundle_hashes=all_bhs,
                     include_deps=include_deps,
                 )
-                if (has_hashes or all_bhs)
-                else []
-            )
-            if not pc_blks and unmapped and all_bhs:
-                blk_bh_map = indexer.load_blk_bundle_hashes()
-                extra_bhs = list(all_bhs)
-                for ub in unmapped:
-                    extra_bhs.extend(blk_bh_map.get(ub.lower(), ()))
-                pc_blks = nap_idx["resolve_blks"](
-                    path_hashes=path_hashes,
-                    bundle_hashes=extra_bhs,
-                    include_deps=include_deps,
-                )
-            for pb_name in pc_blks:
+                if rr is not None and isinstance(rr.get("blks"), list):
+                    rust_blks = rr["blks"]
+                    if not rust_blks and unmapped and all_bhs:
+                        blk_bh_map = indexer.load_blk_bundle_hashes()
+                        extra_bhs = list(all_bhs)
+                        for ub in unmapped:
+                            extra_bhs.extend(blk_bh_map.get(ub.lower(), ()))
+                        rr2 = rust_bridge.resolve_nap_res_dat_fast(
+                            res_dat_file,
+                            path_hashes=path_hashes,
+                            bundle_hashes=extra_bhs,
+                            include_deps=include_deps,
+                        )
+                        if rr2 is not None and isinstance(rr2.get("blks"), list):
+                            rust_blks = rr2["blks"]
+            else:
+                rust_blks = []
+
+        if rust_blks is not None:
+            for pb_name in rust_blks:
                 _add_target(pb_name)
+        else:
+            nap_idx = ensure_cdn_nap_index(
+                dest_root,
+                region=reg,
+                log_cb=log_cb,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+                ignore_space_check=ignore_space_check,
+            )
+            if nap_idx is None:
+                _emit_log(
+                    log_cb,
+                    f"[CDN] WARNING: Could not extract or parse PC bundle index {indexer.NAP_INDEX_BLK_NAME} "
+                    f"(want_names={len(want_names)}, path_hashes={len(path_hashes)}, bundle_hashes={len(bundle_hashes)}).",
+                )
+            else:
+                pc_blks = (
+                    nap_idx["resolve_blks"](
+                        path_hashes=path_hashes,
+                        bundle_hashes=all_bhs,
+                        include_deps=include_deps,
+                    )
+                    if (has_hashes or all_bhs)
+                    else []
+                )
+                if not pc_blks and unmapped and all_bhs:
+                    blk_bh_map = indexer.load_blk_bundle_hashes()
+                    extra_bhs = list(all_bhs)
+                    for ub in unmapped:
+                        extra_bhs.extend(blk_bh_map.get(ub.lower(), ()))
+                    pc_blks = nap_idx["resolve_blks"](
+                        path_hashes=path_hashes,
+                        bundle_hashes=extra_bhs,
+                        include_deps=include_deps,
+                    )
+                for pb_name in pc_blks:
+                    _add_target(pb_name)
 
         if not resolved_names:
             _emit_log(

@@ -129,6 +129,25 @@ def map_blocks_to_catalog_assets(
     media_index: dict | None = None,
 ) -> dict:
     """Map changed hashes (platform-independent) or `.blk` filenames to catalog entries."""
+    if char_index is None and entities_index is None and map_index is None and media_index is None:
+        am_dir = cfg.CACHE_DIR / "asset_map"
+        c_p = am_dir / "oz_characters_index.json"
+        e_p = am_dir / "oz_entities_index.json"
+        m_p = am_dir / "oz_maps_index.json"
+        md_p = am_dir / "oz_media_index.json"
+        if c_p.is_file() and e_p.is_file() and m_p.is_file() and md_p.is_file():
+            fast_res = rust_bridge.diff_catalog_fast(
+                block_names=block_names,
+                added_asset_hashes=added_asset_hashes,
+                added_bundle_hashes=added_bundle_hashes,
+                shared_blocks_count=shared_blocks_count,
+                char_index_path=c_p,
+                entities_index_path=e_p,
+                map_index_path=m_p,
+                media_index_path=md_p,
+            )
+            if isinstance(fast_res, dict) and "characters" in fast_res:
+                return fast_res
     target_blks = {_norm_blk_name(b) for b in block_names if _norm_blk_name(b)}
     # Cross-platform Res.dat pairs share ~0 .blk names; rely on asset/bundle hashes instead when available.
     hashes_mode = added_asset_hashes is not None or added_bundle_hashes is not None

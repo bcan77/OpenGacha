@@ -261,22 +261,28 @@ impl NapResDat {
         })
     }
 
-    /// Resolve `.blk` filenames for asset path hashes and/or bundle hashes, optionally walking transitive dependencies.
-    pub fn resolve_blks(
+    /// Resolve `.blk` filenames and bundle hash names for asset path hashes and/or bundle hashes.
+    ///
+    /// When `include_deps` is true: `max_hops == None` walks the full transitive closure, while
+    /// `max_hops == Some(k)` expands exactly `k` BFS dependency layers beyond the seed bundles.
+    pub fn resolve_blks_and_bundles(
         &self,
         path_hashes: &[u64],
         bundle_hashes: &[u64],
         include_deps: bool,
-    ) -> Vec<String> {
+        max_hops: Option<usize>,
+    ) -> (Vec<String>, Vec<u64>) {
         let mut visited = vec![false; self.n_bundles];
-        let mut queue: Vec<usize> = Vec::new();
+        let mut frontier: Vec<usize> = Vec::new();
+        let mut all_visited: Vec<usize> = Vec::new();
 
         for ph in path_hashes {
             if let Some(&b_idx) = self.ph_to_bundle.get(ph) {
                 let bi = b_idx as usize;
                 if bi < self.n_bundles && !visited[bi] {
                     visited[bi] = true;
-                    queue.push(bi);
+                    frontier.push(bi);
+                    all_visited.push(bi);
                 }
             }
         }
@@ -285,36 +291,61 @@ impl NapResDat {
                 let bi = b_idx as usize;
                 if bi < self.n_bundles && !visited[bi] {
                     visited[bi] = true;
-                    queue.push(bi);
+                    frontier.push(bi);
+                    all_visited.push(bi);
                 }
+            }
+        }
+
+        if include_deps {
+            let mut depth = 0usize;
+            while !frontier.is_empty() && max_hops.is_none_or(|lim| depth < lim) {
+                let mut next_frontier = Vec::new();
+                for cur_b in frontier {
+                    let rec = self.bundles[cur_b];
+                    let cs = rec.children_start as usize;
+                    let ce = rec.children_end as usize;
+                    if ce > cs && ce <= self.children.len() {
+                        for &dep_b in &self.children[cs..ce] {
+                            let di = dep_b as usize;
+                            if di < self.n_bundles && !visited[di] {
+                                visited[di] = true;
+                                next_frontier.push(di);
+                                all_visited.push(di);
+                            }
+                        }
+                    }
+                }
+                frontier = next_frontier;
+                depth += 1;
             }
         }
 
         let mut out_blocks = BTreeSet::new();
-        let mut head = 0usize;
-        while head < queue.len() {
-            let cur_b = queue[head];
-            head += 1;
-            let rec = self.bundles[cur_b];
+        let mut out_bhashes = BTreeSet::new();
+        for bi in all_visited {
+            let rec = self.bundles[bi];
+            out_bhashes.insert(rec.bundle_hash_name);
             if let Some(blk_name) = self.blocks.get(rec.block_idx as usize) {
                 out_blocks.insert(blk_name.clone());
             }
-            if include_deps {
-                let cs = rec.children_start as usize;
-                let ce = rec.children_end as usize;
-                if ce > cs && ce <= self.children.len() {
-                    for &dep_b in &self.children[cs..ce] {
-                        let di = dep_b as usize;
-                        if di < self.n_bundles && !visited[di] {
-                            visited[di] = true;
-                            queue.push(di);
-                        }
-                    }
-                }
-            }
         }
 
-        out_blocks.into_iter().collect()
+        (
+            out_blocks.into_iter().collect(),
+            out_bhashes.into_iter().collect(),
+        )
+    }
+
+    /// Resolve `.blk` filenames for asset path hashes and/or bundle hashes, optionally walking transitive dependencies.
+    pub fn resolve_blks(
+        &self,
+        path_hashes: &[u64],
+        bundle_hashes: &[u64],
+        include_deps: bool,
+    ) -> Vec<String> {
+        self.resolve_blks_and_bundles(path_hashes, bundle_hashes, include_deps, None)
+            .0
     }
 }
 
@@ -478,6 +509,50 @@ mod tests {
             );
             assert_eq!(res.resolve_blks(&[], &[2000], true), vec!["222.blk"]);
         }
+    }
+
+    #[test]
+    fn resolves_bounded_hops_and_returns_bundle_hashes() {
+        let mut res = NapResDat::parse(&build_synthetic_res_dat(36)).unwrap();
+        // Add chain: bundle 0 -> bundle 1 -> bundle 2 (block 333.blk)
+        res.blocks.push("333.blk".to_string());
+        res.n_blocks = 3;
+        res.bundles.push(BundleRecord {
+            block_idx: 2,
+            bundle_hash_name: 3000,
+            bundle_hash: 0x1234,
+            offset: 0,
+            children_start: 0,
+            children_end: 0,
+        });
+        res.n_bundles = 3;
+        res.children.push(2);
+        res.n_children = res.children.len();
+        res.bundles[1].children_start = 1;
+        res.bundles[1].children_end = 2;
+
+        assert_eq!(
+            res.resolve_blks_and_bundles(&[101], &[], true, Some(0)),
+            (vec!["111.blk".to_string()], vec![1000])
+        );
+        assert_eq!(
+            res.resolve_blks_and_bundles(&[101], &[], true, Some(1)),
+            (vec!["111.blk".to_string(), "222.blk".to_string()], vec![1000, 2000])
+        );
+        assert_eq!(
+            res.resolve_blks_and_bundles(&[101], &[], true, Some(2)),
+            (
+                vec!["111.blk".to_string(), "222.blk".to_string(), "333.blk".to_string()],
+                vec![1000, 2000, 3000]
+            )
+        );
+        assert_eq!(
+            res.resolve_blks_and_bundles(&[101], &[], true, None),
+            (
+                vec!["111.blk".to_string(), "222.blk".to_string(), "333.blk".to_string()],
+                vec![1000, 2000, 3000]
+            )
+        );
     }
 
     #[test]

@@ -1154,6 +1154,16 @@ def collect_ordered_blks_with_prio(
 
     files_root = resolve_files_root(game_root)
     blk_dirs = find_blk_dirs(game_root)
+    try:
+        from . import rust_bridge as _rb
+
+        fast = _rb.collect_ordered_blks_fast(game_root, files_root, blk_dirs)
+        if fast is not None:
+            cbase_f, ordered_f, prio_f = fast
+            _BLK_COLLECT_CACHE[cache_k] = (now, cbase_f, ordered_f, prio_f)
+            return cbase_f, list(ordered_f), dict(prio_f)
+    except Exception:
+        pass
     order_map = load_res_version_order(files_root)
 
     if len(blk_dirs) > 1:

@@ -18,6 +18,7 @@ import zlib
 from pathlib import Path
 
 from . import config as cfg
+from . import rust_bridge
 from .containers import parse_akpk
 
 
@@ -289,13 +290,55 @@ class OpenZenlessAudioMap:
         languages: tuple[str, ...] | list[str] = WWISE_LANGUAGES,
         meta: dict | None = None,
         source_format: str = "native_ozam",
+        _rust_handle=None,
     ):
-        self.paths: list[str] = list(paths or ())
-        self._ext_keys: dict[int, tuple[int, int]] = dict(ext_keys or {})
-        self._wem_keys: dict[str, str] = dict(wem_keys or {})
+        self._rust_handle = _rust_handle
+        self._materialized = _rust_handle is None
+        self._paths_data: list[str] = list(paths or ())
+        self._ext_keys_data: dict[int, tuple[int, int]] = dict(ext_keys or {})
+        self._wem_keys_data: dict[str, str] = dict(wem_keys or {})
         self.languages: tuple[str, ...] = tuple(languages or WWISE_LANGUAGES)
         self.meta: dict = dict(meta or {})
         self.source_format: str = source_format
+
+    def _ensure_materialized(self) -> None:
+        if self._materialized:
+            return
+        self._materialized = True
+        if self._rust_handle is not None:
+            dumped = self._rust_handle.dump_all()
+            if dumped is not None:
+                self._paths_data, self._ext_keys_data, self._wem_keys_data = dumped
+
+    @property
+    def paths(self) -> list[str]:
+        self._ensure_materialized()
+        return self._paths_data
+
+    @paths.setter
+    def paths(self, value: list[str]) -> None:
+        self._materialized = True
+        self._paths_data = list(value)
+
+    @property
+    def _ext_keys(self) -> dict[int, tuple[int, int]]:
+        self._ensure_materialized()
+        return self._ext_keys_data
+
+    @_ext_keys.setter
+    def _ext_keys(self, value: dict[int, tuple[int, int]]) -> None:
+        self._materialized = True
+        self._ext_keys_data = dict(value)
+
+    @property
+    def _wem_keys(self) -> dict[str, str]:
+        self._ensure_materialized()
+        return self._wem_keys_data
+
+    @_wem_keys.setter
+    def _wem_keys(self, value: dict[str, str]) -> None:
+        self._materialized = True
+        self._wem_keys_data = dict(value)
 
     def get_key(self, key: str, addLang: bool = False) -> list[str] | str | None:
         """Resolve a WEM stem (`0005b294fefee533` or `3385`) to `[rel_path, lang]` or `rel_path`."""
@@ -304,6 +347,13 @@ class OpenZenlessAudioMap:
             k = k[:-4]
         if not k:
             return None
+
+        if self._rust_handle is not None and not self._materialized:
+            hit_rs = self._rust_handle.lookup_key(k)
+            if hit_rs is None:
+                return None
+            rel, lang = hit_rs
+            return [rel, lang] if addLang else rel
 
         if len(k) == 16:
             try:
@@ -328,6 +378,10 @@ class OpenZenlessAudioMap:
 
     def stats(self) -> dict:
         """Return summary statistics and build metadata."""
+        if self._rust_handle is not None and not self._materialized:
+            st_rs = self._rust_handle.stats()
+            if isinstance(st_rs, dict):
+                return st_rs
         return {
             "source_format": self.source_format,
             "path_count": len(self.paths),
@@ -382,7 +436,24 @@ class OpenZenlessAudioMap:
 
 def load_ozam(path: Path) -> OpenZenlessAudioMap:
     """Load an `.ozam` file created by `OpenZenlessAudioMap.save`."""
-    data = Path(path).read_bytes()
+    p = Path(path)
+    try:
+        handle = rust_bridge.OzamFfiHandle.open(p)
+        if handle is not None:
+            st = handle.stats()
+            if isinstance(st, dict):
+                amap_rs = OpenZenlessAudioMap(
+                    languages=st.get("languages") or WWISE_LANGUAGES,
+                    meta=st.get("meta") or {},
+                    source_format=str(st.get("source_format") or "native_ozam"),
+                    _rust_handle=handle,
+                )
+                amap_rs.source_path = p  # type: ignore[attr-defined]
+                return amap_rs
+            handle.close()
+    except Exception:
+        pass
+    data = p.read_bytes()
     if len(data) < len(OZAM_MAGIC) + 4 or data[: len(OZAM_MAGIC)] != OZAM_MAGIC:
         raise ValueError(f"Invalid .ozam header in {path}")
     pos = len(OZAM_MAGIC)
@@ -409,7 +480,7 @@ def load_ozam(path: Path) -> OpenZenlessAudioMap:
     bpos += 4
     wem_keys = json.loads(body[bpos : bpos + wem_len].decode("utf-8")) if wem_len else {}
 
-    return OpenZenlessAudioMap(
+    amap = OpenZenlessAudioMap(
         paths=paths,
         ext_keys=ext_keys,
         wem_keys=wem_keys,
@@ -417,6 +488,8 @@ def load_ozam(path: Path) -> OpenZenlessAudioMap:
         meta=header.get("meta") or {},
         source_format="native_ozam",
     )
+    amap.source_path = Path(path)  # type: ignore[attr-defined]
+    return amap
 
 
 def load_legacy_esfm_map(path: Path) -> OpenZenlessAudioMap:
@@ -995,6 +1068,11 @@ def index_local_voice_lines(files_root: Path, amap: OpenZenlessAudioMap | None) 
     """Index all local `.pck` `Wwise EXT` voice clips grouped by canonical path across EN/JP/CN/KR."""
     if amap is None:
         return []
+    ozam_path = getattr(amap, "source_path", None)
+    if ozam_path is not None:
+        fast_v = rust_bridge.index_local_voice_lines_fast(Path(files_root), Path(ozam_path))
+        if fast_v is not None:
+            return fast_v
     audio_dir = Path(files_root) / "Audio"
     if not audio_dir.is_dir():
         return []
@@ -1070,6 +1148,11 @@ def _scan_bnk_didx_stream(fh, bnk_off: int, bnk_size: int) -> tuple[int, list[in
 def index_local_audio_tracks(files_root: Path, amap: OpenZenlessAudioMap | None) -> dict:
     """Single-pass index of Voices (`Wwise EXT`), Music/SFX (`Wwise WEM`), and SoundBanks (`Wwise BNK`)."""
     out: dict[str, list[dict]] = {"voices": [], "music_sfx": [], "soundbanks": []}
+    ozam_path = getattr(amap, "source_path", None) if amap is not None else None
+    if amap is None or ozam_path is not None:
+        fast_t = rust_bridge.index_local_audio_tracks_fast(Path(files_root), Path(ozam_path) if ozam_path else None)
+        if fast_t is not None:
+            return fast_t
     audio_dir = Path(files_root) / "Audio"
     if not audio_dir.is_dir():
         return out

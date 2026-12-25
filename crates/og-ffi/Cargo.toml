@@ -1,0 +1,15 @@
+[package]
+name = "og-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-overhead C-ABI shared library (cdylib) for in-process OpenGacha acceleration"
+
+[lib]
+name = "opengacha_ffi"
+crate-type = ["cdylib"]
+
+[dependencies]
+og-core = { path = "../og-core" }
+serde_json = "1"

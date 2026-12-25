@@ -173,6 +173,7 @@ class TestCdnAndAdb(unittest.TestCase):
             with (
                 mock.patch.object(cdn_downloader, "fetch_zzz_cdn_info", return_value=fake_info),
                 mock.patch.object(cdn_downloader, "_load_manifest_assets", return_value=fake_assets),
+                mock.patch.object(cdn_downloader, "ensure_cdn_nap_res_dat_file", return_value=None),
                 mock.patch.object(cdn_downloader, "ensure_cdn_nap_index", return_value=fake_nap),
                 mock.patch.object(indexer, "load_blk_bundle_hashes", return_value={"3918818678.blk": ["987654321"]}),
                 mock.patch.object(cdn_downloader, "download_targeted_assets", return_value=[]),

@@ -257,6 +257,14 @@ def is_self_update_supported() -> bool:
 
 
 def sha256_file(path: str | Path, chunk_size: int = 1024 * 1024) -> str:
+    try:
+        from . import rust_bridge
+
+        fast = rust_bridge.sha256_file_ffi(path)
+        if fast:
+            return fast
+    except Exception:
+        pass
     h = hashlib.sha256()
     with Path(path).open("rb") as fh:
         while True:

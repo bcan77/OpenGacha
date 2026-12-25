@@ -1,11 +1,13 @@
 """Optional native Rust (`opengacha-rs` / legacy `openzenless-rs`) sidecar engine bridge (pure Python stdlib)."""
 from __future__ import annotations
 
+import ctypes
 import json
 import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -25,6 +27,162 @@ RUST_NATIVE_CONVERT_TYPES = frozenset({
 
 
 _RUST_INFO_CACHE: dict[tuple[str, int, int], dict | None] = {}
+_FFI_CACHE: tuple[tuple[str, int, int] | None, object | None] = (None, None)
+
+
+def find_rust_ffi_lib() -> Path | None:
+    """Locate bundled or locally built `opengacha_ffi` shared library (`.dll` / `.so` / `.dylib`)."""
+    if cfg.is_windows():
+        lib_name = "opengacha_ffi.dll"
+    elif sys.platform == "darwin":
+        lib_name = "libopengacha_ffi.dylib"
+    else:
+        lib_name = "libopengacha_ffi.so"
+    env_lib = cfg.env_path_any("OPENGACHA_FFI_LIB", "OPENZENLESS_RUST_FFI")
+    if env_lib is not None and env_lib.is_file():
+        return env_lib
+    primary = _pick_newest_existing([
+        cfg.APP_DIR / "bin" / lib_name,
+        cfg.APP_DIR / "target" / "release" / lib_name,
+        cfg.TOOLS_DIR / "opengacha-rs" / lib_name,
+    ])
+    if primary is not None:
+        return primary
+    dbg = cfg.APP_DIR / "target" / "debug" / lib_name
+    return dbg if dbg.is_file() else None
+
+
+def _bind_ffi_signatures(lib) -> None:
+    c_u8_p = ctypes.c_void_p
+    c_u8_pp = ctypes.POINTER(ctypes.c_void_p)
+    c_sz = ctypes.c_size_t
+    c_sz_p = ctypes.POINTER(ctypes.c_size_t)
+    c_i32 = ctypes.c_int32
+    c_u32 = ctypes.c_uint32
+    c_u64 = ctypes.c_uint64
+    c_f32 = ctypes.c_float
+    c_u8 = ctypes.c_uint8
+    c_vp = ctypes.c_void_p
+
+    lib.og_ffi_version.argtypes = []
+    lib.og_ffi_version.restype = c_u32
+    lib.og_free_buf.argtypes = [c_vp, c_sz]
+    lib.og_free_buf.restype = None
+
+    lib.og_xxh64.argtypes = [c_u8_p, c_sz, c_u64]
+    lib.og_xxh64.restype = c_u64
+    lib.og_wwise_fnv1_64.argtypes = [c_u8_p, c_sz]
+    lib.og_wwise_fnv1_64.restype = c_u64
+    lib.og_wwise_fnv1_32.argtypes = [c_u8_p, c_sz]
+    lib.og_wwise_fnv1_32.restype = c_u32
+
+    lib.og_eval_skeleton_frame.argtypes = [
+        c_sz, c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_vp, c_vp, c_vp, c_vp, c_vp,
+        c_vp, c_sz, c_vp, c_sz, c_vp, c_sz,
+        c_f32, c_u8, c_f32, c_vp, c_sz,
+        c_vp, c_vp,
+    ]
+    lib.og_eval_skeleton_frame.restype = c_i32
+
+    lib.og_build_gpu_bone_palette.argtypes = [
+        c_vp, c_sz, c_vp, c_sz, c_vp, c_vp, c_vp, c_sz, c_i32, c_vp, c_sz,
+    ]
+    lib.og_build_gpu_bone_palette.restype = c_i32
+
+    lib.og_skin_mesh_kbone.argtypes = [c_vp, c_vp, c_vp, c_vp, c_sz, c_sz, c_vp, c_sz, c_vp, c_vp]
+    lib.og_skin_mesh_kbone.restype = c_i32
+
+    lib.og_skin_mesh_2bone_legacy.argtypes = [c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_sz, c_vp, c_sz, c_vp, c_vp]
+    lib.og_skin_mesh_2bone_legacy.restype = c_i32
+
+    lib.og_apply_morph_targets.argtypes = [c_vp, c_vp, c_vp, c_sz, c_sz, c_vp]
+    lib.og_apply_morph_targets.restype = c_i32
+
+    lib.og_parse_unity_anim_file.argtypes = [c_u8_p, c_sz, c_sz, c_u8_pp, c_sz_p]
+    lib.og_parse_unity_anim_file.restype = c_i32
+    lib.og_decode_obj_file.argtypes = [c_u8_p, c_sz, c_u8, c_u8_pp, c_sz_p]
+    lib.og_decode_obj_file.restype = c_i32
+    lib.og_decode_glb_file.argtypes = [c_u8_p, c_sz, c_u32, c_u8_pp, c_sz_p]
+    lib.og_decode_glb_file.restype = c_i32
+    lib.og_parse_textmap_bytes.argtypes = [c_u8_p, c_sz, c_u32, c_u8_pp, c_sz_p]
+    lib.og_parse_textmap_bytes.restype = c_i32
+    lib.og_decode_sophon_manifest.argtypes = [c_u8_p, c_sz, c_u8_pp, c_sz_p]
+    lib.og_decode_sophon_manifest.restype = c_i32
+
+    lib.og_ozam_open.argtypes = [c_u8_p, c_sz]
+    lib.og_ozam_open.restype = c_vp
+    lib.og_ozam_close.argtypes = [c_vp]
+    lib.og_ozam_close.restype = None
+    lib.og_ozam_lookup_key.argtypes = [c_vp, c_u8_p, c_sz, c_u8_pp, c_sz_p]
+    lib.og_ozam_lookup_key.restype = c_i32
+    lib.og_ozam_stats_json.argtypes = [c_vp, c_u8_pp, c_sz_p]
+    lib.og_ozam_stats_json.restype = c_i32
+    lib.og_ozam_dump_binary.argtypes = [c_vp, c_u8_pp, c_sz_p]
+    lib.og_ozam_dump_binary.restype = c_i32
+
+    lib.og_load_game_materials.argtypes = [c_u8_p, c_sz, c_u8_pp, c_sz_p]
+    lib.og_load_game_materials.restype = c_i32
+    lib.og_resolve_material_textures.argtypes = [c_u8_p, c_sz, c_u8_p, c_sz, c_u8_pp, c_sz_p]
+    lib.og_resolve_material_textures.restype = c_i32
+    lib.og_scan_blocks_prio.argtypes = [c_u8_p, c_sz, c_u8_p, c_sz, c_u8_p, c_sz, c_u8_pp, c_sz_p]
+    lib.og_scan_blocks_prio.restype = c_i32
+    lib.og_dir_sizes.argtypes = [c_u8_p, c_sz, c_u8_pp, c_sz_p]
+    lib.og_dir_sizes.restype = c_i32
+    lib.og_catalog_dispatch.argtypes = [c_u8_p, c_sz, c_u8_p, c_sz, c_u8_p, c_sz, c_u8_pp, c_sz_p]
+    lib.og_catalog_dispatch.restype = c_i32
+    lib.og_search_textmap_json.argtypes = [c_u8_p, c_sz, c_u8_p, c_sz, c_u8_p, c_sz, c_sz, c_u8_pp, c_sz_p]
+    lib.og_search_textmap_json.restype = c_i32
+    lib.og_sha256_file.argtypes = [c_u8_p, c_sz, c_u8_pp, c_sz_p]
+    lib.og_sha256_file.restype = c_i32
+    lib.og_sanitize_text.argtypes = [c_u8_p, c_sz, c_u8_p, c_sz, c_u8_p, c_sz, c_u8_pp, c_sz_p]
+    lib.og_sanitize_text.restype = c_i32
+    lib.og_parse_akpk_file.argtypes = [c_u8_p, c_sz, c_u8_pp, c_sz_p]
+    lib.og_parse_akpk_file.restype = c_i32
+
+
+def _load_ffi():
+    global _FFI_CACHE
+    lib_p = find_rust_ffi_lib()
+    if lib_p is None:
+        return None
+    try:
+        st = lib_p.stat()
+        key = (str(lib_p), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    if _FFI_CACHE[0] == key:
+        return _FFI_CACHE[1]
+    try:
+        lib = ctypes.CDLL(str(lib_p))
+        _bind_ffi_signatures(lib)
+        if int(lib.og_ffi_version()) != 1:
+            _FFI_CACHE = (key, None)
+            return None
+        _FFI_CACHE = (key, lib)
+        return lib
+    except Exception:
+        _FFI_CACHE = (key, None)
+        return None
+
+
+def is_rust_ffi_available() -> bool:
+    """Return True when the in-process `opengacha_ffi` C-ABI library is loaded and ABI-compatible."""
+    return _load_ffi() is not None
+
+
+def _read_and_free_buf(lib, out_ptr: ctypes.c_void_p, out_len: ctypes.c_size_t) -> bytes:
+    length = int(out_len.value)
+    ptr_val = out_ptr.value
+    if not ptr_val or length <= 0:
+        if ptr_val:
+            lib.og_free_buf(out_ptr, out_len)
+        return b""
+    try:
+        return ctypes.string_at(ptr_val, length)
+    finally:
+        lib.og_free_buf(out_ptr, out_len)
 
 
 def _emit_lines(text: str, log_cb, prefix: str = "[rust]") -> None:
@@ -808,15 +966,29 @@ def parse_unity_anim_fast(
     timeout: int = 60,
 ) -> tuple[str, float, dict, dict, dict, dict] | None:
     """Parse large Unity YAML `.anim` files via `opengacha-rs parse-anim --stdout`."""
-    bin_p = find_rust_bin()
-    if bin_p is None:
-        return None
     p = Path(path)
     try:
         st = p.stat()
     except OSError:
         return None
+    lib = _load_ffi()
+    if lib is not None:
+        try:
+            pb = str(p).encode("utf-8")
+            op = ctypes.c_void_p()
+            ol = ctypes.c_size_t(0)
+            if lib.og_parse_unity_anim_file(pb, len(pb), int(max_keys), ctypes.byref(op), ctypes.byref(ol)) == 0:
+                raw = _read_and_free_buf(lib, op, ol)
+                if raw:
+                    decoded = decode_oganim_bytes(raw)
+                    if decoded is not None:
+                        return decoded
+        except Exception:
+            pass
     if min_bytes > 0 and st.st_size < min_bytes:
+        return None
+    bin_p = find_rust_bin()
+    if bin_p is None:
         return None
     try:
         proc = subprocess.run(
@@ -853,8 +1025,21 @@ def diff_res_dat_files_fast(old_path: Path, new_path: Path, *, timeout: int = 60
 
 
 def decode_sophon_manifest_fast(pb_path: Path, *, timeout: int = 60) -> list[dict] | None:
-    """Decode a decompressed Sophon `.pb` manifest via `opengacha-rs sophon --json`."""
-    proc = _run_rust(["sophon", str(Path(pb_path)), "--json"], timeout=timeout)
+    """Decode a decompressed Sophon `.pb` manifest via FFI or `opengacha-rs sophon --json`."""
+    p = Path(pb_path)
+    lib = _load_ffi()
+    if lib is not None and p.is_file():
+        try:
+            raw = p.read_bytes()
+            op = ctypes.c_void_p()
+            ol = ctypes.c_size_t(0)
+            if lib.og_decode_sophon_manifest(raw, len(raw), ctypes.byref(op), ctypes.byref(ol)) == 0:
+                parsed = json.loads(_read_and_free_buf(lib, op, ol).decode("utf-8"))
+                if isinstance(parsed, list):
+                    return parsed
+        except Exception:
+            pass
+    proc = _run_rust(["sophon", str(p), "--json"], timeout=timeout)
     if proc is None or proc.returncode != 0 or not proc.stdout.strip().startswith("["):
         return None
     try:
@@ -1139,15 +1324,29 @@ def decode_glb_scene_fast(
     timeout: int = 120,
 ) -> dict | None:
     """Pre-decode a `.glb` scene in parallel via `opengacha-rs decode-glb --stdout`."""
-    bin_p = find_rust_bin()
-    if bin_p is None:
-        return None
     p = Path(path)
     try:
         st = p.stat()
     except OSError:
         return None
+    lib = _load_ffi()
+    if lib is not None:
+        try:
+            pb = str(p).encode("utf-8")
+            op = ctypes.c_void_p()
+            ol = ctypes.c_size_t(0)
+            if lib.og_decode_glb_file(pb, len(pb), int(max_tex_dim), ctypes.byref(op), ctypes.byref(ol)) == 0:
+                raw = _read_and_free_buf(lib, op, ol)
+                if raw:
+                    decoded = decode_ogscene_bytes(raw)
+                    if decoded is not None:
+                        return decoded
+        except Exception:
+            pass
     if min_bytes > 0 and st.st_size < min_bytes:
+        return None
+    bin_p = find_rust_bin()
+    if bin_p is None:
         return None
     try:
         proc = subprocess.run(
@@ -1160,5 +1359,1462 @@ def decode_glb_scene_fast(
         if proc.returncode != 0 or not proc.stdout:
             return None
         return decode_ogscene_bytes(proc.stdout)
+    except Exception:
+        return None
+
+
+def merge_glbs_fast(
+    chunk_paths: list[Path],
+    out_path: Path,
+    *,
+    log_cb=None,
+    timeout: int = 120,
+) -> dict | None:
+    """Merge multiple binary glTF 2.0 (`.glb`) chunks natively via `opengacha-rs merge-glb`."""
+    bin_p = find_rust_bin()
+    if bin_p is None or not chunk_paths:
+        return None
+    list_tmp: Path | None = None
+    try:
+        args = ["merge-glb"]
+        if len(chunk_paths) > 4:
+            with tempfile.NamedTemporaryFile(
+                "w", suffix=".txt", prefix="og_glb_list_", delete=False, encoding="utf-8"
+            ) as tf:
+                list_tmp = Path(tf.name)
+                tf.write("\n".join(str(p) for p in chunk_paths) + "\n")
+            args.extend(["--list", str(list_tmp)])
+        else:
+            args.extend(str(p) for p in chunk_paths)
+        args.extend(["--out", str(out_path), "--json"])
+        proc = _run_rust(args, timeout=timeout)
+        if proc is None or proc.returncode != 0 or not out_path.is_file():
+            return None
+        data = json.loads((proc.stdout or "").strip() or "{}")
+        if log_cb is not None and isinstance(data.get("stats"), dict):
+            st = data["stats"]
+            _emit_lines(
+                f"Merged {st.get('chunks', len(chunk_paths))} GLB chunk(s) -> {out_path.name} "
+                f"({st.get('images', 0)} unique images, {st.get('nodes', 0)} nodes, "
+                f"{st.get('culled_mesh_nodes', 0)} culled) in {data.get('elapsed_ms', 0):.1f} ms",
+                log_cb,
+                prefix="[rust]",
+            )
+        return data
+    except Exception:
+        return None
+    finally:
+        if list_tmp is not None:
+            list_tmp.unlink(missing_ok=True)
+
+
+def resolve_nap_res_dat_fast(
+    res_dat_path: Path,
+    *,
+    path_hashes=(),
+    bundle_hashes=(),
+    queries: list[dict] | None = None,
+    include_deps: bool = True,
+    hops: int | None = None,
+    map_index_jsonl: Path | None = None,
+    timeout: int = 60,
+) -> dict | None:
+    """Resolve ZZZ `Res.dat` `.blk` & bundle dependencies natively without parsing into Python dicts."""
+    bin_p = find_rust_bin()
+    p = Path(res_dat_path)
+    if bin_p is None or not p.is_file():
+        return None
+    req_tmp: Path | None = None
+    try:
+        payload: dict = {"include_deps": bool(include_deps)}
+        if hops is not None:
+            payload["hops"] = int(hops)
+        if map_index_jsonl is not None and Path(map_index_jsonl).is_file():
+            payload["map_index_jsonl"] = str(map_index_jsonl)
+        if queries is not None:
+            norm_q = []
+            for q in queries:
+                nq: dict = {
+                    "id": str(q.get("id") or ""),
+                    "path_hashes": [str(x) for x in q.get("path_hashes", ()) if x is not None and x != ""],
+                    "bundle_hashes": [str(x) for x in q.get("bundle_hashes", ()) if x is not None and x != ""],
+                }
+                if "include_deps" in q:
+                    nq["include_deps"] = bool(q["include_deps"])
+                if "hops" in q:
+                    nq["hops"] = None if q["hops"] is None else int(q["hops"])
+                norm_q.append(nq)
+            payload["queries"] = norm_q
+        else:
+            payload["path_hashes"] = [str(x) for x in path_hashes if x is not None and x != ""]
+            payload["bundle_hashes"] = [str(x) for x in bundle_hashes if x is not None and x != ""]
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".json", prefix="og_res_req_", delete=False, encoding="utf-8"
+        ) as tf:
+            req_tmp = Path(tf.name)
+            json.dump(payload, tf)
+        proc = _run_rust(["res-dat", str(p), "--resolve-file", str(req_tmp)], timeout=timeout)
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        return json.loads(proc.stdout)
+    except Exception:
+        return None
+    finally:
+        if req_tmp is not None:
+            req_tmp.unlink(missing_ok=True)
+
+
+def parse_vfx_evpat_fast(
+    target: Path,
+    *,
+    timeout: int = 60,
+) -> dict[str, list[dict]] | None:
+    """Parse OdinSerializer `AnimatorEventPattern_*_Effect.dat` file or dir natively in Rust."""
+    bin_p = find_rust_bin()
+    p = Path(target)
+    if bin_p is None or not p.exists():
+        return None
+    try:
+        proc = _run_rust(["parse-vfx", "--evpat", str(p)], timeout=timeout)
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        data = json.loads(proc.stdout)
+        ev = data.get("events")
+        if not isinstance(ev, dict):
+            return None
+        out: dict[str, list[dict]] = {}
+        for st, trigs in ev.items():
+            norm_list: list[dict] = []
+            for tr in trigs:
+                if not isinstance(tr, dict):
+                    continue
+                item = dict(tr)
+                for k in ("pos_offset", "rot_offset", "scale"):
+                    if isinstance(item.get(k), list):
+                        item[k] = tuple(float(v) for v in item[k])
+                norm_list.append(item)
+            if norm_list:
+                out[st] = norm_list
+        return out
+    except Exception:
+        return None
+
+
+def parse_vfx_raw_dir_fast(
+    raw_dir: Path,
+    *,
+    timeout: int = 60,
+) -> dict | None:
+    """Parse `Transform/`, `ParticleSystemRenderer/`, and `ParticleSystem/` `.dat` files in parallel via Rust."""
+    bin_p = find_rust_bin()
+    p = Path(raw_dir)
+    if bin_p is None or not p.is_dir():
+        return None
+    try:
+        proc = _run_rust(["parse-vfx", "--raw-dir", str(p)], timeout=timeout)
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        data = json.loads(proc.stdout)
+        raw = data.get("raw")
+        if not isinstance(raw, dict):
+            return None
+        transforms = {int(k): v for k, v in (raw.get("transforms") or {}).items()}
+        renderers = {int(k): v for k, v in (raw.get("renderers") or {}).items()}
+        ps_list = list(raw.get("particle_systems") or [])
+        return {
+            "transforms": transforms,
+            "renderers": renderers,
+            "particle_systems": ps_list,
+        }
+    except Exception:
+        return None
+
+
+def retarget_cab_map_fast(
+    cab_bin: Path,
+    target_base_win: str,
+    *,
+    timeout: int = 60,
+) -> bool | None:
+    """Stream-retarget `Maps/ZZZ.bin` `BaseFolder` natively via `opengacha-rs cab-map retarget`."""
+    bin_p = find_rust_bin()
+    p = Path(cab_bin)
+    if bin_p is None or not p.is_file():
+        return None
+    try:
+        proc = _run_rust(["cab-map", "retarget", str(p), "--base", target_base_win], timeout=timeout)
+        if proc is None or proc.returncode != 0:
+            return None
+        return True
+    except Exception:
+        return None
+
+
+def write_cab_map_fast(
+    cab_entries: dict,
+    base_folder_win: str,
+    out_bin: Path,
+    *,
+    timeout: int = 120,
+) -> bool:
+    """Write `Maps/ZZZ.bin` CABMap natively via `opengacha-rs cab-map write`."""
+    bin_p = find_rust_bin()
+    if bin_p is None or not cab_entries:
+        return False
+    tsv_tmp: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".tsv", prefix="og_cabmap_", delete=False, encoding="utf-8", newline="\n"
+        ) as tf:
+            tsv_tmp = Path(tf.name)
+            for _k, row in cab_entries.items():
+                _, cab_name, blk_rel, offset, deps = row
+                dep_list = deps or ()
+                if (
+                    "\t" in cab_name or "\n" in cab_name or "\r" in cab_name
+                    or "\t" in blk_rel or "\n" in blk_rel or "\r" in blk_rel
+                    or any(("," in d or "\t" in d or "\n" in d or "\r" in d) for d in dep_list)
+                ):
+                    return False
+                tf.write(f"{cab_name}\t{blk_rel}\t{int(offset)}\t{','.join(dep_list)}\n")
+        proc = _run_rust(
+            ["cab-map", "write", "--entries-tsv", str(tsv_tmp), "--base", base_folder_win, "--out", str(out_bin)],
+            timeout=timeout,
+        )
+        return proc is not None and proc.returncode == 0 and Path(out_bin).is_file()
+    except Exception:
+        return False
+    finally:
+        if tsv_tmp is not None:
+            tsv_tmp.unlink(missing_ok=True)
+
+
+def merge_oz_jsonl_fast(
+    old_records: Path,
+    shard_jsonls: list[Path],
+    unchanged_rels: set[str],
+    out_records: Path,
+    *,
+    timeout: int = 180,
+) -> bool:
+    """Merge unchanged OZ JSONL rows with newly scanned shards natively via Rust."""
+    bin_p = find_rust_bin()
+    if bin_p is None:
+        return False
+    rels_tmp: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".txt", prefix="og_unch_", delete=False, encoding="utf-8", newline="\n"
+        ) as tf:
+            rels_tmp = Path(tf.name)
+            for rel in sorted(unchanged_rels):
+                if rel:
+                    tf.write(f"{rel}\n")
+        args = [
+            "merge-oz-jsonl",
+            "--old", str(old_records),
+            "--unchanged-file", str(rels_tmp),
+            "--out", str(out_records),
+            "--json",
+        ]
+        for sj in shard_jsonls:
+            args.extend(["--shard", str(sj)])
+        proc = _run_rust(args, timeout=timeout)
+        return proc is not None and proc.returncode == 0 and Path(out_records).is_file()
+    except Exception:
+        return False
+    finally:
+        if rels_tmp is not None:
+            rels_tmp.unlink(missing_ok=True)
+
+
+def build_zzz_index_fast(
+    jsonl_paths: list[Path],
+    out_dir: Path,
+    *,
+    prio_map: dict[str, tuple[int, float]] | None = None,
+    order_map: dict[str, int] | None = None,
+    game_root: Path | None = None,
+    cab_out: Path | None = None,
+    cab_base_win: str | None = None,
+    sub_sec_blocks: list[str] | None = None,
+    sub_sec_samples: list[str] | None = None,
+    textmap_meta: dict | None = None,
+    timeout: int = 300,
+) -> dict | None:
+    """Build all 8 ZZZ OZ v5 JSON index files and optional `Maps/ZZZ.bin` natively in Rust."""
+    bin_p = find_rust_bin()
+    if bin_p is None or not jsonl_paths:
+        return None
+    tmps: list[Path] = []
+    try:
+        args = ["build-zzz-index", *(str(p) for p in jsonl_paths), "--out-dir", str(out_dir), "--json"]
+        if prio_map:
+            with tempfile.NamedTemporaryFile("w", suffix=".json", prefix="og_prio_", delete=False, encoding="utf-8") as tf:
+                p = Path(tf.name)
+                tmps.append(p)
+                json.dump({k: [int(v[0]), float(v[1])] for k, v in prio_map.items()}, tf)
+            args.extend(["--prio-json", str(p)])
+        if order_map:
+            with tempfile.NamedTemporaryFile("w", suffix=".json", prefix="og_ord_", delete=False, encoding="utf-8") as tf:
+                p = Path(tf.name)
+                tmps.append(p)
+                json.dump({k: int(v) for k, v in order_map.items()}, tf)
+            args.extend(["--order-json", str(p)])
+        if sub_sec_blocks or sub_sec_samples or textmap_meta:
+            with tempfile.NamedTemporaryFile("w", suffix=".json", prefix="og_meta_", delete=False, encoding="utf-8") as tf:
+                p = Path(tf.name)
+                tmps.append(p)
+                json.dump(
+                    {
+                        "sub_sec_blocks": list(sub_sec_blocks or ()),
+                        "sub_sec_samples": list(sub_sec_samples or ()),
+                        "textmap_meta": textmap_meta,
+                    },
+                    tf,
+                )
+            args.extend(["--meta-json", str(p)])
+        if game_root is not None:
+            args.extend(["--game-root", str(game_root)])
+        if cab_out is not None and cab_base_win:
+            args.extend(["--cab-out", str(cab_out), "--cab-base", str(cab_base_win)])
+        proc = _run_rust(args, timeout=timeout)
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        return json.loads(proc.stdout)
+    except Exception:
+        return None
+    finally:
+        for t in tmps:
+            t.unlink(missing_ok=True)
+
+
+def rebuild_zzz_media_fast(
+    asset_map_path: Path,
+    out_dir: Path,
+    *,
+    prio_map: dict[str, tuple[int, float]] | None = None,
+    sub_sec_blocks: list[str] | None = None,
+    sub_sec_samples: list[str] | None = None,
+    textmap_meta: dict | None = None,
+    timeout: int = 180,
+) -> dict | None:
+    """Stream `zzz_assets_map.json` to rebuild `oz_media_index.json` & `shaders_index_auto.json` in Rust."""
+    bin_p = find_rust_bin()
+    if bin_p is None or not Path(asset_map_path).is_file():
+        return None
+    tmps: list[Path] = []
+    try:
+        args = ["rebuild-zzz-media", str(asset_map_path), "--out-dir", str(out_dir), "--json"]
+        if prio_map:
+            with tempfile.NamedTemporaryFile("w", suffix=".json", prefix="og_mprio_", delete=False, encoding="utf-8") as tf:
+                p = Path(tf.name)
+                tmps.append(p)
+                json.dump({k: [int(v[0]), float(v[1])] for k, v in prio_map.items()}, tf)
+            args.extend(["--prio-json", str(p)])
+        if sub_sec_blocks or sub_sec_samples or textmap_meta:
+            with tempfile.NamedTemporaryFile("w", suffix=".json", prefix="og_mmeta_", delete=False, encoding="utf-8") as tf:
+                p = Path(tf.name)
+                tmps.append(p)
+                json.dump(
+                    {
+                        "sub_sec_blocks": list(sub_sec_blocks or ()),
+                        "sub_sec_samples": list(sub_sec_samples or ()),
+                        "textmap_meta": textmap_meta,
+                    },
+                    tf,
+                )
+            args.extend(["--meta-json", str(p)])
+        proc = _run_rust(args, timeout=timeout)
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        return json.loads(proc.stdout)
+    except Exception:
+        return None
+    finally:
+        for t in tmps:
+            t.unlink(missing_ok=True)
+
+
+def detect_english_textmap_fast(src_path: Path, *, timeout: int = 60) -> bool | None:
+    """Check whether a `.blk` or raw TextMap binary holds the English localization TextMap."""
+    bin_p = find_rust_bin()
+    if bin_p is None or not Path(src_path).is_file():
+        return None
+    try:
+        proc = _run_rust(["textmap", str(src_path), "--detect-english"], timeout=timeout)
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        return bool(json.loads(proc.stdout).get("is_english"))
+    except Exception:
+        return None
+
+
+def build_textmap_catalog_names_fast(
+    src_path: Path,
+    out_json: Path,
+    blk_rel: str,
+    *,
+    timeout: int = 120,
+) -> dict | None:
+    """Decode English TextMap directly from `.blk`/raw binary and write `oz_textmap_names.json`."""
+    bin_p = find_rust_bin()
+    if bin_p is None or not Path(src_path).is_file():
+        return None
+    try:
+        proc = _run_rust(
+            ["textmap", str(src_path), "--catalog-names", str(out_json), "--blk-rel", blk_rel],
+            timeout=timeout,
+        )
+        if proc is None or proc.returncode != 0 or not Path(out_json).is_file():
+            return None
+        return json.loads(Path(out_json).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def export_textmap_subtitles_fast(
+    src_path: Path,
+    dest_dir: Path,
+    *,
+    timeout: int = 120,
+) -> tuple[int, int] | None:
+    """Decode English TextMap and write cutscene/dialogue subtitle files atomically."""
+    bin_p = find_rust_bin()
+    if bin_p is None or not Path(src_path).is_file():
+        return None
+    try:
+        proc = _run_rust(["textmap", str(src_path), "--export-subtitles", str(dest_dir)], timeout=timeout)
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        data = json.loads(proc.stdout)
+        return int(data.get("cutscene_lines") or 0), int(data.get("dialogue_lines") or 0)
+    except Exception:
+        return None
+
+
+def export_textmap_json_fast(
+    src_path: Path,
+    out_json: Path,
+    *,
+    timeout: int = 120,
+) -> int | None:
+    """Decode English TextMap directly from `.blk`/raw binary and write sorted `textmap_en.json`."""
+    bin_p = find_rust_bin()
+    if bin_p is None or not Path(src_path).is_file():
+        return None
+    try:
+        proc = _run_rust(["textmap", str(src_path), "--json-kv", str(out_json)], timeout=timeout)
+        if proc is None or proc.returncode != 0 or not Path(out_json).is_file():
+            return None
+        return int(json.loads(proc.stdout).get("count") or 0)
+    except Exception:
+        return None
+
+
+def parse_akpk_fast(pck_path: Path, *, timeout: int = 60) -> dict | None:
+    """Parse Wwise `.pck` AKPK entry tables natively in Rust (in-process FFI first, CLI fallback)."""
+    p = Path(pck_path)
+    if not p.is_file():
+        return None
+    lib = _load_ffi()
+    if lib is not None:
+        try:
+            pb = str(p).encode("utf-8")
+            out_ptr = ctypes.c_void_p()
+            out_len = ctypes.c_size_t()
+            rc = lib.og_parse_akpk_file(pb, len(pb), ctypes.byref(out_ptr), ctypes.byref(out_len))
+            if rc == 0:
+                raw = _read_and_free_buf(lib, out_ptr, out_len)
+                if raw:
+                    return json.loads(raw.decode("utf-8"))
+        except Exception:
+            pass
+    bin_p = find_rust_bin()
+    if bin_p is None:
+        return None
+    try:
+        proc = _run_rust(["pck-list", str(p), "--json"], timeout=timeout)
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        return json.loads(proc.stdout)
+    except Exception:
+        return None
+
+
+def parse_bnk_fast(bnk_path: Path, *, timeout: int = 60) -> dict | None:
+    """Parse Wwise `.bnk` BKHD/DIDX/DATA tables natively in Rust."""
+    bin_p = find_rust_bin()
+    if bin_p is None or not Path(bnk_path).is_file():
+        return None
+    try:
+        proc = _run_rust(["bnk-info", str(bnk_path), "--json"], timeout=timeout)
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        return json.loads(proc.stdout)
+    except Exception:
+        return None
+
+
+def index_local_voice_lines_fast(
+    files_root: Path,
+    ozam_path: Path,
+    *,
+    timeout: int = 120,
+) -> list[dict] | None:
+    """Index local `.pck` voice clips natively in parallel via Rust."""
+    bin_p = find_rust_bin()
+    if bin_p is None or not Path(files_root).is_dir() or not Path(ozam_path).is_file():
+        return None
+    try:
+        proc = _run_rust(
+            ["audio-index", str(files_root), "--map", str(ozam_path), "--mode", "voices", "--json"],
+            timeout=timeout,
+        )
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        rows = json.loads(proc.stdout)
+        for row in rows:
+            langs = row.get("langs") or {}
+            row["langs"] = {k: tuple(v) for k, v in langs.items()}
+        return rows
+    except Exception:
+        return None
+
+
+def index_local_audio_tracks_fast(
+    files_root: Path,
+    ozam_path: Path | None = None,
+    *,
+    timeout: int = 180,
+) -> dict | None:
+    """Single-pass parallel Wwise `.pck`/`.bnk` audio indexer in Rust."""
+    bin_p = find_rust_bin()
+    if bin_p is None or not Path(files_root).is_dir():
+        return None
+    try:
+        args = ["audio-index", str(files_root), "--mode", "tracks", "--json"]
+        if ozam_path is not None and Path(ozam_path).is_file():
+            args.extend(["--map", str(ozam_path)])
+        proc = _run_rust(args, timeout=timeout)
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        data = json.loads(proc.stdout)
+        for row in data.get("voices") or ():
+            langs = row.get("langs") or {}
+            row["langs"] = {k: tuple(v) for k, v in langs.items()}
+        return data
+    except Exception:
+        return None
+
+
+def scan_audio_groups_fast(
+    audio_root: Path,
+    ozam_path: Path | None = None,
+    *,
+    timeout: int = 120,
+) -> list[dict] | None:
+    """Parallel AKPK header scanner grouping audio packs natively in Rust."""
+    bin_p = find_rust_bin()
+    if bin_p is None or not Path(audio_root).exists():
+        return None
+    try:
+        args = ["audio-index", str(audio_root), "--mode", "groups", "--json"]
+        if ozam_path is not None and Path(ozam_path).is_file():
+            args.extend(["--map", str(ozam_path)])
+        proc = _run_rust(args, timeout=timeout)
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        rows = json.loads(proc.stdout)
+        for grp in rows:
+            grp["entries"] = [tuple(e) for e in (grp.get("entries") or ())]
+        return rows
+    except Exception:
+        return None
+
+
+def extract_pck_openzenless_fast(
+    source_path: Path,
+    out_dir: Path,
+    *,
+    ozam_path: Path | None = None,
+    limit: int = 0,
+    multi_pck: bool = False,
+    extract_bnk: bool = True,
+    decode_wav: bool = False,
+    timeout: int = 600,
+) -> dict | None:
+    """Extract a `.pck` or `.bnk` matching exact OpenGacha output layout natively in Rust."""
+    bin_p = find_rust_bin()
+    if bin_p is None or not Path(source_path).is_file():
+        return None
+    try:
+        args = [
+            "pck-extract",
+            str(source_path),
+            "--out", str(out_dir),
+            "--layout", "openzenless",
+            "--json",
+        ]
+        if ozam_path is not None and Path(ozam_path).is_file():
+            args.extend(["--map", str(ozam_path)])
+        if limit > 0:
+            args.extend(["--limit", str(int(limit))])
+        if multi_pck:
+            args.append("--multi-pck")
+        if extract_bnk:
+            args.append("--extract-bnk")
+        if decode_wav:
+            args.append("--wav")
+        proc = _run_rust(args, timeout=timeout)
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        return json.loads(proc.stdout).get("stats")
+    except Exception:
+        return None
+
+
+def extract_audio_entries_fast(
+    entries: list[tuple],
+    out_dir: Path,
+    *,
+    ozam_path: Path | None = None,
+    extract_bnk: bool = True,
+    decode_wav: bool = False,
+    timeout: int = 600,
+) -> dict | None:
+    """Extract selected audio entry tuples in parallel natively in Rust."""
+    bin_p = find_rust_bin()
+    if bin_p is None or not entries:
+        return None
+    jobs_tmp: Path | None = None
+    try:
+        payload = [
+            {
+                "pck_path": str(pck_s),
+                "offset": int(off),
+                "size": int(sz),
+                "rel_dest": str(rel_d),
+                "is_bnk": bool(is_bnk),
+            }
+            for pck_s, off, sz, rel_d, is_bnk in entries
+        ]
+        with tempfile.NamedTemporaryFile("w", suffix=".json", prefix="og_ajobs_", delete=False, encoding="utf-8") as tf:
+            jobs_tmp = Path(tf.name)
+            json.dump(payload, tf)
+        args = ["audio-extract-entries", "--jobs", str(jobs_tmp), "--out", str(out_dir), "--json"]
+        if ozam_path is not None and Path(ozam_path).is_file():
+            args.extend(["--map", str(ozam_path)])
+        if extract_bnk:
+            args.append("--extract-bnk")
+        if decode_wav:
+            args.append("--wav")
+        proc = _run_rust(args, timeout=timeout)
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        return json.loads(proc.stdout).get("stats")
+    except Exception:
+        return None
+    finally:
+        if jobs_tmp is not None:
+            jobs_tmp.unlink(missing_ok=True)
+
+
+def build_vfx_bundles_fast(
+    shared_dep_dir: Path,
+    items: list[dict],
+    *,
+    timeout: int = 180,
+) -> dict[str, str] | None:
+    """Build one or more `vfx_bundle.json` packages in parallel natively in Rust."""
+    bin_p = find_rust_bin()
+    if bin_p is None or not items:
+        return None
+    spec_tmp: Path | None = None
+    try:
+        payload = {
+            "shared_dep_dir": str(shared_dep_dir),
+            "items": [
+                {
+                    "eff_name": str(it["eff_name"]),
+                    "eff_dir": str(it["eff_dir"]),
+                    "raw_dir": str(it["raw_dir"]),
+                    "dep_dir": str(it["dep_dir"]),
+                    "allowed_names": list(it["allowed_names"]) if it.get("allowed_names") else None,
+                    "allow_unfiltered_dep_fallback": bool(it.get("allow_unfiltered_dep_fallback", True)),
+                }
+                for it in items
+            ],
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".json", prefix="og_vfx_spec_", delete=False, encoding="utf-8") as tf:
+            spec_tmp = Path(tf.name)
+            json.dump(payload, tf)
+        proc = _run_rust(["build-vfx-bundle", "--spec", str(spec_tmp)], timeout=timeout)
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        return json.loads(proc.stdout).get("bundles")
+    except Exception:
+        return None
+    finally:
+        if spec_tmp is not None:
+            spec_tmp.unlink(missing_ok=True)
+
+
+def diff_catalog_fast(
+    *,
+    block_names=(),
+    added_asset_hashes=None,
+    added_bundle_hashes=None,
+    shared_blocks_count: int | None = None,
+    old_res_dat: Path | None = None,
+    new_res_dat: Path | None = None,
+    char_index_path: Path | None = None,
+    entities_index_path: Path | None = None,
+    map_index_path: Path | None = None,
+    media_index_path: Path | None = None,
+    timeout: int = 120,
+) -> dict | None:
+    """Map changed `.blk`s / hashes onto on-disk OZ catalog JSONs natively in Rust."""
+    bin_p = find_rust_bin()
+    if bin_p is None:
+        return None
+    spec_tmp: Path | None = None
+    try:
+        payload: dict = {"block_names": [str(b) for b in (block_names or ())]}
+        if added_asset_hashes is not None:
+            payload["added_asset_hashes"] = [str(h) for h in added_asset_hashes]
+        if added_bundle_hashes is not None:
+            payload["added_bundle_hashes"] = [str(h) for h in added_bundle_hashes]
+        if shared_blocks_count is not None:
+            payload["shared_blocks_count"] = int(shared_blocks_count)
+        if old_res_dat is not None:
+            payload["old_res_dat"] = str(old_res_dat)
+        if new_res_dat is not None:
+            payload["new_res_dat"] = str(new_res_dat)
+        if char_index_path is not None:
+            payload["char_index_path"] = str(char_index_path)
+        if entities_index_path is not None:
+            payload["entities_index_path"] = str(entities_index_path)
+        if map_index_path is not None:
+            payload["map_index_path"] = str(map_index_path)
+        if media_index_path is not None:
+            payload["media_index_path"] = str(media_index_path)
+        with tempfile.NamedTemporaryFile("w", suffix=".json", prefix="og_diff_", delete=False, encoding="utf-8") as tf:
+            spec_tmp = Path(tf.name)
+            json.dump(payload, tf)
+        proc = _run_rust(["diff-catalog", "--spec", str(spec_tmp)], timeout=timeout)
+        if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        return json.loads(proc.stdout)
+    except Exception:
+        return None
+    finally:
+        if spec_tmp is not None:
+            spec_tmp.unlink(missing_ok=True)
+
+
+def decode_ogobj_bytes(buf: bytes) -> dict | None:
+    """Decode compact `OGOBJ01` bytes returned by `opengacha-rs decode-obj --stdout`."""
+    if not buf or len(buf) < 40 or buf[:8] != b"OGOBJ01\x00":
+        return None
+    flags, n_verts, n_indices, cx, cy, cz, radius, bmin_y = struct.unpack_from("<III5f", buf, 8)
+    has_uvs = bool(flags & 1)
+    pos = 40
+    pos_bytes = n_verts * 3 * 4
+    uv_bytes = (n_verts * 2 * 4) if has_uvs else 0
+    idx_bytes = n_indices * 4
+    if pos + pos_bytes + uv_bytes + idx_bytes > len(buf):
+        return None
+    try:
+        import numpy as np  # type: ignore
+
+        positions = np.frombuffer(buf, dtype=np.float32, count=n_verts * 3, offset=pos).reshape((n_verts, 3)).copy()
+        pos += pos_bytes
+        uvs = None
+        if has_uvs:
+            uvs = np.frombuffer(buf, dtype=np.float32, count=n_verts * 2, offset=pos).reshape((n_verts, 2)).copy()
+            pos += uv_bytes
+        indices = np.frombuffer(buf, dtype=np.uint32, count=n_indices, offset=pos).copy()
+        center = np.array([cx, cy, cz], dtype=np.float32)
+    except ImportError:
+        positions = list(struct.unpack_from(f"<{n_verts * 3}f", buf, pos))
+        pos += pos_bytes
+        uvs = None
+        if has_uvs:
+            uvs = list(struct.unpack_from(f"<{n_verts * 2}f", buf, pos))
+            pos += uv_bytes
+        indices = list(struct.unpack_from(f"<{n_indices}I", buf, pos))
+        center = (cx, cy, cz)
+    return {
+        "has_uvs": has_uvs,
+        "n_verts": int(n_verts),
+        "n_indices": int(n_indices),
+        "center": center,
+        "radius": float(radius),
+        "bmin_y": float(bmin_y),
+        "positions": positions,
+        "uvs": uvs,
+        "indices": indices,
+    }
+
+
+def decode_obj_fast(
+    path: Path,
+    *,
+    mode: str = "scene",
+    min_bytes: int = 65_536,
+    timeout: int = 60,
+) -> dict | None:
+    """Stream-decode a Wavefront `.obj` file natively via FFI or `opengacha-rs decode-obj --stdout`."""
+    p = Path(path)
+    try:
+        st_size = p.stat().st_size
+    except OSError:
+        return None
+    lib = _load_ffi()
+    if lib is not None:
+        try:
+            pb = str(p).encode("utf-8")
+            mv = 1 if mode == "vfx" else 0
+            op = ctypes.c_void_p()
+            ol = ctypes.c_size_t(0)
+            if lib.og_decode_obj_file(pb, len(pb), mv, ctypes.byref(op), ctypes.byref(ol)) == 0:
+                raw = _read_and_free_buf(lib, op, ol)
+                if raw:
+                    decoded = decode_ogobj_bytes(raw)
+                    if decoded is not None:
+                        return decoded
+        except Exception:
+            pass
+    if min_bytes > 0 and st_size < min_bytes:
+        return None
+    bin_p = find_rust_bin()
+    if bin_p is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [str(bin_p), "decode-obj", str(p), "--mode", mode, "--stdout"],
+            capture_output=True,
+            text=False,
+            timeout=timeout,
+            **cfg.subprocess_no_window_kwargs(),
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        return decode_ogobj_bytes(proc.stdout)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Phase 16-20 In-Process FFI & CLI Wrappers
+# ---------------------------------------------------------------------------
+def xxh64_ffi(data: bytes, seed: int = 0) -> int | None:
+    lib = _load_ffi()
+    if lib is None:
+        return None
+    try:
+        return int(lib.og_xxh64(data, len(data), int(seed)))
+    except Exception:
+        return None
+
+
+def wwise_fnv1_64_ffi(text: str) -> int | None:
+    lib = _load_ffi()
+    if lib is None:
+        return None
+    try:
+        b = text.encode("utf-8")
+        return int(lib.og_wwise_fnv1_64(b, len(b)))
+    except Exception:
+        return None
+
+
+def wwise_fnv1_32_ffi(text: str) -> int | None:
+    lib = _load_ffi()
+    if lib is None:
+        return None
+    try:
+        b = text.encode("utf-8")
+        return int(lib.og_wwise_fnv1_32(b, len(b)))
+    except Exception:
+        return None
+
+
+def parse_zzz_flatbuffer_textmap_ffi(buf: bytes, limit: int = 0) -> dict[str, str] | None:
+    lib = _load_ffi()
+    if lib is None or not buf:
+        return None
+    try:
+        op = ctypes.c_void_p()
+        ol = ctypes.c_size_t(0)
+        if lib.og_parse_textmap_bytes(buf, len(buf), int(max(0, limit)), ctypes.byref(op), ctypes.byref(ol)) != 0:
+            return None
+        data = json.loads(_read_and_free_buf(lib, op, ol).decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def eval_skeleton_frame_ffi(
+    n_bones: int,
+    parents,
+    is_primary_tree,
+    u_rest,
+    u_rest_local,
+    inv_u_rest,
+    pos_time_off,
+    pos_time_len,
+    pos_val_off,
+    rot_time_off,
+    rot_time_len,
+    rot_val_off,
+    scl_time_off,
+    scl_time_len,
+    scl_val_off,
+    bone_eval_t,
+    bone_rm_mode,
+    bone_y_off,
+    bone_x_off,
+    bone_z_off,
+    all_times,
+    all_vec3,
+    all_quat,
+    pos_scale: float,
+    rm_on: bool,
+    display_scale: float,
+    primary_bones,
+    out_worlds,
+    out_delta_mats,
+) -> bool:
+    lib = _load_ffi()
+    if lib is None or n_bones <= 0:
+        return False
+    try:
+        rc = lib.og_eval_skeleton_frame(
+            int(n_bones),
+            parents.ctypes.data,
+            is_primary_tree.ctypes.data,
+            u_rest.ctypes.data,
+            u_rest_local.ctypes.data,
+            inv_u_rest.ctypes.data,
+            pos_time_off.ctypes.data,
+            pos_time_len.ctypes.data,
+            pos_val_off.ctypes.data,
+            rot_time_off.ctypes.data,
+            rot_time_len.ctypes.data,
+            rot_val_off.ctypes.data,
+            scl_time_off.ctypes.data,
+            scl_time_len.ctypes.data,
+            scl_val_off.ctypes.data,
+            bone_eval_t.ctypes.data,
+            bone_rm_mode.ctypes.data,
+            bone_y_off.ctypes.data,
+            bone_x_off.ctypes.data,
+            bone_z_off.ctypes.data,
+            all_times.ctypes.data if all_times.size else None,
+            int(all_times.size),
+            all_vec3.ctypes.data if all_vec3.size else None,
+            int(all_vec3.size),
+            all_quat.ctypes.data if all_quat.size else None,
+            int(all_quat.size),
+            float(pos_scale),
+            1 if rm_on else 0,
+            float(display_scale),
+            primary_bones.ctypes.data if primary_bones.size else None,
+            int(primary_bones.size),
+            out_worlds.ctypes.data,
+            out_delta_mats.ctypes.data,
+        )
+        return rc == 0
+    except Exception:
+        return False
+
+
+def build_gpu_bone_palette_ffi(
+    delta_mats,
+    n_bones: int,
+    skin_jbones,
+    skin_rest_mats,
+    skin_offsets,
+    skin_counts,
+    ident_row: int,
+    out_palette,
+    palette_rows: int,
+) -> bool:
+    lib = _load_ffi()
+    if lib is None or n_bones <= 0:
+        return False
+    try:
+        rc = lib.og_build_gpu_bone_palette(
+            delta_mats.ctypes.data,
+            int(n_bones),
+            skin_jbones.ctypes.data if skin_jbones.size else None,
+            int(skin_jbones.size),
+            skin_rest_mats.ctypes.data if skin_rest_mats.size else None,
+            skin_offsets.ctypes.data if skin_offsets.size else None,
+            skin_counts.ctypes.data if skin_counts.size else None,
+            int(skin_counts.size),
+            int(ident_row),
+            out_palette.ctypes.data,
+            int(palette_rows),
+        )
+        return rc == 0
+    except Exception:
+        return False
+
+
+def skin_mesh_kbone_ffi(bind_pos, bind_nrm, joints, weights, skin_mats, out_pos, out_nrm) -> bool:
+    lib = _load_ffi()
+    if lib is None:
+        return False
+    try:
+        n_verts = int(bind_pos.shape[0])
+        k_infl = int(joints.shape[1]) if joints.ndim == 2 else 0
+        n_skin = int(skin_mats.shape[0])
+        if n_verts == 0:
+            return True
+        rc = lib.og_skin_mesh_kbone(
+            bind_pos.ctypes.data,
+            bind_nrm.ctypes.data,
+            joints.ctypes.data,
+            weights.ctypes.data,
+            n_verts,
+            k_infl,
+            skin_mats.ctypes.data,
+            n_skin,
+            out_pos.ctypes.data,
+            out_nrm.ctypes.data,
+        )
+        return rc == 0
+    except Exception:
+        return False
+
+
+def skin_mesh_2bone_legacy_ffi(rest_pos, rest_nrm, bi0, bi1, w0, w1, delta_mats, out_pos, out_nrm) -> bool:
+    lib = _load_ffi()
+    if lib is None:
+        return False
+    try:
+        n_verts = int(rest_pos.shape[0])
+        n_bones = int(delta_mats.shape[0])
+        if n_verts == 0:
+            return True
+        rc = lib.og_skin_mesh_2bone_legacy(
+            rest_pos.ctypes.data,
+            rest_nrm.ctypes.data,
+            bi0.ctypes.data,
+            bi1.ctypes.data,
+            w0.ctypes.data,
+            w1.ctypes.data,
+            n_verts,
+            delta_mats.ctypes.data,
+            n_bones,
+            out_pos.ctypes.data,
+            out_nrm.ctypes.data,
+        )
+        return rc == 0
+    except Exception:
+        return False
+
+
+def apply_morph_targets_ffi(bind_pos, target_deltas, target_weights, out_pos) -> bool:
+    lib = _load_ffi()
+    if lib is None:
+        return False
+    try:
+        n_verts = int(bind_pos.shape[0])
+        n_targets = int(target_weights.shape[0])
+        rc = lib.og_apply_morph_targets(
+            bind_pos.ctypes.data,
+            target_deltas.ctypes.data if target_deltas.size else None,
+            target_weights.ctypes.data if target_weights.size else None,
+            n_targets,
+            n_verts,
+            out_pos.ctypes.data,
+        )
+        return rc == 0
+    except Exception:
+        return False
+
+
+class OzamFfiHandle:
+    """In-process Rust-backed `.ozam` handle with lazy Python materialization."""
+
+    def __init__(self, lib, handle: int):
+        self._lib = lib
+        self._handle = ctypes.c_void_p(handle)
+
+    @classmethod
+    def open(cls, path: Path) -> OzamFfiHandle | None:
+        lib = _load_ffi()
+        if lib is None:
+            return None
+        try:
+            pb = str(Path(path)).encode("utf-8")
+            h = lib.og_ozam_open(pb, len(pb))
+            if not h:
+                return None
+            return cls(lib, h)
+        except Exception:
+            return None
+
+    def close(self) -> None:
+        if self._handle and self._lib is not None:
+            try:
+                self._lib.og_ozam_close(self._handle)
+            except Exception:
+                pass
+            self._handle = ctypes.c_void_p(0)
+
+    def __del__(self):
+        self.close()
+
+    def lookup_key(self, key: str) -> tuple[str, str] | None:
+        if not self._handle:
+            return None
+        kb = key.encode("utf-8")
+        op = ctypes.c_void_p()
+        ol = ctypes.c_size_t(0)
+        rc = self._lib.og_ozam_lookup_key(self._handle, kb, len(kb), ctypes.byref(op), ctypes.byref(ol))
+        if rc != 1:
+            return None
+        raw = _read_and_free_buf(self._lib, op, ol).decode("utf-8", errors="replace")
+        rel, _, lang = raw.partition("\x00")
+        return rel, lang
+
+    def stats(self) -> dict | None:
+        if not self._handle:
+            return None
+        op = ctypes.c_void_p()
+        ol = ctypes.c_size_t(0)
+        if self._lib.og_ozam_stats_json(self._handle, ctypes.byref(op), ctypes.byref(ol)) != 0:
+            return None
+        return json.loads(_read_and_free_buf(self._lib, op, ol).decode("utf-8"))
+
+    def dump_all(self) -> tuple[list[str], dict[int, tuple[int, int]], dict[str, str]] | None:
+        if not self._handle:
+            return None
+        op = ctypes.c_void_p()
+        ol = ctypes.c_size_t(0)
+        if self._lib.og_ozam_dump_binary(self._handle, ctypes.byref(op), ctypes.byref(ol)) != 0:
+            return None
+        body = _read_and_free_buf(self._lib, op, ol)
+        bpos = 0
+        paths_len = struct.unpack_from("<I", body, bpos)[0]
+        bpos += 4
+        paths_raw = body[bpos : bpos + paths_len].decode("utf-8")
+        paths = paths_raw.split("\n") if paths_raw else []
+        bpos += paths_len
+        ext_cnt = struct.unpack_from("<I", body, bpos)[0]
+        bpos += 4
+        ext_end = bpos + ext_cnt * 13
+        ext_keys = {h: (p_idx, l_idx) for h, p_idx, l_idx in struct.iter_unpack("<QIB", body[bpos:ext_end])}
+        bpos = ext_end
+        wem_len = struct.unpack_from("<I", body, bpos)[0]
+        bpos += 4
+        wem_keys = json.loads(body[bpos : bpos + wem_len].decode("utf-8")) if wem_len else {}
+        return paths, ext_keys, wem_keys
+
+
+def load_game_materials_fast(model_dir: Path) -> dict[str, dict] | None:
+    lib = _load_ffi()
+    pb = str(Path(model_dir)).encode("utf-8")
+    raw_json: bytes | None = None
+    if lib is not None:
+        try:
+            op = ctypes.c_void_p()
+            ol = ctypes.c_size_t(0)
+            if lib.og_load_game_materials(pb, len(pb), ctypes.byref(op), ctypes.byref(ol)) == 0:
+                raw_json = _read_and_free_buf(lib, op, ol)
+        except Exception:
+            raw_json = None
+    if raw_json is None:
+        proc = _run_rust(["load-materials", str(Path(model_dir))], timeout=60)
+        if proc is not None and proc.returncode == 0 and proc.stdout.strip().startswith("{"):
+            raw_json = proc.stdout.encode("utf-8")
+    if raw_json is None:
+        return None
+    try:
+        mats = json.loads(raw_json.decode("utf-8"))
+        if not isinstance(mats, dict):
+            return None
+        for info in mats.values():
+            if not isinstance(info, dict):
+                continue
+            for tk in ("color", "rim_color", "shallow_tint", "shadow_tint", "spec_color"):
+                if isinstance(info.get(tk), list):
+                    info[tk] = tuple(info[tk])
+        return mats
+    except Exception:
+        return None
+
+
+def resolve_material_textures_fast(dest_dir: Path, tex_pathid_json: Path) -> tuple[dict[str, str], list[str], list[str]] | None:
+    lib = _load_ffi()
+    raw_json: bytes | None = None
+    if lib is not None:
+        try:
+            db = str(Path(dest_dir)).encode("utf-8")
+            tb = str(Path(tex_pathid_json)).encode("utf-8")
+            op = ctypes.c_void_p()
+            ol = ctypes.c_size_t(0)
+            if lib.og_resolve_material_textures(db, len(db), tb, len(tb), ctypes.byref(op), ctypes.byref(ol)) == 0:
+                raw_json = _read_and_free_buf(lib, op, ol)
+        except Exception:
+            raw_json = None
+    if raw_json is None:
+        proc = _run_rust(["resolve-mat-tex", str(Path(dest_dir)), "--tex-pathid", str(Path(tex_pathid_json))], timeout=60)
+        if proc is not None and proc.returncode == 0 and proc.stdout.strip().startswith("{"):
+            raw_json = proc.stdout.encode("utf-8")
+    if raw_json is None:
+        return None
+    try:
+        doc = json.loads(raw_json.decode("utf-8"))
+        return dict(doc.get("mat_to_tex") or {}), list(doc.get("needed_blks") or []), list(doc.get("needed_tex") or [])
+    except Exception:
+        return None
+
+
+def collect_ordered_blks_fast(
+    game_root: Path,
+    files_root: Path,
+    blk_dirs: list[Path],
+) -> tuple[Path, list[Path], dict[str, tuple[int, float]]] | None:
+    lib = _load_ffi()
+    raw_json: bytes | None = None
+    if lib is not None:
+        try:
+            gb = str(Path(game_root)).encode("utf-8")
+            fb = str(Path(files_root)).encode("utf-8")
+            bb = json.dumps([str(Path(d)) for d in blk_dirs]).encode("utf-8")
+            op = ctypes.c_void_p()
+            ol = ctypes.c_size_t(0)
+            if lib.og_scan_blocks_prio(gb, len(gb), fb, len(fb), bb, len(bb), ctypes.byref(op), ctypes.byref(ol)) == 0:
+                raw_json = _read_and_free_buf(lib, op, ol)
+        except Exception:
+            raw_json = None
+    if raw_json is None:
+        args = ["scan-blocks", str(Path(game_root)), "--files-root", str(Path(files_root))]
+        for d in blk_dirs:
+            args.extend(["--blk-dir", str(Path(d))])
+        proc = _run_rust(args, timeout=60)
+        if proc is not None and proc.returncode == 0 and proc.stdout.strip().startswith("{"):
+            raw_json = proc.stdout.encode("utf-8")
+    if raw_json is None:
+        return None
+    try:
+        doc = json.loads(raw_json.decode("utf-8"))
+        cbase = Path(doc["common_base"])
+        ordered = [Path(p) for p in (doc.get("ordered") or [])]
+        prio = {k: (int(v[0]), float(v[1])) for k, v in (doc.get("prio_lookup") or {}).items()}
+        return cbase, ordered, prio
+    except Exception:
+        return None
+
+
+def dir_stats_fast(paths: list[Path]) -> list[dict] | None:
+    if not paths:
+        return []
+    lib = _load_ffi()
+    raw_json: bytes | None = None
+    if lib is not None:
+        try:
+            pb = json.dumps([str(Path(p)) for p in paths]).encode("utf-8")
+            op = ctypes.c_void_p()
+            ol = ctypes.c_size_t(0)
+            if lib.og_dir_sizes(pb, len(pb), ctypes.byref(op), ctypes.byref(ol)) == 0:
+                raw_json = _read_and_free_buf(lib, op, ol)
+        except Exception:
+            raw_json = None
+    if raw_json is None:
+        proc = _run_rust(["dir-sizes", *[str(Path(p)) for p in paths]], timeout=120)
+        if proc is not None and proc.returncode == 0 and proc.stdout.strip().startswith("["):
+            raw_json = proc.stdout.encode("utf-8")
+    if raw_json is None:
+        return None
+    try:
+        data = json.loads(raw_json.decode("utf-8"))
+        return data if isinstance(data, list) else None
+    except Exception:
+        return None
+
+
+def extract_apk_blks_fast(apk_path: Path, extract_root: Path, *, timeout: int = 300) -> dict | None:
+    proc = _run_rust(["extract-apk-blks", str(Path(apk_path)), str(Path(extract_root))], timeout=timeout)
+    if proc is None or proc.returncode != 0 or not proc.stdout.strip().startswith("{"):
+        return None
+    try:
+        doc = json.loads(proc.stdout)
+        return doc if isinstance(doc, dict) else None
+    except Exception:
+        return None
+
+
+def validate_zzz_index_fast(
+    map_dir: Path,
+    *,
+    game_root: Path | None = None,
+    files_root: Path | None = None,
+    blk_dirs: list[Path] | None = None,
+    cab_bin: Path | None = None,
+    target_base_win: str | None = None,
+    sections_file: Path | None = None,
+    fix: bool = True,
+    allow_scan: bool = True,
+    timeout: int = 300,
+) -> dict | None:
+    args = ["validate-zzz-index", str(Path(map_dir))]
+    if game_root is not None:
+        args.extend(["--game-root", str(Path(game_root))])
+    if files_root is not None:
+        args.extend(["--files-root", str(Path(files_root))])
+    for d in (blk_dirs or ()):
+        args.extend(["--blk-dir", str(Path(d))])
+    if cab_bin is not None:
+        args.extend(["--cab-bin", str(Path(cab_bin))])
+    if target_base_win:
+        args.extend(["--target-base", target_base_win])
+    if sections_file is not None:
+        args.extend(["--sections-file", str(Path(sections_file))])
+    if not fix:
+        args.append("--no-fix")
+    if not allow_scan:
+        args.append("--no-scan")
+    proc = _run_rust(args, timeout=timeout)
+    if proc is None or proc.returncode != 0 or not proc.stdout.strip().startswith("{"):
+        return None
+    try:
+        doc = json.loads(proc.stdout)
+        return doc if isinstance(doc, dict) else None
+    except Exception:
+        return None
+
+
+def bundle_prebuilt_index_fast(
+    map_dir: Path,
+    out_zip: Path,
+    *,
+    game_root: Path | None = None,
+    files_root: Path | None = None,
+    blk_dirs: list[Path] | None = None,
+    cab_bin: Path | None = None,
+    target_base_win: str | None = None,
+    sections_file: Path | None = None,
+    res_dat_cache: Path | None = None,
+    timeout: int = 300,
+) -> Path | None:
+    args = ["bundle-prebuilt-index", str(Path(map_dir)), "--out", str(Path(out_zip))]
+    if game_root is not None:
+        args.extend(["--game-root", str(Path(game_root))])
+    if files_root is not None:
+        args.extend(["--files-root", str(Path(files_root))])
+    for d in (blk_dirs or ()):
+        args.extend(["--blk-dir", str(Path(d))])
+    if cab_bin is not None:
+        args.extend(["--cab-bin", str(Path(cab_bin))])
+    if target_base_win:
+        args.extend(["--target-base", target_base_win])
+    if sections_file is not None:
+        args.extend(["--sections-file", str(Path(sections_file))])
+    if res_dat_cache is not None:
+        args.extend(["--res-dat-cache", str(Path(res_dat_cache))])
+    proc = _run_rust(args, timeout=timeout)
+    if proc is None or proc.returncode != 0:
+        return None
+    return Path(out_zip) if Path(out_zip).is_file() else None
+
+
+def build_zzz_supplementary_fast(map_dir: Path, *, timeout: int = 300) -> dict | None:
+    proc = _run_rust(["build-zzz-supplementary", str(Path(map_dir))], timeout=timeout)
+    if proc is None or proc.returncode != 0 or not proc.stdout.strip().startswith("{"):
+        return None
+    try:
+        doc = json.loads(proc.stdout)
+        return doc if isinstance(doc, dict) else None
+    except Exception:
+        return None
+
+
+def catalog_op_fast(op: str, payload: dict | list, textmap_names_path: Path | None = None):
+    lib = _load_ffi()
+    if lib is None:
+        return None
+    try:
+        ob = op.encode("utf-8")
+        pb = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        tb = str(Path(textmap_names_path)).encode("utf-8") if textmap_names_path else b""
+        op_ptr = ctypes.c_void_p()
+        ol = ctypes.c_size_t(0)
+        rc = lib.og_catalog_dispatch(ob, len(ob), pb, len(pb), tb if tb else None, len(tb), ctypes.byref(op_ptr), ctypes.byref(ol))
+        if rc != 0:
+            return None
+        return json.loads(_read_and_free_buf(lib, op_ptr, ol).decode("utf-8"))
+    except Exception:
+        return None
+
+
+def search_textmap_fast(kv: dict[str, str], query: str, mode: str = "all", limit: int = 300) -> list[tuple[str, str]] | None:
+    lib = _load_ffi()
+    if lib is None:
+        return None
+    try:
+        kb = json.dumps(kv, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        qb = str(query or "").encode("utf-8")
+        mb = str(mode or "all").encode("utf-8")
+        op = ctypes.c_void_p()
+        ol = ctypes.c_size_t(0)
+        if lib.og_search_textmap_json(kb, len(kb), qb, len(qb), mb, len(mb), max(1, int(limit or 300)), ctypes.byref(op), ctypes.byref(ol)) != 0:
+            return None
+        rows = json.loads(_read_and_free_buf(lib, op, ol).decode("utf-8"))
+        return [(str(r[0]), str(r[1])) for r in rows]
+    except Exception:
+        return None
+
+
+def export_textmap_subset_fast(rows: list[tuple[str, str]], out_path: Path, fmt: str = "json") -> Path | None:
+    bin_p = find_rust_bin()
+    if bin_p is None:
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="og_tm_sub_") as td:
+            inp = Path(td) / "rows.json"
+            inp.write_text(json.dumps([[str(k), str(v)] for k, v in rows], ensure_ascii=False), encoding="utf-8")
+            proc = _run_rust(["textmap-export-subset", "--input", str(inp), "--out", str(Path(out_path)), "--fmt", str(fmt or "")], timeout=60)
+            if proc is not None and proc.returncode == 0 and Path(out_path).is_file():
+                return Path(out_path)
+    except Exception:
+        pass
+    return None
+
+
+def sha256_file_ffi(path: str | Path) -> str | None:
+    lib = _load_ffi()
+    if lib is None:
+        return None
+    try:
+        pb = str(Path(path)).encode("utf-8")
+        op = ctypes.c_void_p()
+        ol = ctypes.c_size_t(0)
+        if lib.og_sha256_file(pb, len(pb), ctypes.byref(op), ctypes.byref(ol)) != 0:
+            return None
+        return _read_and_free_buf(lib, op, ol).decode("ascii")
+    except Exception:
+        return None
+
+
+def sanitize_text_ffi(text: str, home_dir: str, username: str) -> str | None:
+    lib = _load_ffi()
+    if lib is None:
+        return None
+    try:
+        tb = text.encode("utf-8", errors="replace")
+        hb = home_dir.encode("utf-8", errors="replace")
+        ub = username.encode("utf-8", errors="replace")
+        op = ctypes.c_void_p()
+        ol = ctypes.c_size_t(0)
+        if lib.og_sanitize_text(tb, len(tb), hb, len(hb), ub, len(ub), ctypes.byref(op), ctypes.byref(ol)) != 0:
+            return None
+        return _read_and_free_buf(lib, op, ol).decode("utf-8", errors="replace")
     except Exception:
         return None

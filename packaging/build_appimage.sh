@@ -28,6 +28,10 @@ if [ -x "$ROOT/target/release/opengacha-rs" ]; then
   cp "$ROOT/target/release/opengacha-rs" "$APPDIR/usr/share/opengacha/bin/opengacha-rs"
   chmod +x "$APPDIR/usr/share/opengacha/bin/opengacha-rs"
 fi
+if [ -f "$ROOT/target/release/libopengacha_ffi.so" ]; then
+  mkdir -p "$APPDIR/usr/share/opengacha/bin"
+  cp "$ROOT/target/release/libopengacha_ffi.so" "$APPDIR/usr/share/opengacha/bin/libopengacha_ffi.so"
+fi
 find "$APPDIR/usr/share/opengacha" -name "__pycache__" -type d -exec rm -rf {} +
 find "$APPDIR/usr/share/opengacha" -name "*.py[cod]" -delete
 

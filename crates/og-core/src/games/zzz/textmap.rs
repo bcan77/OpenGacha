@@ -155,6 +155,388 @@ pub fn parse_zzz_flatbuffer_textmap(buf: &[u8], limit: usize) -> Vec<(String, St
     out
 }
 
+/// Check if the first 5 values look like an English TextMap matching `openzenless/indexer.py`.
+pub fn is_english_textmap_sample(entries: &[(String, String)]) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    let sample: Vec<&str> = entries.iter().take(5).map(|(_, v)| v.as_str()).collect();
+    if sample.iter().any(|v| {
+        matches!(
+            *v,
+            "Player Details" | "Check Info" | "Edit Note" | "Add Friend" | "Block Chat"
+        )
+    }) {
+        return true;
+    }
+    let mut ascii_letters = 0usize;
+    let mut non_ascii = 0usize;
+    for v in sample {
+        for ch in v.chars() {
+            if ch.is_ascii_alphabetic() {
+                ascii_letters += 1;
+            } else if (ch as u32) > 127 {
+                non_ascii += 1;
+            }
+        }
+    }
+    ascii_letters >= 15 && non_ascii == 0
+}
+
+fn json_escape_ascii_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0C' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c if (c as u32) > 127 => {
+                use std::fmt::Write as _;
+                let mut buf = [0u16; 2];
+                for u in c.encode_utf16(&mut buf) {
+                    let _ = write!(out, "\\u{u:04x}");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Serialize a `serde_json::Value` identically to Python `json.dumps(obj, indent=2)` (`ensure_ascii=True`).
+pub fn to_python_json_pretty_ascii(v: &serde_json::Value) -> String {
+    fn write_val(v: &serde_json::Value, depth: usize, out: &mut String) {
+        match v {
+            serde_json::Value::Null => out.push_str("null"),
+            serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            serde_json::Value::Number(n) => out.push_str(&n.to_string()),
+            serde_json::Value::String(s) => json_escape_ascii_str(s, out),
+            serde_json::Value::Array(arr) => {
+                if arr.is_empty() {
+                    out.push_str("[]");
+                    return;
+                }
+                out.push_str("[\n");
+                for (i, item) in arr.iter().enumerate() {
+                    for _ in 0..(depth + 1) {
+                        out.push_str("  ");
+                    }
+                    write_val(item, depth + 1, out);
+                    if i + 1 < arr.len() {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+                for _ in 0..depth {
+                    out.push_str("  ");
+                }
+                out.push(']');
+            }
+            serde_json::Value::Object(map) => {
+                if map.is_empty() {
+                    out.push_str("{}");
+                    return;
+                }
+                out.push_str("{\n");
+                let len = map.len();
+                for (i, (k, val)) in map.iter().enumerate() {
+                    for _ in 0..(depth + 1) {
+                        out.push_str("  ");
+                    }
+                    json_escape_ascii_str(k, out);
+                    out.push_str(": ");
+                    write_val(val, depth + 1, out);
+                    if i + 1 < len {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+                for _ in 0..depth {
+                    out.push_str("  ");
+                }
+                out.push('}');
+            }
+        }
+    }
+    let mut out = String::new();
+    write_val(v, 0, &mut out);
+    out
+}
+
+/// Build `oz_textmap_names.json` object matching `openzenless/indexer.py::build_textmap_catalog_names`.
+pub fn build_textmap_catalog_names(entries: &[(String, String)], blk_rel: &str) -> serde_json::Value {
+    use regex::Regex;
+    use serde_json::json;
+    use std::collections::{BTreeMap, HashMap};
+
+    let mut kv: HashMap<&str, &str> = HashMap::with_capacity(entries.len());
+    for (k, v) in entries {
+        kv.insert(k.as_str(), v.as_str());
+    }
+
+    let rx_weng = Regex::new(r"^Item_(Weapon_[A-Za-z0-9_]+)_Name$").unwrap();
+    let rx_wid4 = Regex::new(r"^Weapon_[ABS]_(\d{4})$").unwrap();
+    let rx_av = Regex::new(r"^(Avatar_(?:Male|Female)_Size\d+_[A-Za-z0-9]+)_(?:En_)?FullName$").unwrap();
+    let rx_cs = Regex::new(r"^CS\d").unwrap();
+
+    let mut wengines: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let mut avatars: BTreeMap<String, String> = BTreeMap::new();
+    let mut cs_count = 0usize;
+
+    for (&k, &v) in &kv {
+        if k.starts_with("CS_") || k.starts_with("Cutscene") || rx_cs.is_match(k) {
+            cs_count += 1;
+        }
+        if !v.is_empty() {
+            if let Some(cap) = rx_weng.captures(k) {
+                let wid = &cap[1];
+                let mut owner = String::new();
+                if let Some(m_id) = rx_wid4.captures(wid) {
+                    let aid = &m_id[1];
+                    if let Some(&prof) = kv.get(format!("Profile_323{aid}_name").as_str()) {
+                        if let Some(rest) = prof.strip_prefix("Agent Avatar:") {
+                            owner = rest.trim().to_string();
+                        }
+                    }
+                    if owner.is_empty() {
+                        if let Some(&s) = kv.get(format!("Partner_Name_{aid}").as_str()) {
+                            owner = s.trim().to_string();
+                        }
+                    }
+                    if owner.is_empty() {
+                        if let Some(&s) = kv.get(format!("Chat_PartnerName_{aid}").as_str()) {
+                            owner = s.trim().to_string();
+                        }
+                    }
+                    if owner.is_empty() {
+                        if let Some(&s) = kv.get(format!("Arcade_Player_Name_10{aid}").as_str()) {
+                            owner = s.trim().to_string();
+                        }
+                    }
+                }
+                wengines.insert(wid.to_string(), json!({"name": v, "owner": owner}));
+            }
+            if let Some(cap) = rx_av.captures(k) {
+                let av = cap[1].to_string();
+                if k.contains("_En_FullName") {
+                    avatars.entry(av).or_insert_with(|| v.to_string());
+                } else {
+                    avatars.insert(av, v.to_string());
+                }
+            }
+        }
+    }
+
+    // Preserve insertion order when emitting via `to_python_json_pretty_ascii` (serde_json::Map is BTreeMap)
+    let mut doc = serde_json::Map::new();
+    doc.insert("version".to_string(), json!(1));
+    doc.insert("textmap_en_blk".to_string(), json!(blk_rel));
+    doc.insert("total_text_entries".to_string(), json!(kv.len()));
+    doc.insert("cutscene_subtitle_count".to_string(), json!(cs_count));
+    doc.insert("wengines".to_string(), json!(wengines));
+    doc.insert("avatars".to_string(), json!(avatars));
+    serde_json::Value::Object(doc)
+}
+
+/// Export `cutscene_subtitles_en.json`, `cutscene_subtitles_en.txt`, and `dialogue_subtitles_en.json`.
+pub fn export_subtitles_from_entries(
+    entries: &[(String, String)],
+    dest_dir: &std::path::Path,
+) -> crate::Result<(usize, usize)> {
+    use regex::Regex;
+    use std::collections::BTreeMap;
+    use std::fs;
+
+    let mut kv: BTreeMap<&str, &str> = BTreeMap::new();
+    for (k, v) in entries {
+        kv.insert(k.as_str(), v.as_str());
+    }
+    let rx_cs = Regex::new(r"^CS\d").unwrap();
+    let mut cs_groups: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut dialogue_lines: BTreeMap<String, String> = BTreeMap::new();
+    let mut cs_total = 0usize;
+
+    for (k, v) in kv {
+        if k.starts_with("CS_") || k.starts_with("Cutscene") || rx_cs.is_match(k) {
+            let mut parts = k.split('_');
+            let grp_k = match (parts.next(), parts.next(), parts.next()) {
+                (Some(a), Some(b), Some(c)) => format!("{a}_{b}_{c}"),
+                _ => k.split('_').next().unwrap_or(k).to_string(),
+            };
+            cs_groups
+                .entry(grp_k)
+                .or_default()
+                .insert(k.to_string(), v.to_string());
+            cs_total += 1;
+        } else if !v.is_empty()
+            && (k.starts_with("Main_")
+                || k.starts_with("GalGame_")
+                || k.starts_with("PartnerTalk_")
+                || k.starts_with("Side_")
+                || k.starts_with("Companion_")
+                || k.starts_with("Comic_"))
+        {
+            dialogue_lines.insert(k.to_string(), v.to_string());
+        }
+    }
+
+    fs::create_dir_all(dest_dir)?;
+    let write_atomic = |name: &str, bytes: &[u8]| -> crate::Result<()> {
+        let target = dest_dir.join(name);
+        let tmp = dest_dir.join(format!("{name}.tmp"));
+        fs::write(&tmp, bytes)?;
+        crate::atomic_replace_file(&tmp, &target)
+    };
+
+    write_atomic(
+        "cutscene_subtitles_en.json",
+        serde_json::to_string_pretty(&cs_groups)?.as_bytes(),
+    )?;
+
+    let mut txt_lines: Vec<String> = Vec::new();
+    for (grp_k, grp) in &cs_groups {
+        txt_lines.push(format!("=== {grp_k} ==="));
+        for (lk, lv) in grp {
+            txt_lines.push(format!("{lk}: {lv}"));
+        }
+        txt_lines.push(String::new());
+    }
+    write_atomic("cutscene_subtitles_en.txt", txt_lines.join("\n").as_bytes())?;
+
+    write_atomic(
+        "dialogue_subtitles_en.json",
+        serde_json::to_string_pretty(&dialogue_lines)?.as_bytes(),
+    )?;
+
+    Ok((cs_total, dialogue_lines.len()))
+}
+
+/// Filter TextMap `(id, text)` entries matching `openzenless/indexer.py::search_textmap`.
+pub fn search_textmap_entries(
+    entries: &[(String, String)],
+    query: &str,
+    mode: &str,
+    limit: usize,
+) -> Vec<(String, String)> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let m = mode.trim().to_lowercase();
+    let cap = limit.max(1);
+    let mut out = Vec::new();
+    for (k, v) in entries {
+        if m == "subtitles" {
+            let ok = k.starts_with("CS_")
+                || k.starts_with("Cutscene")
+                || k.starts_with("Story")
+                || k.starts_with("Dialogue")
+                || k.starts_with("Talk")
+                || k.starts_with("Chat")
+                || k.starts_with("AVG")
+                || k.contains("Subtitle");
+            if !ok { continue; }
+        } else if m == "characters" {
+            let ok = k.starts_with("Avatar_")
+                || k.starts_with("Agent")
+                || k.starts_with("Partner_")
+                || k.starts_with("Profile_")
+                || k.starts_with("Arcade_Player_");
+            if !ok { continue; }
+        } else if m == "items" {
+            let ok = k.starts_with("Item_")
+                || k.starts_with("Weapon_")
+                || k.starts_with("Equip_")
+                || k.starts_with("Bangboo")
+                || k.starts_with("DriveDisc");
+            if !ok { continue; }
+        }
+        if !terms.is_empty() {
+            let hay = format!("{k}\n{v}").to_lowercase();
+            if !terms.iter().all(|t| hay.contains(t.as_str())) {
+                continue;
+            }
+        }
+        out.push((k.clone(), v.clone()));
+        if out.len() >= cap {
+            break;
+        }
+    }
+    out
+}
+
+fn fmt_srt_ts(sec: usize) -> String {
+    let hrs = sec / 3600;
+    let rem = sec % 3600;
+    let mins = rem / 60;
+    let s = rem % 60;
+    format!("{hrs:02}:{mins:02}:{s:02},000")
+}
+
+/// Export filtered TextMap `(id, text)` rows as `.json`, `.txt`, or `.srt`.
+pub fn export_textmap_subset(
+    rows: &[(String, String)],
+    out_path: &std::path::Path,
+    fmt: &str,
+) -> crate::Result<std::path::PathBuf> {
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let ext = out_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let kind = if !fmt.trim().is_empty() {
+        fmt.trim().to_lowercase()
+    } else if !ext.is_empty() {
+        ext.to_lowercase()
+    } else {
+        "json".to_string()
+    };
+    let body = if kind == "txt" {
+        if rows.is_empty() {
+            String::new()
+        } else {
+            let mut s = rows.iter().map(|(k, v)| format!("{k}\t{v}")).collect::<Vec<_>>().join("\n");
+            s.push('\n');
+            s
+        }
+    } else if kind == "srt" {
+        if rows.is_empty() {
+            String::new()
+        } else {
+            let mut s = rows
+                .iter()
+                .enumerate()
+                .map(|(idx, (k, v))| {
+                    let t0 = fmt_srt_ts(idx * 3);
+                    let t1 = fmt_srt_ts((idx + 1) * 3);
+                    format!("{}\n{t0} --> {t1}\n[{k}] {v}", idx + 1)
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            s.push('\n');
+            s
+        }
+    } else {
+        let mut map = serde_json::Map::new();
+        for (k, v) in rows {
+            map.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+        serde_json::to_string_pretty(&serde_json::Value::Object(map))?
+    };
+    std::fs::write(out_path, body.as_bytes())?;
+    Ok(out_path.to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +625,36 @@ mod tests {
         let limited = parse_zzz_flatbuffer_textmap(&wrapped, 1);
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].0, "Avatar_Anby");
+    }
+
+    #[test]
+    fn detects_english_builds_catalog_names_and_exports_subtitles() {
+        let pairs = vec![
+            ("Item_Weapon_S_1011_Name", "Demara Battery"),
+            ("Partner_Name_1011", "Anby"),
+            ("Avatar_Female_Size02_Anbi_FullName", "Anby Demara"),
+            ("Avatar_Female_Size02_Anbi_En_FullName", "Should Not Override"),
+            ("CS_01_02_001", "Action!"),
+            ("Main_001", "Hello proxy"),
+            ("Info_1", "Player Details"),
+        ];
+        let fb = build_synthetic_textmap(&pairs);
+        let entries = parse_zzz_flatbuffer_textmap(&fb, 0);
+        assert!(is_english_textmap_sample(&entries));
+        let cat = build_textmap_catalog_names(&entries, "Blocks/Data/938593852.blk");
+        assert_eq!(cat["wengines"]["Weapon_S_1011"]["name"], "Demara Battery");
+        assert_eq!(cat["wengines"]["Weapon_S_1011"]["owner"], "Anby");
+        assert_eq!(cat["avatars"]["Avatar_Female_Size02_Anbi"], "Anby Demara");
+        assert_eq!(cat["cutscene_subtitle_count"], 1);
+
+        let dir = std::env::temp_dir().join("og_tm_sub_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (cs_n, dlg_n) = export_subtitles_from_entries(&entries, &dir).unwrap();
+        assert_eq!(cs_n, 1);
+        assert_eq!(dlg_n, 1);
+        assert!(dir.join("cutscene_subtitles_en.json").is_file());
+        assert!(dir.join("cutscene_subtitles_en.txt").is_file());
+        assert!(dir.join("dialogue_subtitles_en.json").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

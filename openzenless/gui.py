@@ -4630,7 +4630,7 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             out_dir = cfg.get_default_export_dir()
             cfg.record_export_dir(out_dir)
             export_shaders = self.chk_basic_shaders.isChecked() if hasattr(self, "chk_basic_shaders") else False
-            toon_blend = self.chk_basic_toon_blend.isChecked() if hasattr(self, "chk_basic_toon_blend") else True
+            toon_blend = self.chk_basic_toon_blend.isChecked() if hasattr(self, "chk_basic_toon_blend") else False
             extract_bnk = self.chk_basic_bnk.isChecked() if hasattr(self, "chk_basic_bnk") else True
 
             task_rows: list[dict] = []
@@ -5247,9 +5247,9 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self.btn_basic_audio_map.clicked.connect(self.rebuild_audio_map)
             self.btn_basic_audio_map.setVisible(False)
             self.chk_basic_shaders = QCheckBox("Export Shaders && Materials")
-            self.chk_basic_toon_blend = QCheckBox("Blender Toon Shader")
-            self.chk_basic_toon_blend.setChecked(True)
-            self.chk_basic_toon_blend.setToolTip("Apply ZZZ_Toon_Shader node group and organized Bone Collections to the exported .blend file")
+            self.chk_basic_toon_blend = QCheckBox("Blender Toon Shader (.blend)")
+            self.chk_basic_toon_blend.setChecked(False)
+            self.chk_basic_toon_blend.setToolTip("Optional post-pass: import the exported GLB into Blender to save a .blend with ZZZ_Toon_Shader and Bone Collections (slower)")
             self.btn_basic_fav = QPushButton("☆ Favorite")
             self.btn_basic_fav.setObjectName("viewerBtn")
             self.btn_basic_fav.setEnabled(False)
@@ -7911,7 +7911,7 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             if not item_id:
                 return
             export_shaders = self.chk_basic_shaders.isChecked() if hasattr(self, "chk_basic_shaders") else False
-            toon_blend = self.chk_basic_toon_blend.isChecked() if hasattr(self, "chk_basic_toon_blend") else True
+            toon_blend = self.chk_basic_toon_blend.isChecked() if hasattr(self, "chk_basic_toon_blend") else False
             if cat in ("characters", "bangboo"):
                 disp = self.char_names.get(item_id) or catalog.display_name(item_id)
                 self._enqueue_export(

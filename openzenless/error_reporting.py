@@ -62,13 +62,22 @@ def sanitize_text(text: object) -> str:
         home_raw = str(Path.home())
     except Exception:
         home_raw = ""
+    user = _active_username()
+    if len(s) >= 256:
+        try:
+            from . import rust_bridge
+
+            fast = rust_bridge.sanitize_text_ffi(s, home_raw, user)
+            if fast is not None:
+                return fast
+        except Exception:
+            pass
     if home_raw:
         home_posix = home_raw.replace("\\", "/")
         home_win = home_raw.replace("/", "\\")
         for variant in dict.fromkeys((home_raw, home_posix, home_win)):
             if len(variant) > 1:
                 s = s.replace(variant, "<HOME>")
-    user = _active_username()
     if user:
         esc_u = re.escape(user)
         s = re.sub(rf"(/home/|/Users/){esc_u}(?=[/\\:\s]|$)", r"\1<USER>", s)

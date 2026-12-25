@@ -35,8 +35,8 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build opengacha-rs (Linux)
-        run: cargo build --release -p og-cli
+      - name: Build opengacha-rs & opengacha_ffi (Linux)
+        run: cargo build --release -p og-cli -p og-ffi
 
       - name: Install AppImage build deps & Pillow
         run: |
@@ -81,8 +81,8 @@ jobs:
         with:
           targets: x86_64-pc-windows-gnu
 
-      - name: Build opengacha-rs.exe (Windows)
-        run: cargo build --release --target x86_64-pc-windows-gnu -p og-cli
+      - name: Build opengacha-rs.exe & opengacha_ffi.dll (Windows)
+        run: cargo build --release --target x86_64-pc-windows-gnu -p og-cli -p og-ffi
 
       - name: Build Windows launcher executable (Authenticode-safe RCDATA)
         run: bash packaging/build_windows_exe.sh "${{ steps.ver.outputs.version }}"

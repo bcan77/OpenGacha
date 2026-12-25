@@ -260,6 +260,14 @@ def _probe_remote_file_bytes(serial: str, remote_file: str, adb: str | None = No
 
 def _measure_local_dir(path: Path) -> tuple[int, int]:
     """Return `(file_count, total_bytes)` under `path`, ignoring transient OSErrors."""
+    try:
+        from . import rust_bridge
+
+        fast = rust_bridge.dir_stats_fast([Path(path)])
+        if fast and len(fast) == 1:
+            return int(fast[0].get("files") or 0), int(fast[0].get("bytes") or 0)
+    except Exception:
+        pass
     files = 0
     total = 0
     stack = [path]
@@ -534,6 +542,21 @@ def _extract_unity_asset_pack_blocks(
     cancel_event: threading.Event | None = None,
 ) -> int:
     start_t = time.monotonic()
+    if cancel_event is None or not cancel_event.is_set():
+        try:
+            from . import rust_bridge
+
+            fast_ext = rust_bridge.extract_apk_blks_fast(apk_path, extract_root)
+            if fast_ext is not None:
+                count_f = int(fast_ext.get("blk_count") or 0)
+                if progress_cb:
+                    progress_cb(100, f"Extracted {count_f} base .blk files from {apk_path.name}")
+                if log_cb:
+                    elapsed_f = _fmt_duration(time.monotonic() - start_t)
+                    log_cb(_ts(f"Extracted {count_f} base .blk files from {apk_path.name} into {extract_root} ({elapsed_f})"))
+                return count_f
+        except Exception:
+            pass
     count = 0
     extract_root_resolved = extract_root.resolve()
     with zipfile.ZipFile(apk_path, "r") as zf:

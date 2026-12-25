@@ -1140,6 +1140,24 @@ def _build_vfx_bundle_from_dirs(
     allow_unfiltered_dep_fallback: bool = True,
 ) -> dict:
     """Assemble `vfx_bundle.json` and copy/dedup filtered textures, meshes, and anims into `eff_dir`."""
+    if preparsed_dep_mats is None:
+        fast_b = rust_bridge.build_vfx_bundles_fast(
+            dep_dir,
+            [
+                {
+                    "eff_name": eff_name,
+                    "eff_dir": eff_dir,
+                    "raw_dir": raw_dir,
+                    "dep_dir": dep_dir,
+                    "allowed_names": allowed_names,
+                    "allow_unfiltered_dep_fallback": allow_unfiltered_dep_fallback,
+                }
+            ],
+        )
+        if fast_b and eff_name in fast_b:
+            bp = Path(fast_b[eff_name])
+            if bp.is_file():
+                return json.loads(bp.read_text(encoding="utf-8"))
     tex_dir = eff_dir / "textures"
     mesh_dir = eff_dir / "meshes"
     anim_dir = eff_dir / "anims"
@@ -1271,25 +1289,40 @@ def _build_vfx_bundle_from_dirs(
             shutil.copy2(ap, dst)
         anim_files.append(f"anims/{ap.name}")
 
-    # Parse raw Transforms, ParticleSystems, ParticleSystemRenderers
-    transforms: dict[int, dict] = {}
-    td = raw_dir / "Transform"
-    if td.is_dir():
-        for dp in sorted(td.glob("*.dat")):
-            tr = parse_unity_transform_raw(dp.read_bytes())
-            if tr:
-                transforms[tr["go_path_id"]] = tr
+    # Parse raw Transforms, ParticleSystems, ParticleSystemRenderers (parallel Rust fast path)
+    rust_raw = rust_bridge.parse_vfx_raw_dir_fast(raw_dir)
+    if rust_raw is not None:
+        transforms: dict[int, dict] = rust_raw["transforms"]
+        renderers: dict[int, dict] = rust_raw["renderers"]
+        ps_items: list[tuple[str, dict]] = [
+            (str(e.get("stem") or ""), e) for e in rust_raw["particle_systems"] if isinstance(e, dict)
+        ]
+    else:
+        transforms = {}
+        td = raw_dir / "Transform"
+        if td.is_dir():
+            for dp in sorted(td.glob("*.dat")):
+                tr = parse_unity_transform_raw(dp.read_bytes())
+                if tr:
+                    transforms[tr["go_path_id"]] = tr
 
-    renderers: dict[int, dict] = {}
-    prd = raw_dir / "ParticleSystemRenderer"
-    if prd.is_dir():
-        for dp in sorted(prd.glob("*.dat")):
-            pr = parse_particle_renderer_raw(dp.read_bytes())
-            if pr and pr["enabled"]:
-                renderers[pr["go_path_id"]] = pr
+        renderers = {}
+        prd = raw_dir / "ParticleSystemRenderer"
+        if prd.is_dir():
+            for dp in sorted(prd.glob("*.dat")):
+                pr = parse_particle_renderer_raw(dp.read_bytes())
+                if pr and pr["enabled"]:
+                    renderers[pr["go_path_id"]] = pr
+
+        ps_items = []
+        psd = raw_dir / "ParticleSystem"
+        if psd.is_dir():
+            for dp in sorted(psd.glob("*.dat")):
+                ps = parse_particle_system_raw(dp.read_bytes())
+                if ps:
+                    ps_items.append((dp.stem, ps))
 
     emitters: list[dict] = []
-    psd = raw_dir / "ParticleSystem"
     prefab_mats = [m for m in mat_list if m["diffuse_rel"] or m["tint"] != [1.0, 1.0, 1.0, 1.0]] or mat_list
     tex_rels = list(tex_map.values())
     visible_tex_rels = [t for t in tex_rels if not _is_utility_vfx_tex(Path(t).stem)] or tex_rels
@@ -1310,56 +1343,52 @@ def _build_vfx_bundle_from_dirs(
                 return "ADDITIVE"
         return mat_d.get("blend_mode", "ADDITIVE")
 
-    if psd.is_dir():
-        for idx, dp in enumerate(sorted(psd.glob("*.dat"))):
-            ps = parse_particle_system_raw(dp.read_bytes())
-            if not ps:
-                continue
-            gpid = ps["go_path_id"]
-            tr = transforms.get(gpid) or {}
-            pr = renderers.get(gpid) or {}
-            mat = visible_mats[idx % len(visible_mats)] if visible_mats else {}
-            tex_rel = mat.get("diffuse_rel") or (visible_tex_rels[idx % len(visible_tex_rels)] if visible_tex_rels else "")
-            if tex_rel and _is_utility_vfx_tex(Path(tex_rel).stem) and visible_tex_rels:
-                tex_rel = visible_tex_rels[idx % len(visible_tex_rels)]
-            tint = mat.get("tint") or ps["start_color"]
-            # Combine start_color & material tint softly
-            sc = ps["start_color"]
-            combined_rgba = [
-                round(min(1.0, max(0.05, sc[0] * tint[0])), 3),
-                round(min(1.0, max(0.05, sc[1] * tint[1])), 3),
-                round(min(1.0, max(0.05, sc[2] * tint[2])), 3),
-                round(min(1.0, max(0.15, sc[3] * tint[3])), 3),
-            ]
-            lpos = list(tr.get("local_pos") or [0.0, 0.0, 0.0])
-            if math.sqrt(sum(float(v) * float(v) for v in lpos[:3])) > 5.0:
-                lpos = [0.0, 0.0, 0.0]
-            rmode = int(pr.get("render_mode", 0))
-            mesh_rel = ""
-            if rmode == 4 and mesh_list:
-                mesh_rel = mesh_list[idx % len(mesh_list)]["obj"]
-            emitters.append({
-                "id": dp.stem,
-                "local_pos": lpos,
-                "local_rot": tr.get("local_rot") or [0.0, 0.0, 0.0, 1.0],
-                "local_scale": tr.get("local_scale") or [1.0, 1.0, 1.0],
-                "duration": ps["length_in_sec"],
-                "looping": ps["looping"],
-                "start_lifetime": ps["start_lifetime"],
-                "start_speed": ps["start_speed"],
-                "start_size": round(max(0.08, min(0.75, float(ps["start_size"]))), 3),
-                "color": combined_rgba,
-                "emission_rate": round(min(18.0, float(ps["emission_rate"])), 3),
-                "burst_count": ps["burst_count"],
-                "shape_radius": ps["shape_radius"],
-                "shape_angle": ps["shape_angle"],
-                "gravity": ps["gravity"],
-                "render_mode": rmode,
-                "blend_mode": _eff_blend_mode(mat, tex_rel),
-                "uv_scroll": mat.get("uv_scroll", [0.0, 0.0]),
-                "texture": tex_rel,
-                "mesh": mesh_rel,
-            })
+    for idx, (ps_stem, ps) in enumerate(ps_items):
+        gpid = ps["go_path_id"]
+        tr = transforms.get(gpid) or {}
+        pr = renderers.get(gpid) or {}
+        mat = visible_mats[idx % len(visible_mats)] if visible_mats else {}
+        tex_rel = mat.get("diffuse_rel") or (visible_tex_rels[idx % len(visible_tex_rels)] if visible_tex_rels else "")
+        if tex_rel and _is_utility_vfx_tex(Path(tex_rel).stem) and visible_tex_rels:
+            tex_rel = visible_tex_rels[idx % len(visible_tex_rels)]
+        tint = mat.get("tint") or ps["start_color"]
+        # Combine start_color & material tint softly
+        sc = ps["start_color"]
+        combined_rgba = [
+            round(min(1.0, max(0.05, sc[0] * tint[0])), 3),
+            round(min(1.0, max(0.05, sc[1] * tint[1])), 3),
+            round(min(1.0, max(0.05, sc[2] * tint[2])), 3),
+            round(min(1.0, max(0.15, sc[3] * tint[3])), 3),
+        ]
+        lpos = list(tr.get("local_pos") or [0.0, 0.0, 0.0])
+        if math.sqrt(sum(float(v) * float(v) for v in lpos[:3])) > 5.0:
+            lpos = [0.0, 0.0, 0.0]
+        rmode = int(pr.get("render_mode", 0))
+        mesh_rel = ""
+        if rmode == 4 and mesh_list:
+            mesh_rel = mesh_list[idx % len(mesh_list)]["obj"]
+        emitters.append({
+            "id": ps_stem,
+            "local_pos": lpos,
+            "local_rot": tr.get("local_rot") or [0.0, 0.0, 0.0, 1.0],
+            "local_scale": tr.get("local_scale") or [1.0, 1.0, 1.0],
+            "duration": ps["length_in_sec"],
+            "looping": ps["looping"],
+            "start_lifetime": ps["start_lifetime"],
+            "start_speed": ps["start_speed"],
+            "start_size": round(max(0.08, min(0.75, float(ps["start_size"]))), 3),
+            "color": combined_rgba,
+            "emission_rate": round(min(18.0, float(ps["emission_rate"])), 3),
+            "burst_count": ps["burst_count"],
+            "shape_radius": ps["shape_radius"],
+            "shape_angle": ps["shape_angle"],
+            "gravity": ps["gravity"],
+            "render_mode": rmode,
+            "blend_mode": _eff_blend_mode(mat, tex_rel),
+            "uv_scroll": mat.get("uv_scroll", [0.0, 0.0]),
+            "texture": tex_rel,
+            "mesh": mesh_rel,
+        })
 
     # Fallback: mesh-only / decal VFX with no ParticleSystem or mesh assets in bundle
     mesh_render_items: list[dict] = []
@@ -1458,16 +1487,36 @@ def export_vfx_batch(
     if not todo:
         return result
 
-    graph = parsed_res or load_res_dat_graph(Path(root))
+    graph = parsed_res
+    rust_res_dat_file: Path | None = None
+    if graph is None:
+        blk_res = files_root / "Blocks" / indexer.NAP_INDEX_BLK_NAME
+        if blk_res.is_file():
+            cand_res = cfg.CACHE_DIR / "cdn_manifests" / f"local_res_{indexer._ws_hash(files_root)}.dat"
+            try:
+                need_extract = (
+                    not cand_res.is_file()
+                    or cand_res.stat().st_size <= 1_000_000
+                    or cand_res.stat().st_mtime < blk_res.stat().st_mtime
+                )
+            except OSError:
+                need_extract = True
+            if need_extract and rust_bridge.is_rust_accelerator_available():
+                cand_res.parent.mkdir(parents=True, exist_ok=True)
+                rust_bridge.extract_nap_res_dat_fast(blk_res, out_dat=cand_res)
+            if cand_res.is_file() and cand_res.stat().st_size > 1_000_000:
+                rust_res_dat_file = cand_res
     tmp = Path(tempfile.mkdtemp(prefix="oz_vfx_exp_"))
     env_base = cfg.build_cli_env()
 
     try:
         # 1. Extract Raw components from each prefab's exact root CAB (very fast!)
         raw_by_name: dict[str, Path] = {}
+        blk_by_name: dict[str, str] = {}
         dep_blks_all: set[str] = set()
         dep_bhashes_all: set[str] = set()
         bhashes_by_eff: dict[str, set[str]] = {}
+        rust_bh_to_names: dict[str, set[str]] | None = None
 
         for rec in todo:
             nm = rec["name"]
@@ -1501,14 +1550,60 @@ def export_vfx_batch(
                     **cfg.subprocess_no_window_kwargs(),
                 )
             raw_by_name[nm] = rdir
-            if graph is not None and rec.get("key"):
-                blks_h, bh_h = collect_dep_bundles_hops(graph, path_hashes=[rec["key"]], hops=2)
-                dep_blks_all.update(blks_h)
-                bh_set = set(bh_h)
-                dep_bhashes_all.update(bh_set)
-                bhashes_by_eff[nm] = bh_set
+            blk_by_name[nm] = blk_p.name
+
+        if graph is None and rust_res_dat_file is not None:
+            queries = [
+                {"id": rec["name"], "path_hashes": [str(rec["key"])]}
+                for rec in todo
+                if rec["name"] in raw_by_name and rec.get("key")
+            ]
+            if queries:
+                rr = rust_bridge.resolve_nap_res_dat_fast(
+                    rust_res_dat_file,
+                    queries=queries,
+                    include_deps=True,
+                    hops=2,
+                    map_index_jsonl=indexer.active_index_records_path(root),
+                )
+                if rr is not None and isinstance(rr.get("results"), dict):
+                    res_map = rr["results"]
+                    for rec in todo:
+                        nm = rec["name"]
+                        if nm not in raw_by_name:
+                            continue
+                        if nm in res_map:
+                            entry = res_map[nm] or {}
+                            dep_blks_all.update(entry.get("blks") or ())
+                            bh_set = set(entry.get("bundle_hashes") or ())
+                            dep_bhashes_all.update(bh_set)
+                            bhashes_by_eff[nm] = bh_set
+                        else:
+                            dep_blks_all.add(blk_by_name[nm])
+                    raw_map = rr.get("bh_to_names")
+                    if isinstance(raw_map, dict):
+                        rust_bh_to_names = {k: set(v) for k, v in raw_map.items()}
+                else:
+                    graph = load_res_dat_graph(Path(root))
             else:
-                dep_blks_all.add(blk_p.name)
+                for nm, bname in blk_by_name.items():
+                    dep_blks_all.add(bname)
+        elif graph is None:
+            graph = load_res_dat_graph(Path(root))
+
+        if rust_bh_to_names is None and (graph is not None or not bhashes_by_eff):
+            for rec in todo:
+                nm = rec["name"]
+                if nm not in raw_by_name:
+                    continue
+                if graph is not None and rec.get("key"):
+                    blks_h, bh_h = collect_dep_bundles_hops(graph, path_hashes=[rec["key"]], hops=2)
+                    dep_blks_all.update(blks_h)
+                    bh_set = set(bh_h)
+                    dep_bhashes_all.update(bh_set)
+                    bhashes_by_eff[nm] = bh_set
+                else:
+                    dep_blks_all.add(blk_by_name[nm])
 
         # 2. Extract Material / Texture2D / Mesh / AnimationClip dependencies ONCE in a single pooled pass
         shared_dep_dir = tmp / "deps"
@@ -1554,9 +1649,12 @@ def export_vfx_batch(
                 )
 
         # 3. Map each bundle hash to its own asset names & pre-parse shared Material JSONs once
-        bh_to_names = _map_bhashes_to_asset_names(graph, dep_bhashes_all, game_root=root) if dep_bhashes_all else {}
-        preparsed_dep_mats = _collect_dir_materials(shared_dep_dir)
+        if rust_bh_to_names is not None:
+            bh_to_names = rust_bh_to_names
+        else:
+            bh_to_names = _map_bhashes_to_asset_names(graph, dep_bhashes_all, game_root=root) if dep_bhashes_all else {}
 
+        batch_items: list[dict] = []
         for rec in todo:
             nm = rec["name"]
             rdir = raw_by_name.get(nm)
@@ -1567,17 +1665,39 @@ def export_vfx_batch(
             allowed_names: set[str] = set()
             for bh in bhashes_by_eff.get(nm, ()):
                 allowed_names.update(bh_to_names.get(bh, ()))
-            _build_vfx_bundle_from_dirs(
-                nm,
-                ed,
-                rdir,
-                shared_dep_dir,
-                allowed_names=allowed_names or None,
-                preparsed_dep_mats=preparsed_dep_mats,
-                allow_unfiltered_dep_fallback=(len(todo) == 1),
-            )
-            result[nm] = ed / "vfx_bundle.json"
-            _emit(log_cb, f"Exported VFX bundle: {nm}")
+            batch_items.append({
+                "eff_name": nm,
+                "eff_dir": ed,
+                "raw_dir": rdir,
+                "dep_dir": shared_dep_dir,
+                "allowed_names": sorted(allowed_names) if allowed_names else None,
+                "allow_unfiltered_dep_fallback": (len(todo) == 1),
+            })
+
+        fast_bundles = rust_bridge.build_vfx_bundles_fast(shared_dep_dir, batch_items) if batch_items else None
+        if fast_bundles is not None:
+            for item in batch_items:
+                nm = item["eff_name"]
+                bp = fast_bundles.get(nm)
+                if bp:
+                    result[nm] = Path(bp)
+                    _emit(log_cb, f"Exported VFX bundle: {nm}")
+        else:
+            preparsed_dep_mats = _collect_dir_materials(shared_dep_dir)
+            for item in batch_items:
+                nm = item["eff_name"]
+                ed = Path(item["eff_dir"])
+                _build_vfx_bundle_from_dirs(
+                    nm,
+                    ed,
+                    Path(item["raw_dir"]),
+                    shared_dep_dir,
+                    allowed_names=set(item["allowed_names"]) if item["allowed_names"] else None,
+                    preparsed_dep_mats=preparsed_dep_mats,
+                    allow_unfiltered_dep_fallback=item["allow_unfiltered_dep_fallback"],
+                )
+                result[nm] = ed / "vfx_bundle.json"
+                _emit(log_cb, f"Exported VFX bundle: {nm}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1662,13 +1782,23 @@ def export_character_effects(
                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
                     **cfg.subprocess_no_window_kwargs(),
                 )
-            for dat in od.rglob("*.dat"):
-                parsed = parse_animator_event_pattern_raw(dat.read_bytes())
-                for st, trigs in parsed.items():
+            rust_ev = rust_bridge.parse_vfx_evpat_fast(od)
+            if rust_ev is not None:
+                for st, trigs in rust_ev.items():
                     lst = merged_events.setdefault(st, [])
                     for tr in trigs:
-                        lst.append(asdict(tr))
-                        eff_counts[tr.effect_name] = eff_counts.get(tr.effect_name, 0) + 1
+                        lst.append(tr)
+                        enm = str(tr.get("effect_name") or "")
+                        if enm:
+                            eff_counts[enm] = eff_counts.get(enm, 0) + 1
+            else:
+                for dat in od.rglob("*.dat"):
+                    parsed = parse_animator_event_pattern_raw(dat.read_bytes())
+                    for st, trigs in parsed.items():
+                        lst = merged_events.setdefault(st, [])
+                        for tr in trigs:
+                            lst.append(asdict(tr))
+                            eff_counts[tr.effect_name] = eff_counts.get(tr.effect_name, 0) + 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

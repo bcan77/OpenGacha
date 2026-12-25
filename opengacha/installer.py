@@ -502,9 +502,10 @@ def _install_rust_engine(
         _prog(prog_cb, log_cb, 35, f"Installing {bundled.name} into {dest_dir}...")
         if bundled.resolve() != target.resolve():
             _atomic_copy(bundled, target)
-            # Copy adjacent MinGW runtime DLLs if any exist next to the bundled Windows binary.
-            for dll in bundled.parent.glob("*.dll"):
-                _atomic_copy(dll, dest_dir / dll.name)
+            # Copy adjacent shared libraries / MinGW runtime DLLs if any exist next to the bundled binary.
+            for ext in ("*.dll", "*.so", "*.dylib"):
+                for libf in bundled.parent.glob(ext):
+                    _atomic_copy(libf, dest_dir / libf.name)
         if not cfg.is_windows():
             target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     else:

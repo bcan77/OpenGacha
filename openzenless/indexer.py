@@ -1099,6 +1099,9 @@ def resolve_material_textures(dest_dir: Path) -> tuple[dict[str, str], list[str]
                 pass
     if not pid_p.is_file():
         return {}, [], []
+    fast_rmt = rust_bridge.resolve_material_textures_fast(dest_dir, pid_p)
+    if fast_rmt is not None:
+        return fast_rmt
     try:
         pid_map = json.loads(pid_p.read_text(encoding="utf-8", errors="ignore"))
     except Exception:
@@ -1146,6 +1149,9 @@ def resolve_material_textures(dest_dir: Path) -> tuple[dict[str, str], list[str]
 
 def load_game_materials(model_dir: Path) -> dict[str, dict]:
     """Parse Unity Material/*.json sidecar properties for GLB shader/transparency refinement."""
+    fast_gm = rust_bridge.load_game_materials_fast(model_dir)
+    if fast_gm is not None:
+        return fast_gm
     json_files: list[Path] = []
     for cand in (model_dir / "Material", model_dir / "Animator" / "Materials"):
         if cand.is_dir():
@@ -1472,6 +1478,8 @@ def _write_cab_map_bin(
 ):
     """Write AnimeStudio AssetsHelper CABMap binary (Maps/ZZZ.bin) directly from indexed CAB rows."""
     out_bin.parent.mkdir(parents=True, exist_ok=True)
+    if len(cab_entries) >= 500 and rust_bridge.write_cab_map_fast(cab_entries, base_folder_win, out_bin):
+        return
     tmp_bin = out_bin.with_suffix(".bin.tmp")
     ordered = sorted(cab_entries.values(), key=lambda x: x[1].lower())
     with tmp_bin.open("wb") as f:
@@ -1750,6 +1758,13 @@ def _retarget_cab_map_base(cab_bin: Path, target_base_win: str) -> bool:
     """Rewrite only the leading `BaseFolder` string of `Maps/ZZZ.bin` cleanly in ~15 ms."""
     if not cab_bin.is_file():
         return False
+    try:
+        if cab_bin.stat().st_size >= 524_288:
+            ok = rust_bridge.retarget_cab_map_fast(cab_bin, target_base_win)
+            if ok is not None:
+                return ok
+    except OSError:
+        pass
     raw = cab_bin.read_bytes()
     cur_base, after_pos = _read_csharp_str(raw, 0)
     if cur_base.lower() == target_base_win.lower():
@@ -1815,6 +1830,9 @@ def parse_zzz_flatbuffer_textmap(buf: bytes, limit: int = 0) -> dict[str, str]:
     """Decode a ZZZ FlatBuffer localization TextAsset (string key/value vector) into a dict."""
     if not buf or len(buf) < 24:
         return {}
+    fast_tm = rust_bridge.parse_zzz_flatbuffer_textmap_ffi(buf, limit=limit)
+    if fast_tm is not None:
+        return fast_tm
     start = -1
     # Check AnimeStudio Raw TextAsset header: <uint32 name_len><name_bytes><pad4><uint32 data_len><payload>
     try:
@@ -1938,6 +1956,11 @@ def find_english_textmap_blk(game_root: Path | None = None) -> Path | None:
     tmp = Path(tempfile.mkdtemp(prefix="oz_tm_find_"))
     try:
         for blk in big_blks:
+            is_en = rust_bridge.detect_english_textmap_fast(blk)
+            if is_en is True:
+                return blk
+            if is_en is False:
+                continue
             od = tmp / blk.stem
             dats = rust_bridge.unpack_text_assets_fast(blk, od)
             if not dats and cfg.can_run_cli():
@@ -1986,6 +2009,11 @@ def extract_english_textmap(game_root: Path | None = None, log_cb=None) -> tuple
         return {}, blk
     tmp = Path(tempfile.mkdtemp(prefix="oz_tm_dec_"))
     try:
+        fast_json = tmp / "textmap_en.json"
+        if rust_bridge.export_textmap_json_fast(blk, fast_json):
+            data = json.loads(fast_json.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data:
+                return data, blk
         dats = rust_bridge.unpack_text_assets_fast(blk, tmp, log_cb=log_cb)
         if not dats and cfg.can_run_cli():
             cmd = cfg.build_cli_cmd([
@@ -2020,6 +2048,21 @@ def build_textmap_catalog_names(
     groot = game_root or cfg.GAME_ROOT
     mdir = map_dir or (cfg.CACHE_DIR / "asset_map")
     mdir.mkdir(parents=True, exist_ok=True)
+    blk_cand = find_english_textmap_blk(groot)
+    if blk_cand is not None:
+        blk_rel_fast = f"Blocks/Data/{blk_cand.name}" if blk_cand.parent.name == "Data" else f"Blocks/{blk_cand.name}"
+        fast_doc = rust_bridge.build_textmap_catalog_names_fast(
+            blk_cand, mdir / "oz_textmap_names.json", blk_rel_fast
+        )
+        if isinstance(fast_doc, dict) and fast_doc.get("total_text_entries"):
+            invalidate_index_cache()
+            _emit(
+                log_cb,
+                f"Decoded English TextMap ({blk_rel_fast}): {int(fast_doc.get('total_text_entries') or 0):,} strings, "
+                f"{len(fast_doc.get('wengines') or ())} W-Engines, {len(fast_doc.get('avatars') or ())} Agents, "
+                f"{int(fast_doc.get('cutscene_subtitle_count') or 0):,} cutscene subtitles",
+            )
+            return fast_doc
     kv, blk = extract_english_textmap(groot, log_cb=log_cb)
     if not kv or blk is None:
         return load_textmap_catalog_names()
@@ -2376,6 +2419,64 @@ def _build_oz_indexes_from_jsonl(
     if precomputed_prio is None:
         _, _, precomputed_prio = cfg.collect_ordered_blks_with_prio(game_root)
     order_map = cfg.load_res_version_order(files_root) if not precomputed_prio else {}
+
+    # Native Rust fast path (skips Python parsing of 443 MB JSONL & 144 MB ZZZ.bin)
+    if not (merge_prebuilt and PREBUILT_INDEX_ZIP.is_file()):
+        sub_sec = load_texture_sections().get("CameraAnim/SubtitleJSON")
+        sub_blocks = list(sub_sec.get("blocks") or ()) if isinstance(sub_sec, dict) else []
+        sub_samples = list(sub_sec.get("samples") or ())[:8] if isinstance(sub_sec, dict) else []
+        tm_doc = load_textmap_catalog_names()
+        tm_meta = tm_doc if isinstance(tm_doc, dict) and tm_doc.get("textmap_en_blk") else None
+        cab_bin = (cfg.CLI_DIR / "Maps" / "ZZZ.bin") if (write_cab_map and common_base is not None) else None
+        cab_base_win = cfg.to_cli_path(common_base) if (write_cab_map and common_base is not None) else None
+        if cab_bin is not None:
+            _stash_active_cab_map_if_needed(files_root)
+        rust_res = rust_bridge.build_zzz_index_fast(
+            paths,
+            map_dir,
+            prio_map=precomputed_prio or None,
+            order_map=order_map or None,
+            game_root=game_root,
+            cab_out=cab_bin,
+            cab_base_win=cab_base_win,
+            sub_sec_blocks=sub_blocks,
+            sub_sec_samples=sub_samples,
+            textmap_meta=tm_meta,
+        )
+        if isinstance(rust_res, dict) and isinstance(rust_res.get("summary"), dict):
+            sm = rust_res["summary"]
+            if cab_bin is not None and cab_bin.is_file() and int(sm.get("cabs") or 0) > 0:
+                cab_meta = cfg.CLI_DIR / "Maps" / "ZZZ.ozmeta.json"
+                try:
+                    cab_meta.write_text(
+                        json.dumps({
+                            "version": 2,
+                            "files_root": str(files_root),
+                            "blk_count": total_blk_count if total_blk_count is not None else 0,
+                            "cab_count": int(sm.get("cabs") or 0),
+                        }),
+                        encoding="utf-8",
+                    )
+                except Exception:
+                    pass
+                _emit(log_cb, f"Wrote CABMap {cab_bin.name} ({int(sm.get('cabs') or 0)} CAB entries)")
+            validate_and_repair_indexes(
+                map_dir=map_dir,
+                game_root=game_root,
+                fix=True,
+                log_cb=log_cb,
+                allow_cli_scan=False,
+            )
+            invalidate_index_cache()
+            _emit(
+                log_cb,
+                f"Built OZ v5 indexes: {sm.get('characters', 0)} characters, "
+                f"{sm.get('monsters', 0)} monsters, {sm.get('npcs', 0)} npcs, "
+                f"{sm.get('weapons', 0)} weapons/acc, {sm.get('props', 0)} props, "
+                f"{sm.get('spine', 0)} spine rigs, {sm.get('maps', 0)} maps, {sm.get('fonts', 0)} font blocks",
+            )
+            return int(sm.get("characters", 0)), int(sm.get("maps", 0)), int(sm.get("fonts", 0))
+
     prio_cache: dict[str, tuple[int, float]] = {}
 
     def _blk_prio(blk_rel: str) -> tuple[int, float]:
@@ -3140,6 +3241,12 @@ def build_supplementary_indexes_from_asset_map(
     am_path = mdir / "zzz_assets_map.json"
     if not am_path.is_file():
         raise FileNotFoundError(f"Asset map not found: {am_path}")
+    fast_supp = rust_bridge.build_zzz_supplementary_fast(mdir)
+    if fast_supp is not None:
+        invalidate_index_cache()
+        cfg.release_os_memory()
+        _emit(log_cb, f"Supplementary OZ v4 indexes ready (rust): {fast_supp}")
+        return fast_supp
 
     media_collector = _MediaCollector()
     ent_records: dict[str, dict[str, dict]] = {
@@ -3520,6 +3627,34 @@ def rebuild_media_index_from_asset_map(
         except Exception:
             precomputed_prio = {}
 
+    sub_sec_r = load_texture_sections().get("CameraAnim/SubtitleJSON")
+    sub_blocks_r = list(sub_sec_r.get("blocks") or ()) if isinstance(sub_sec_r, dict) else []
+    sub_samples_r = list(sub_sec_r.get("samples") or ())[:8] if isinstance(sub_sec_r, dict) else []
+    tm_doc_r = load_textmap_catalog_names()
+    tm_meta_r = tm_doc_r if isinstance(tm_doc_r, dict) and tm_doc_r.get("textmap_en_blk") else None
+    rust_media = rust_bridge.rebuild_zzz_media_fast(
+        am_path,
+        mdir,
+        prio_map=precomputed_prio or None,
+        sub_sec_blocks=sub_blocks_r,
+        sub_sec_samples=sub_samples_r,
+        textmap_meta=tm_meta_r,
+    )
+    if isinstance(rust_media, dict) and isinstance(rust_media.get("summary"), dict):
+        ms = rust_media["summary"]
+        invalidate_index_cache()
+        cfg.release_os_memory()
+        summary = {
+            "spine": int(ms.get("spine") or 0),
+            "ui_sprite_packs": dict(ms.get("ui_sprite_packs") or {}),
+            "data_packs": dict(ms.get("data_packs") or {}),
+            "shaders": int(ms.get("shaders") or 0),
+        }
+        _emit(log_cb, f"Rebuilt oz_media_index.json: {summary['spine']} spine, "
+                       f"{len(summary['ui_sprite_packs'])} sprite buckets, "
+                       f"subtitles={summary['data_packs'].get('subtitles', 0)}")
+        return summary
+
     def _blk_prio(blk_rel: str) -> tuple[int, float]:
         norm = blk_rel.replace("\\", "/")
         rel_in_blocks = norm.split("Blocks/", 1)[-1] if "Blocks/" in norm else norm
@@ -3612,6 +3747,8 @@ def _merge_incremental_records(
     out_records: Path,
 ) -> None:
     """Write combined JSONL rows keeping unchanged .blk entries plus newly scanned shard outputs."""
+    if rust_bridge.merge_oz_jsonl_fast(old_records, shard_jsonls, unchanged_rels, out_records):
+        return
     tmp_out = out_records.with_suffix(".jsonl.tmp")
     unchanged_low = {r.lower() for r in unchanged_rels}
     with tmp_out.open("w", encoding="utf-8", errors="ignore") as fout:
@@ -4344,6 +4481,41 @@ def validate_and_repair_indexes(
     mdir = map_dir or (cfg.CACHE_DIR / "asset_map")
     groot = game_root or cfg.GAME_ROOT
     files_root = cfg.resolve_files_root(groot) if groot else None
+    blk_dirs = cfg.find_blk_dirs(groot) if (groot and groot.exists()) else []
+    target_base_win = ""
+    if groot and groot.exists():
+        try:
+            cb_fast, _, _ = cfg.collect_ordered_blks_with_prio(groot, use_cache=True)
+            target_base_win = cfg.to_cli_path(cb_fast)
+        except Exception:
+            target_base_win = ""
+    cab_bin_fast = cfg.CLI_DIR / "Maps" / "ZZZ.bin"
+    fast_report = rust_bridge.validate_zzz_index_fast(
+        mdir,
+        game_root=groot if (groot and groot.exists()) else None,
+        files_root=files_root if (files_root and files_root.exists()) else None,
+        blk_dirs=blk_dirs,
+        cab_bin=cab_bin_fast if cab_bin_fast.is_file() else None,
+        target_base_win=target_base_win or None,
+        sections_file=cfg.SECTIONS_INDEX_FILE if cfg.SECTIONS_INDEX_FILE.is_file() else None,
+        fix=fix,
+        allow_scan=bool(allow_cli_scan and cfg.can_run_cli()),
+    )
+    if fast_report is not None:
+        rep_rs = fast_report.get("repaired") or {}
+        if fix and any(int(v or 0) > 0 for v in rep_rs.values()):
+            invalidate_index_cache()
+        chk_rs = fast_report.get("checked") or {}
+        rem_rs = (fast_report.get("remaining_issues") or {}).get("zero_mesh_characters") or []
+        _emit(
+            log_cb,
+            f"[Validate] Checked {chk_rs.get('characters', 0)} chars, {chk_rs.get('maps', 0)} maps | "
+            f"repaired: chars={rep_rs.get('chars_repaired_models', 0)}, leaks_removed={rep_rs.get('entity_leaks_removed', 0)}, "
+            f"wengine_anims={rep_rs.get('wengine_anims_folded', 0)}, stubs_pruned={rep_rs.get('stubs_pruned', 0)}, "
+            f"ent_deps={rep_rs.get('entities_repaired_mesh_deps', 0)}, media={rep_rs.get('media_repaired', 0)}, "
+            f"remaining_zero_chars={len(rem_rs)}",
+        )
+        return fast_report
 
     chars_p = mdir / "oz_characters_index.json"
     ents_p = mdir / "oz_entities_index.json"
@@ -5224,6 +5396,24 @@ def validate_and_repair_indexes(
 def bundle_prebuilt_index_snapshot(out_zip: Path | None = None) -> Path:
     """Enrich active JSON indexes with `dep_blks` & cross-platform `bundle_hashes` and pack `prebuilt_index.zip`."""
     map_dir = cfg.CACHE_DIR / "asset_map"
+    target_zip = out_zip or PREBUILT_INDEX_ZIP
+    groot_b = cfg.GAME_ROOT
+    files_b = cfg.resolve_files_root(groot_b) if (groot_b and groot_b.exists()) else None
+    blk_dirs_b = cfg.find_blk_dirs(groot_b) if (groot_b and groot_b.exists()) else []
+    cab_bin_b = cfg.CLI_DIR / "Maps" / "ZZZ.bin"
+    fast_zip = rust_bridge.bundle_prebuilt_index_fast(
+        map_dir,
+        target_zip,
+        game_root=groot_b if (groot_b and groot_b.exists()) else None,
+        files_root=files_b if (files_b and files_b.exists()) else None,
+        blk_dirs=blk_dirs_b,
+        cab_bin=cab_bin_b if cab_bin_b.is_file() else None,
+        sections_file=cfg.SECTIONS_INDEX_FILE if cfg.SECTIONS_INDEX_FILE.is_file() else None,
+        res_dat_cache=cfg.CACHE_DIR / "cdn_manifests" / "local_res.dat",
+    )
+    if fast_zip is not None:
+        invalidate_index_cache()
+        return fast_zip
     validate_and_repair_indexes(
         map_dir=map_dir,
         game_root=cfg.GAME_ROOT,
@@ -5231,7 +5421,6 @@ def bundle_prebuilt_index_snapshot(out_zip: Path | None = None) -> Path:
         log_cb=None,
         allow_cli_scan=False,
     )
-    target_zip = out_zip or PREBUILT_INDEX_ZIP
     target_zip.parent.mkdir(parents=True, exist_ok=True)
 
     cab_bin = cfg.CLI_DIR / "Maps" / "ZZZ.bin"
@@ -5448,6 +5637,10 @@ def search_textmap(
     limit: int = 300,
 ) -> list[tuple[str, str]]:
     """Filter TextMap `(id, text)` entries by category mode and whitespace-split terms."""
+    if kv and len(kv) >= 2000:
+        fast_hits = rust_bridge.search_textmap_fast(kv, query, mode=mode, limit=limit)
+        if fast_hits is not None:
+            return fast_hits
     terms = [t.strip().lower() for t in str(query or "").split() if t.strip()]
     m = str(mode or "all").strip().lower()
     cap = max(1, int(limit or 300))
@@ -5485,6 +5678,10 @@ def export_textmap_subset(rows: list[tuple[str, str]], out_path: Path, fmt: str 
     dest = Path(out_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     kind = str(fmt or dest.suffix.lstrip(".") or "json").strip().lower()
+    if len(rows) >= 500:
+        fast_exp = rust_bridge.export_textmap_subset_fast(rows, dest, fmt=kind)
+        if fast_exp is not None:
+            return fast_exp
     if kind == "txt":
         body = "\n".join(f"{k}\t{v}" for k, v in rows) + ("\n" if rows else "")
         dest.write_text(body, encoding="utf-8")

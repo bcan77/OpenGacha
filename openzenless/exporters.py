@@ -373,6 +373,17 @@ def _merge_glbs(chunk_paths: list[Path], out_path: Path, log_cb=None) -> int:
         shutil.move(str(chunk_paths[0]), str(out_path))
         return 0
 
+    rust_merge = rust_bridge.merge_glbs_fast(chunk_paths, out_path)
+    if rust_merge is not None:
+        st = rust_merge.get("stats") or {}
+        _emit(
+            log_cb,
+            f"Merged {len(chunk_paths)} GLB chunk(s) -> {out_path.name} "
+            f"({st.get('images', 0)} unique images, {st.get('nodes', 0)} nodes)",
+        )
+        cfg.release_os_memory()
+        return 0
+
     def _remap_tex_refs(obj, tex_map: dict[int, int]):
         if isinstance(obj, dict):
             for k, v in obj.items():
@@ -1155,7 +1166,7 @@ def _export_oz_entry_rust(
     *,
     entity_category: str = "",
     export_shaders: bool = False,
-    blender_toon_shader: bool = True,
+    blender_toon_shader: bool = False,
     extra_blks: Sequence[Path] = (),
     log_cb=None,
 ) -> int:
@@ -1395,7 +1406,7 @@ def _export_oz_entry(
     export_shaders: bool = False,
     fallback_subdir: str = "",
     entity_category: str = "",
-    blender_toon_shader: bool = True,
+    blender_toon_shader: bool = False,
 ) -> int:
     root = game_root or cfg.GAME_ROOT
     req_blks = collect_entry_required_blks(entry, include_anims=True, include_deps=True)
@@ -1689,7 +1700,7 @@ def export_character_full(
     log_cb=None,
     game_root: Path | None = None,
     export_shaders: bool = False,
-    blender_toon_shader: bool = True,
+    blender_toon_shader: bool = False,
 ) -> int:
     oz_chars = load_oz_character_index()
     matched_name = None
@@ -1781,7 +1792,7 @@ def export_entity_full(
     log_cb=None,
     game_root: Path | None = None,
     export_shaders: bool = False,
-    blender_toon_shader: bool = True,
+    blender_toon_shader: bool = False,
 ) -> int:
     """Export any OZ indexed 3D entity (Monster, NPC, Weapon, Prop, or Character/Bangboo)."""
     cat_low = (category or "").strip().lower()
@@ -1824,7 +1835,7 @@ def export_character_family(
     log_cb=None,
     game_root: Path | None = None,
     export_shaders: bool = False,
-    blender_toon_shader: bool = True,
+    blender_toon_shader: bool = False,
 ) -> int:
     """Export every member (base + skins + alt forms + companions) in a character family."""
     clean_ids = [m for m in dict.fromkeys(member_ids) if m]
@@ -2505,50 +2516,68 @@ def export_data_pack(
                 log_cb=log_cb,
             )
             timing_files = [p for p in timing_dir.rglob("*") if p.is_file()]
-        kv, en_blk = extract_english_textmap(game_root, log_cb=log_cb)
+        en_blk_fast = find_english_textmap_blk(game_root)
         wrote_tm = False
-        if kv:
-            cs_groups: dict[str, dict[str, str]] = {}
-            dialogue_lines: dict[str, str] = {}
-            txt_lines: list[str] = []
-            for k in sorted(kv):
-                v = kv[k]
-                if k.startswith(("CS_", "Cutscene")) or re.match(r"^CS\d", k):
-                    parts = k.split("_")
-                    grp_k = "_".join(parts[:3]) if len(parts) >= 3 else parts[0]
-                    cs_groups.setdefault(grp_k, {})[k] = v
-                elif k.startswith(("Main_", "GalGame_", "PartnerTalk_", "Side_", "Companion_", "Comic_")) and v:
-                    dialogue_lines[k] = v
-            (dest / "cutscene_subtitles_en.json").write_text(
-                json.dumps(cs_groups, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
-            for grp_k in sorted(cs_groups):
-                txt_lines.append(f"=== {grp_k} ===")
-                for lk, lv in cs_groups[grp_k].items():
-                    txt_lines.append(f"{lk}: {lv}")
-                txt_lines.append("")
-            (dest / "cutscene_subtitles_en.txt").write_text("\n".join(txt_lines), encoding="utf-8")
-            (dest / "dialogue_subtitles_en.json").write_text(
-                json.dumps(dialogue_lines, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
-            wrote_tm = True
-            cs_total = sum(len(g) for g in cs_groups.values())
-            _emit(
-                log_cb,
-                f"Decoded English subtitles from {en_blk.name if en_blk else 'TextMap'}: "
-                f"{cs_total:,} cutscene lines + {len(dialogue_lines):,} dialogue lines -> {dest}",
-            )
+        if en_blk_fast is not None:
+            sub_res = rust_bridge.export_textmap_subtitles_fast(en_blk_fast, dest)
+            if sub_res is not None:
+                cs_total, dlg_total = sub_res
+                wrote_tm = True
+                _emit(
+                    log_cb,
+                    f"Decoded English subtitles from {en_blk_fast.name}: "
+                    f"{cs_total:,} cutscene lines + {dlg_total:,} dialogue lines -> {dest}",
+                )
+        if not wrote_tm:
+            kv, en_blk = extract_english_textmap(game_root, log_cb=log_cb)
+            if kv:
+                cs_groups: dict[str, dict[str, str]] = {}
+                dialogue_lines: dict[str, str] = {}
+                txt_lines: list[str] = []
+                for k in sorted(kv):
+                    v = kv[k]
+                    if k.startswith(("CS_", "Cutscene")) or re.match(r"^CS\d", k):
+                        parts = k.split("_")
+                        grp_k = "_".join(parts[:3]) if len(parts) >= 3 else parts[0]
+                        cs_groups.setdefault(grp_k, {})[k] = v
+                    elif k.startswith(("Main_", "GalGame_", "PartnerTalk_", "Side_", "Companion_", "Comic_")) and v:
+                        dialogue_lines[k] = v
+                (dest / "cutscene_subtitles_en.json").write_text(
+                    json.dumps(cs_groups, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+                for grp_k in sorted(cs_groups):
+                    txt_lines.append(f"=== {grp_k} ===")
+                    for lk, lv in cs_groups[grp_k].items():
+                        txt_lines.append(f"{lk}: {lv}")
+                    txt_lines.append("")
+                (dest / "cutscene_subtitles_en.txt").write_text("\n".join(txt_lines), encoding="utf-8")
+                (dest / "dialogue_subtitles_en.json").write_text(
+                    json.dumps(dialogue_lines, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+                wrote_tm = True
+                cs_total = sum(len(g) for g in cs_groups.values())
+                _emit(
+                    log_cb,
+                    f"Decoded English subtitles from {en_blk.name if en_blk else 'TextMap'}: "
+                    f"{cs_total:,} cutscene lines + {len(dialogue_lines):,} dialogue lines -> {dest}",
+                )
         if wrote_tm or timing_files:
             return 0
         return rc_timing or 1
 
     if key == "textmap_en":
         dest.mkdir(parents=True, exist_ok=True)
+        out_json = dest / "textmap_en.json"
+        en_blk_fast = find_english_textmap_blk(game_root)
+        if en_blk_fast is not None:
+            cnt = rust_bridge.export_textmap_json_fast(en_blk_fast, out_json)
+            if cnt is not None and cnt > 0:
+                _emit(log_cb, f"Exported {cnt:,} English TextMap entries ({en_blk_fast.name}) -> {out_json}")
+                return 0
         kv, en_blk = extract_english_textmap(game_root, log_cb=log_cb)
         if not kv:
             _emit(log_cb, "[WARN] Could not locate or decode English TextMap in Blocks/Data/*.blk.")
             return 1
-        out_json = dest / "textmap_en.json"
         out_json.write_text(json.dumps(dict(sorted(kv.items())), indent=2, ensure_ascii=False), encoding="utf-8")
         _emit(log_cb, f"Exported {len(kv):,} English TextMap entries ({en_blk.name if en_blk else 'TextMap'}) -> {out_json}")
         return 0
@@ -2688,7 +2717,20 @@ def export_audio_pck(
     mapped_count = 0
     bnk_wem_count = 0
 
+    ozam_path = getattr(mapper, "source_path", None) if (use_wwise_map and mapper is not None) else None
+    can_rust_pck = (not use_wwise_map) or (mapper is None) or (ozam_path is not None)
+
     if is_single_bnk:
+        if can_rust_pck:
+            rst = rust_bridge.extract_pck_openzenless_fast(
+                source_path, out_dir, ozam_path=ozam_path, extract_bnk=True, decode_wav=decode_wav
+            )
+            if rst is not None:
+                if decode_wav and int(rst.get("wav_failed") or 0) > 0:
+                    rem_jobs = [(w, w.with_suffix(".wav")) for w in out_dir.rglob("*.wem") if not w.with_suffix(".wav").is_file()]
+                    _decode_wav_jobs(rem_jobs)
+                _emit(log_cb, f"Extracted {int(rst.get('bnk_wems') or 0)} embedded WEM(s) from {source_path.name} (mapped: {int(rst.get('mapped') or 0)})")
+                return 0
         raw = source_path.read_bytes()
         lang_hint = _infer_audio_lang_hint(source_path)
         wems = extract_bnk_wems(raw)
@@ -2713,6 +2755,31 @@ def export_audio_pck(
     for pck in pcks:
         if _EXPORT_CANCEL.is_set():
             return 130
+        if can_rust_pck:
+            rst = rust_bridge.extract_pck_openzenless_fast(
+                pck,
+                out_dir,
+                ozam_path=ozam_path,
+                limit=limit,
+                multi_pck=(len(pcks) > 1),
+                extract_bnk=extract_bnk,
+                decode_wav=decode_wav,
+            )
+            if rst is not None:
+                if decode_wav and int(rst.get("wav_failed") or 0) > 0:
+                    rem_jobs = [(w, w.with_suffix(".wav")) for w in out_dir.rglob("*.wem") if not w.with_suffix(".wav").is_file()]
+                    _decode_wav_jobs(rem_jobs)
+                n_ent = int(rst.get("entries_extracted") or 0)
+                n_bnk = int(rst.get("bnk_wems") or 0)
+                mapped_count += int(rst.get("mapped") or 0)
+                bnk_wem_count += n_bnk
+                total += n_ent
+                _emit(
+                    log_cb,
+                    f"Unpacked {n_ent} entries (+{n_bnk} .bnk WEMs) from {pck.name} "
+                    f"(mapped so far: {mapped_count})",
+                )
+                continue
         ak = parse_akpk(pck)
         if ak.get("error"):
             _emit(log_cb, f"SKIP {pck.name}: {ak['error']}")
@@ -2777,6 +2844,11 @@ def scan_audio_groups(audio_root: Path, use_wwise_map: bool = True) -> list[dict
     if not pcks:
         return []
     mapper = load_wwise_mapper() if use_wwise_map else None
+    ozam_path = getattr(mapper, "source_path", None) if (use_wwise_map and mapper is not None) else None
+    if (not use_wwise_map) or (mapper is None) or (ozam_path is not None):
+        fast_groups = rust_bridge.scan_audio_groups_fast(audio_root, ozam_path=ozam_path)
+        if fast_groups is not None:
+            return fast_groups
     groups: dict[str, dict] = {}
     for pck in pcks:
         ak = parse_akpk(pck)
@@ -2848,6 +2920,17 @@ def export_audio_entries(
     decode_wav = _ensure_audio_tools(extract_bnk, decode_wav, log_cb=log_cb)
     out_dir.mkdir(parents=True, exist_ok=True)
     mapper = load_wwise_mapper() if extract_bnk else None
+    ozam_path = getattr(mapper, "source_path", None) if (extract_bnk and mapper is not None) else None
+    if (not extract_bnk) or (mapper is None) or (ozam_path is not None):
+        rst = rust_bridge.extract_audio_entries_fast(
+            entries, out_dir, ozam_path=ozam_path, extract_bnk=extract_bnk, decode_wav=decode_wav
+        )
+        if rst is not None:
+            if decode_wav and int(rst.get("wav_failed") or 0) > 0:
+                rem_jobs = [(w, w.with_suffix(".wav")) for w in out_dir.rglob("*.wem") if not w.with_suffix(".wav").is_file()]
+                _decode_wav_jobs(rem_jobs)
+            _emit(log_cb, f"Extracted {int(rst.get('entries_extracted') or 0)} audio file(s) -> {out_dir}")
+            return 0
     by_pck: dict[str, list[tuple[int, int, str, bool]]] = {}
     for pck_s, off, sz, rel_d, is_bnk in entries:
         by_pck.setdefault(pck_s, []).append((off, sz, rel_d, bool(is_bnk)))
