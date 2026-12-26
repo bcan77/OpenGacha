@@ -847,7 +847,7 @@ export default {
     const path = url.pathname;
 
     if (request.method === "GET" && path === "/health") {
-      return jsonResponse({ ok: true, service: "opengacha-telemetry", version: "2.5.0" });
+      return jsonResponse({ ok: true, service: "opengacha-telemetry", version: "2.5.1" });
     }
     if (request.method === "POST" && path === "/ping") {
       return handlePing(request, env);

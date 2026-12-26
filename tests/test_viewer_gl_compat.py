@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -189,6 +190,65 @@ class ViewerGLDriverEdgeCaseTests(unittest.TestCase):
             self.assertIn(token, src)
         self.assertIn("timer.start(1500)", src)
         self.assertIn("timer.setSingleShot(True)", src)
+
+    def test_scan_viewer_exports_prunes_heavy_dirs_and_dedups_roots(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            expected_glbs = [
+                root / "Exports" / "Avatar_Test" / "Avatar_Test.glb",
+                root / "Characters" / "Alice" / "Model" / "Alice.glb",
+                root / "HSR" / "Characters" / "Kafka" / "Kafka.glb",
+                root / "Maps_Combined" / "Stage_A_full.glb",
+            ]
+            for p in expected_glbs:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"glb")
+            vfx_manifest = root / "Effects" / "Eff_Boom" / "vfx_bundle.json"
+            vfx_manifest.parent.mkdir(parents=True, exist_ok=True)
+            vfx_manifest.write_text("{}", encoding="utf-8")
+            (vfx_manifest.parent / "nested" / "ignored.glb").parent.mkdir(parents=True, exist_ok=True)
+            (vfx_manifest.parent / "nested" / "ignored.glb").write_bytes(b"glb")
+            for skip_dir in ("AnimationClip", "Audio", "Texture2D", "UI_Sprites"):
+                bad = root / skip_dir / "should_skip.glb"
+                bad.parent.mkdir(parents=True, exist_ok=True)
+                bad.write_bytes(b"glb")
+                bad_vfx = root / skip_dir / "vfx_bundle.json"
+                bad_vfx.write_text("{}", encoding="utf-8")
+
+            glbs, vfxs = viewer3d.scan_viewer_exports([root, root / "Exports"])
+            self.assertEqual(sorted(p.resolve() for p in glbs), sorted(p.resolve() for p in expected_glbs))
+            self.assertEqual([p.resolve() for p in vfxs], [vfx_manifest.resolve()])
+
+    def test_set_scene_does_not_disable_gl_before_context_initializes(self):
+        updates = []
+        unsupported_calls = []
+        vp = types.SimpleNamespace(
+            _gl_supported=None,
+            isValid=lambda: False,
+            isVisible=lambda: True,
+            context=lambda: None,
+            _set_gl_unsupported=lambda reason: unsupported_calls.append(reason),
+            _free_skin_vbos=lambda delete_gl=False: None,
+            _vbo_chunks=[],
+            _sm_vbo_idx={},
+            _sm_idx_bytes={},
+            _sm_idx_counts={},
+            tex_ids={},
+            _tex_max_mip={},
+            _active_tex_lod=-1,
+            _reset_scene_state=lambda: None,
+            scene=None,
+            _build_cull_arrays=lambda: None,
+            reset_camera=lambda: None,
+            update=lambda: updates.append(True),
+        )
+        sentinel = object()
+        with mock.patch.object(viewer3d, "_release_os_memory"):
+            viewer3d.GLBViewport.set_scene(vp, sentinel)
+        self.assertIsNone(vp._gl_supported)
+        self.assertEqual(unsupported_calls, [])
+        self.assertIs(vp.scene, sentinel)
+        self.assertEqual(updates, [True])
 
 
 class WindowsSidecarPackagingTests(unittest.TestCase):

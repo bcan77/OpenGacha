@@ -348,6 +348,39 @@ class UpdaterAndTelemetryTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_detect_source_kind(self):
+        self.assertEqual(cfg.detect_source_kind(None), "unknown")
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.assertEqual(cfg.detect_source_kind(base / "missing"), "unknown")
+
+            zzz_cdn = base / "zzz_cdn"
+            zzz_cdn.mkdir()
+            (zzz_cdn / ".openzenless_cdn_state.json").write_text('{"mode":"on_demand"}', encoding="utf-8")
+            self.assertEqual(cfg.detect_source_kind(zzz_cdn), "pc_cdn")
+
+            hsr_cdn = base / "hsr_cdn"
+            hsr_cdn.mkdir()
+            (hsr_cdn / ".hsr_cdn_state.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(cfg.detect_source_kind(hsr_cdn), "pc_cdn")
+
+            zzz_android = base / "com.HoYoverse.Nap" / "files" / "Audio" / "Android"
+            zzz_android.mkdir(parents=True)
+            self.assertEqual(cfg.detect_source_kind(base / "com.HoYoverse.Nap"), "android")
+
+            hsr_android = base / "com.HoYoverse.hkrpgoversea" / "files" / "Asb" / "Android"
+            hsr_android.mkdir(parents=True)
+            self.assertEqual(cfg.detect_source_kind(base / "com.HoYoverse.hkrpgoversea"), "android")
+
+            zzz_pc = base / "zzz_pc"
+            (zzz_pc / "ZenlessZoneZero_Data").mkdir(parents=True)
+            self.assertEqual(cfg.detect_source_kind(zzz_pc), "pc_local")
+
+            hsr_pc = base / "hsr_pc"
+            (hsr_pc / "StarRail_Data").mkdir(parents=True)
+            (hsr_pc / "StarRail.exe").write_bytes(b"")
+            self.assertEqual(cfg.detect_source_kind(hsr_pc), "pc_local")
+
 
 if __name__ == "__main__":
     unittest.main()

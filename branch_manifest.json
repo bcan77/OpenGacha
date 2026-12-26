@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "project": "OpenGacha",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "branches": {
     "MainLauncher": {
       "role": "Primary unified branch: OpenIV-style hub, Endfield theme, shared StudioGameBackend UI, packaging, CI, and multi-game Rust engine (Phases 1-10).",

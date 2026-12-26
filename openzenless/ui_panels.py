@@ -106,7 +106,7 @@ def build_ui_panel_classes():
                 "<ul style='margin:4px 0 8px 18px;'>"
                 "<li><b>Anonymous Daily ID:</b> Daily-rotated SHA-256 hash of a random local UUID + UTC date "
                 "(rotates every 24h so days cannot be linked together).</li>"
-                "<li><b>App &amp; OS:</b> OpenGacha version (e.g. 2.5.0) and OS family (Windows / Linux / macOS).</li>"
+                "<li><b>App &amp; OS:</b> OpenGacha version (e.g. 2.5.1) and OS family (Windows / Linux / macOS).</li>"
                 "<li><b>Export Metrics:</b> Game ID, category, sanitized item label, engine/source tag, elapsed milliseconds, done/failed status, and (on failures) the redacted tail of the export log.</li>"
                 "<li><b>Auto Crash Reports:</b> Exception type, sanitized stack trace (home folders redacted to <code>~/</code>), "
                 "and last 10 app breadcrumbs — no manual GitHub issue needed.</li>"

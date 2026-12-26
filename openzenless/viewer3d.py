@@ -6,6 +6,7 @@ import ctypes
 import io
 import json
 import math
+import os
 import re
 import struct
 import threading
@@ -3148,22 +3149,12 @@ class GLBViewport(QOpenGLWidget):
         self._scene_render_settings = None
 
     def set_scene(self, scene: GLScene):
-        if self._gl_supported is None:
-            if self.isValid():
-                self.makeCurrent()
-                try:
-                    self._probe_gl_capability()
-                finally:
-                    self.doneCurrent()
-            elif self.isVisible():
-                try:
-                    ctx = self.context()
-                except Exception:
-                    ctx = None
-                if ctx is None or not ctx.isValid():
-                    self._set_gl_unsupported(
-                        "OpenGL context could not be created (no compatible GPU driver or software OpenGL available)"
-                    )
+        if self._gl_supported is None and self.isValid():
+            self.makeCurrent()
+            try:
+                self._probe_gl_capability()
+            finally:
+                self.doneCurrent()
         gl_ok = self.isValid() and self._gl_supported is not False
         if gl_ok:
             self.makeCurrent()
@@ -6368,6 +6359,192 @@ class _LightExtractWorker(QThread):
             self.failed.emit(str(exc))
 
 
+_CATALOG_SKIP_DIRS: frozenset[str] = frozenset({
+    "animationclip", "animations", "anims", "animator", "animatorcontroller",
+    "audio", "audioclip", "bnk", "chunks", "cutscenes", "data", "fonts",
+    "gameobject", "material", "materials", "mesh", "meshes", "monobehaviour",
+    "node_modules", "parts", "pck", "prefab", "prefabs", "shader", "shaders",
+    "sprite", "sprites", "textasset", "texture2d", "textures", "ui_sprites",
+    "video", "videos", "wav", "wem", "_rust_parts", "__pycache__", ".git", ".cache",
+})
+
+
+def scan_viewer_exports(
+    roots: list[Path],
+    *,
+    include_vfx: bool = True,
+    max_depth: int = 4,
+) -> tuple[list[Path], list[Path]]:
+    """Walk export roots with directory pruning to locate .glb models and vfx_bundle.json manifests."""
+    glbs: list[Path] = []
+    vfxs: list[Path] = []
+    seen_glbs: set[Path] = set()
+    seen_vfxs: set[Path] = set()
+    visited_dirs: set[Path] = set()
+
+    def _walk(d: Path, depth: int):
+        try:
+            rd = d.resolve()
+        except OSError:
+            return
+        if rd in visited_dirs:
+            return
+        visited_dirs.add(rd)
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            return
+        has_vfx = False
+        subdirs: list[Path] = []
+        for e in entries:
+            nl = e.name.lower()
+            try:
+                is_dir = e.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                if depth < max_depth and nl not in _CATALOG_SKIP_DIRS and not nl.startswith("."):
+                    subdirs.append(Path(e.path))
+            elif include_vfx and nl == "vfx_bundle.json":
+                p = Path(e.path)
+                try:
+                    rp = p.resolve()
+                except OSError:
+                    rp = p
+                if rp not in seen_vfxs:
+                    seen_vfxs.add(rp)
+                    vfxs.append(p)
+                has_vfx = True
+            elif nl.endswith(".glb"):
+                p = Path(e.path)
+                try:
+                    rp = p.resolve()
+                except OSError:
+                    rp = p
+                if rp not in seen_glbs:
+                    seen_glbs.add(rp)
+                    glbs.append(p)
+        if not has_vfx:
+            for sd in subdirs:
+                _walk(sd, depth + 1)
+
+    for r in roots:
+        if r.is_dir():
+            _walk(r, 0)
+    glbs.sort()
+    vfxs.sort()
+    return glbs, vfxs
+
+
+def _build_viewer_catalog_entries(roots: list[Path], game_id: str) -> dict:
+    """Categorize exported models/VFX off the GUI thread."""
+    is_zzz = (game_id == "zzz")
+    glbs, vfxs = scan_viewer_exports(roots, include_vfx=is_zzz)
+    if not is_zzz:
+        buckets: dict[str, list[tuple[str, str, str]]] = {
+            "Characters": [],
+            "Enemies & Bosses": [],
+            "NPCs": [],
+            "Props & Objects": [],
+            "Stages & Maps": [],
+            "Other Models": [],
+        }
+        for glb in glbs:
+            parts_l = [pt.lower() for pt in glb.parts]
+            nl = glb.stem.lower()
+            if "characters" in parts_l or nl.startswith(("art_", "avatar_")):
+                key = "Characters"
+            elif "monsters" in parts_l or nl.startswith("monster_"):
+                key = "Enemies & Bosses"
+            elif "npcs" in parts_l or nl.startswith("npc_"):
+                key = "NPCs"
+            elif "props" in parts_l:
+                key = "Props & Objects"
+            elif "stages" in parts_l:
+                key = "Stages & Maps"
+            else:
+                key = "Other Models"
+            buckets[key].append((glb.stem, str(glb), f"{glb.stem} — {glb}"))
+        return {"categories": list(buckets.items()), "glb_count": len(glbs), "vfx_count": 0, "is_zzz": False}
+
+    from . import catalog as _cat
+    from .indexer import load_oz_character_index, load_oz_entities_index, load_oz_map_index
+
+    map_ci = {k.lower() for k in load_oz_map_index()}
+    oz_chars = load_oz_character_index()
+    bangboo_ci = {k.lower() for k in _cat.classify_bangboo(oz_chars)}
+    char_ci = {k.lower() for k in oz_chars} - bangboo_ci
+    ents = load_oz_entities_index()
+    monster_ci = {k.lower() for k in (ents.get("monsters") or {})}
+    npc_ci = {k.lower() for k in (ents.get("npcs") or {})}
+    weapon_ci = {k.lower() for ck in ("weapons", "props") for k in (ents.get(ck) or {})}
+    map_tokens = (
+        "stage", "map", "env_", "site", "mine", "ring", "suburbs",
+        "skyscraper", "roscaelifer", "whitfield", "maincity", "fortune",
+        "reverbarena", "handoffice", "beach", "amusementpark", "hiddenreef",
+        "airshipport", "belltowersquare", "bangboo",
+    )
+    buckets = {
+        "Characters": [],
+        "Bangboo": [],
+        "Monsters & Bosses": [],
+        "NPCs": [],
+        "W-Engines & Props": [],
+        "Maps / Stages": [],
+        "Effects (VFX)": [(vxp.parent.name, f"vfx::{vxp}", f"VFX Bundle: {vxp.parent.name} — {vxp}") for vxp in vfxs],
+        "Other Models": [],
+    }
+    for glb in glbs:
+        name = glb.stem
+        nlow = name.lower()
+        n_nofull = nlow[:-5] if nlow.endswith("_full") else nlow
+        plow = glb.parent.name.lower()
+        par_full = str(glb.parent).lower()
+        cands = (nlow, plow)
+        is_bb_minigame = any(t in nlow or t in par_full for t in ("amusement", "autochess", "knockout", "megarobot", "platformer", "pinball"))
+        if any(c in map_ci for c in (nlow, n_nofull, plow)):
+            key = "Maps / Stages"
+        elif any(c in bangboo_ci for c in cands) or (name.startswith(("Bangboo_", "Avatar_Bangboo_")) and not is_bb_minigame):
+            key = "Bangboo"
+        elif any(c in monster_ci for c in cands) or name.startswith("Monster_"):
+            key = "Monsters & Bosses"
+        elif any(c in npc_ci for c in cands) or name.startswith("NPC_"):
+            key = "NPCs"
+        elif any(c in weapon_ci for c in cands) or name.startswith(("Weapon_", "Device_", "Item_", "Destruction_")) or ("weapon" in nlow and name.startswith("Avatar_")):
+            key = "W-Engines & Props"
+        elif any(c in char_ci for c in cands) or name.startswith("Avatar_") or glb.parent.name.startswith("Avatar_"):
+            key = "Characters"
+        elif "maps_combined" in par_full or any(t in nlow or t in par_full for t in map_tokens):
+            key = "Maps / Stages"
+        else:
+            key = "Other Models"
+        if name.startswith("Weapon_"):
+            disp_label = _cat.wengine_display_name(name)
+        elif "weapon" in nlow and name.startswith("Avatar_"):
+            disp_label = _cat.display_name(name)
+        else:
+            disp_label = name
+        buckets[key].append((disp_label, str(glb), f"{name} — {glb}"))
+    return {"categories": list(buckets.items()), "glb_count": len(glbs), "vfx_count": len(vfxs), "is_zzz": True}
+
+
+class _CatalogScanWorker(QThread):
+    done = Signal(int, object)
+    failed = Signal(int, str)
+
+    def __init__(self, roots: list[Path], game_id: str, gen: int):
+        super().__init__()
+        self.roots = list(roots)
+        self.game_id = game_id
+        self.gen = gen
+
+    def run(self):
+        try:
+            self.done.emit(self.gen, _build_viewer_catalog_entries(self.roots, self.game_id))
+        except Exception as exc:
+            self.failed.emit(self.gen, str(exc))
+
+
 class NativeViewerWidget(QWidget):
     def __init__(self, choose_output_cb=None, game_root_cb=None, export_roots_cb=None, game_id: str = "zzz", parent=None):
         super().__init__(parent)
@@ -6376,6 +6553,8 @@ class NativeViewerWidget(QWidget):
         self._export_roots_cb = export_roots_cb
         self._game_id: str = (game_id or "zzz").strip().lower() or "zzz"
         self._workers: list[QThread] = []
+        self._catalog_workers: list[QThread] = []
+        self._catalog_scan_gen: int = 0
         self._load_generation: int = 0
         self._last_model_path: Path | None = None
         self._anim_clip: UnityAnimClip | None = None
@@ -6911,146 +7090,71 @@ class NativeViewerWidget(QWidget):
         alpha_note = " (RGBA transparent)" if getattr(self.viewport, "backdrop_mode", "") == "Transparent PNG" else ""
         self.status_lbl.setText(f"Saved screenshot ({img.width()}×{img.height()}{alpha_note}) -> {Path(out_p).name}")
 
-    def refresh_catalog(self):
-        self.tree.clear()
+    def refresh_catalog(self, _checked: bool = False, *, sync: bool = False):
+        self._catalog_scan_gen += 1
+        gen = self._catalog_scan_gen
         roots = self._get_export_roots()
-        if self._game_id != "zzz":
-            seen: set[Path] = set()
-            chars_node = QTreeWidgetItem(self.tree, ["Characters"])
-            monsters_node = QTreeWidgetItem(self.tree, ["Enemies & Bosses"])
-            npcs_node = QTreeWidgetItem(self.tree, ["NPCs"])
-            props_node = QTreeWidgetItem(self.tree, ["Props & Objects"])
-            stages_node = QTreeWidgetItem(self.tree, ["Stages & Maps"])
-            other_node = QTreeWidgetItem(self.tree, ["Other Models"])
-            for r in roots:
-                if not r.is_dir():
-                    continue
-                for glb in sorted(r.rglob("*.glb")):
-                    rp = glb.resolve()
-                    if rp in seen:
-                        continue
-                    seen.add(rp)
-                    parts_l = [pt.lower() for pt in glb.parts]
-                    nl = glb.stem.lower()
-                    if "characters" in parts_l or nl.startswith(("art_", "avatar_")):
-                        parent = chars_node
-                    elif "monsters" in parts_l or nl.startswith("monster_"):
-                        parent = monsters_node
-                    elif "npcs" in parts_l or nl.startswith("npc_"):
-                        parent = npcs_node
-                    elif "props" in parts_l:
-                        parent = props_node
-                    elif "stages" in parts_l:
-                        parent = stages_node
-                    else:
-                        parent = other_node
-                    it = QTreeWidgetItem(parent, [glb.stem])
-                    it.setData(0, Qt.UserRole, str(glb))
-                    it.setToolTip(0, f"{glb.stem} — {glb}")
-            for node in (chars_node, monsters_node, npcs_node, props_node, stages_node, other_node):
-                node.setExpanded(True)
-                node.setText(0, f"{node.text(0)} ({node.childCount()})")
-                if node not in (chars_node, stages_node) and node.childCount() == 0:
-                    node.setHidden(True)
-            if not self.viewport.gl_is_supported():
-                self.status_lbl.setText("3D Viewer unavailable — OpenGL 2.1+ required")
-                self.status_lbl.setToolTip(f"OpenGL compatibility check failed: {self._gl_unavailable_reason}")
-            else:
-                self.status_lbl.setText(f"Native 3D Viewer • {len(seen)} .glb in {self._get_primary_export_root()}")
+        if sync:
+            try:
+                data = _build_viewer_catalog_entries(roots, self._game_id)
+            except Exception as exc:
+                self._on_catalog_scan_failed(gen, str(exc))
+                return
+            self._apply_catalog_scan(gen, data)
             return
-        from . import catalog as _cat
-        from .indexer import load_oz_character_index, load_oz_entities_index, load_oz_map_index
-
-        map_ci = {k.lower() for k in load_oz_map_index()}
-        oz_chars = load_oz_character_index()
-        bangboo_ci = {k.lower() for k in _cat.classify_bangboo(oz_chars)}
-        char_ci = {k.lower() for k in oz_chars} - bangboo_ci
-        ents = load_oz_entities_index()
-        monster_ci = {k.lower() for k in (ents.get("monsters") or {})}
-        npc_ci = {k.lower() for k in (ents.get("npcs") or {})}
-        weapon_ci = {
-            k.lower()
-            for ck in ("weapons", "props")
-            for k in (ents.get(ck) or {})
-        }
-        map_tokens = (
-            "stage", "map", "env_", "site", "mine", "ring", "suburbs",
-            "skyscraper", "roscaelifer", "whitfield", "maincity", "fortune",
-            "reverbarena", "handoffice", "beach", "amusementpark", "hiddenreef",
-            "airshipport", "belltowersquare", "bangboo",
+        if self.viewport.gl_is_supported() and not self.has_loaded_scene() and not self._vfx_preview_mode:
+            self.status_lbl.setText("Scanning exported models...")
+        w = _CatalogScanWorker(roots, self._game_id, gen)
+        w.done.connect(self._apply_catalog_scan)
+        w.failed.connect(self._on_catalog_scan_failed)
+        w.finished.connect(
+            lambda w_ref=w: (
+                self._catalog_workers.remove(w_ref) if w_ref in self._catalog_workers else None,
+                w_ref.deleteLater(),
+            )
         )
-        seen: set[Path] = set()
-        chars_node = QTreeWidgetItem(self.tree, ["Characters"])
-        bangboo_node = QTreeWidgetItem(self.tree, ["Bangboo"])
-        monsters_node = QTreeWidgetItem(self.tree, ["Monsters & Bosses"])
-        npcs_node = QTreeWidgetItem(self.tree, ["NPCs"])
-        weapons_node = QTreeWidgetItem(self.tree, ["W-Engines & Props"])
-        maps_node = QTreeWidgetItem(self.tree, ["Maps / Stages"])
-        vfx_node = QTreeWidgetItem(self.tree, ["Effects (VFX)"])
-        other_node = QTreeWidgetItem(self.tree, ["Other Models"])
+        self._catalog_workers.append(w)
+        w.start()
 
-        seen_vfx: set[Path] = set()
-        for r in roots:
-            if not r.is_dir():
-                continue
-            for vxp in sorted(r.rglob("vfx_bundle.json")):
-                rp = vxp.resolve()
-                if rp in seen_vfx:
-                    continue
-                seen_vfx.add(rp)
-                it = QTreeWidgetItem(vfx_node, [vxp.parent.name])
-                it.setData(0, Qt.UserRole, f"vfx::{vxp}")
-                it.setToolTip(0, f"VFX Bundle: {vxp.parent.name} — {vxp}")
-            for glb in sorted(r.rglob("*.glb")):
-                rp = glb.resolve()
-                if rp in seen:
-                    continue
-                seen.add(rp)
-                name = glb.stem
-                nlow = name.lower()
-                n_nofull = nlow[:-5] if nlow.endswith("_full") else nlow
-                plow = glb.parent.name.lower()
-                par_full = str(glb.parent).lower()
-                cands = (nlow, plow)
-                is_bb_minigame = any(t in nlow or t in par_full for t in ("amusement", "autochess", "knockout", "megarobot", "platformer", "pinball"))
-                if any(c in map_ci for c in (nlow, n_nofull, plow)):
-                    parent = maps_node
-                elif any(c in bangboo_ci for c in cands) or (name.startswith(("Bangboo_", "Avatar_Bangboo_")) and not is_bb_minigame):
-                    parent = bangboo_node
-                elif any(c in monster_ci for c in cands) or name.startswith("Monster_"):
-                    parent = monsters_node
-                elif any(c in npc_ci for c in cands) or name.startswith("NPC_"):
-                    parent = npcs_node
-                elif any(c in weapon_ci for c in cands) or name.startswith(("Weapon_", "Device_", "Item_", "Destruction_")) or ("weapon" in nlow and name.startswith("Avatar_")):
-                    parent = weapons_node
-                elif any(c in char_ci for c in cands) or name.startswith("Avatar_") or glb.parent.name.startswith("Avatar_"):
-                    parent = chars_node
-                elif "maps_combined" in par_full or any(t in nlow or t in par_full for t in map_tokens):
-                    parent = maps_node
-                else:
-                    parent = other_node
-                if name.startswith("Weapon_"):
-                    disp_label = _cat.wengine_display_name(name)
-                elif "weapon" in nlow and name.startswith("Avatar_"):
-                    disp_label = _cat.display_name(name)
-                else:
-                    disp_label = name
-                it = QTreeWidgetItem(parent, [disp_label])
-                it.setData(0, Qt.UserRole, str(glb))
-                it.setToolTip(0, f"{name} — {glb}")
+    def _on_catalog_scan_failed(self, gen: int, err: str):
+        if gen != self._catalog_scan_gen:
+            return
+        if self.viewport.gl_is_supported() and not self.has_loaded_scene() and not self._vfx_preview_mode:
+            self.status_lbl.setText(f"Catalog scan failed: {err}")
 
-        for node in (chars_node, bangboo_node, monsters_node, npcs_node, weapons_node, maps_node, vfx_node, other_node):
-            node.setExpanded(node not in (vfx_node,))
-            node.setText(0, f"{node.text(0)} ({node.childCount()})")
-            if node not in (chars_node, maps_node) and node.childCount() == 0:
+    def _apply_catalog_scan(self, gen: int, data: dict):
+        if gen != self._catalog_scan_gen:
+            return
+        self.tree.clear()
+        is_zzz = bool(data.get("is_zzz"))
+        keep_visible = ("Characters", "Maps / Stages") if is_zzz else ("Characters", "Stages & Maps")
+        for label, items in (data.get("categories") or []):
+            node = QTreeWidgetItem(self.tree, [label])
+            for disp_label, user_data, tip in items:
+                it = QTreeWidgetItem(node, [disp_label])
+                it.setData(0, Qt.UserRole, user_data)
+                it.setToolTip(0, tip)
+            node.setExpanded(label != "Effects (VFX)")
+            node.setText(0, f"{label} ({node.childCount()})")
+            if label not in keep_visible and node.childCount() == 0:
                 node.setHidden(True)
+        q = self.search_edit.text().strip()
+        if q:
+            self._filter_tree(q)
         if not self.viewport.gl_is_supported():
             self.status_lbl.setText("3D Viewer unavailable — OpenGL 2.1+ required")
             self.status_lbl.setToolTip(f"OpenGL compatibility check failed: {self._gl_unavailable_reason}")
-        else:
-            self.status_lbl.setText(
-                f"Native 3D Viewer • {len(seen)} .glb, {len(seen_vfx)} VFX in {cfg.FINAL_ROOT}"
-            )
+        elif not self.has_loaded_scene() and not self._vfx_preview_mode:
+            glb_cnt = int(data.get("glb_count") or 0)
+            vfx_cnt = int(data.get("vfx_count") or 0)
+            if is_zzz:
+                self.status_lbl.setText(
+                    f"Native 3D Viewer • {glb_cnt} .glb, {vfx_cnt} VFX in {cfg.get_default_export_dir()}"
+                )
+            else:
+                self.status_lbl.setText(
+                    f"Native 3D Viewer • {glb_cnt} .glb in {self._get_primary_export_root()}"
+                )
 
     def _filter_tree(self, txt: str):
         q = txt.strip().lower()
@@ -7150,8 +7254,9 @@ class NativeViewerWidget(QWidget):
 
     def shutdown(self):
         """Release all viewer resources and wait briefly for background loader threads."""
+        self._catalog_scan_gen += 1
         self.unload_scene("closing")
-        for w in list(self._workers):
+        for w in list(self._workers) + list(self._catalog_workers):
             if w.isRunning():
                 w.wait(3000)
 

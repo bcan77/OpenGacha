@@ -1260,6 +1260,49 @@ def detect_build_platform(game_root: Path, files_root: Path) -> str:
     return "Unknown"
 
 
+def detect_source_kind(game_root: Path | None) -> str:
+    """Return normalized telemetry source kind: 'pc_cdn', 'android', 'pc_local', or 'unknown'."""
+    if game_root is None:
+        return "unknown"
+    try:
+        root = Path(game_root)
+    except Exception:
+        return "unknown"
+    try:
+        if (
+            is_cdn_workspace_root(root)
+            or (root / ".hsr_cdn_state.json").is_file()
+            or (root / "StarRail_Data" / "StreamingAssets" / ".hsr_cdn_state.json").is_file()
+        ):
+            return "pc_cdn"
+    except OSError:
+        pass
+    try:
+        files_root = resolve_files_root(root)
+        plat = detect_build_platform(root, files_root)
+    except Exception:
+        files_root = root
+        plat = "Unknown"
+    if plat == "Android":
+        return "android"
+    s = f"{root} {files_root}"
+    if (
+        "com.HoYoverse.hkrpgoversea" in s
+        or "com.miHoYo.hkrpg" in s
+        or (root / "Asb" / "Android").is_dir()
+        or (root / "files" / "Asb" / "Android").is_dir()
+    ):
+        return "android"
+    if (
+        plat == "PC (Windows)"
+        or (root / "StarRail.exe").is_file()
+        or (root / "StarRail_Data").is_dir()
+        or (root / "Asb" / "Windows").is_dir()
+    ):
+        return "pc_local"
+    return "pc_local" if root.exists() else "unknown"
+
+
 def _read_small_text(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8", errors="ignore").strip()

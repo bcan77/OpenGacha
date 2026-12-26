@@ -1190,12 +1190,10 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
         def _telemetry_ctx(self, log_lines: list[str]) -> tuple[str, str, str]:
             game_id = str(getattr(self.parent_win, "_game_id", "zzz") or "zzz")
             groot = getattr(self.parent_win, "game_root", None)
-            if groot is not None and cfg.is_cdn_workspace_root(groot):
-                src_kind = "pc_cdn"
-            elif groot is not None and cfg.detect_source_kind(groot) == "android":
-                src_kind = "android"
-            else:
-                src_kind = "pc_local"
+            try:
+                src_kind = cfg.detect_source_kind(groot)
+            except Exception:
+                src_kind = "unknown"
             joined = "\n".join(log_lines)
             if "falling back to legacy AnimeStudio.CLI" in joined:
                 eng = "rust->cli"
@@ -1222,18 +1220,21 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
 
                 err_code = extract_meaningful_error(log_lines, rc)
                 log_tail = "\n".join(log_lines)[-2500:]
-            telemetry.send_export_telemetry_async(
-                category=self._exp_scope,
-                status="done" if rc == 0 else "failed",
-                duration_ms=dur_ms,
-                error_code=err_code,
-                game=game_id,
-                item_name=f"Batch: {self._exp_scope}",
-                engine=eng,
-                source_kind=src_kind,
-                log_tail=log_tail,
-                app_version=__version__,
-            )
+            try:
+                telemetry.send_export_telemetry_async(
+                    category=self._exp_scope,
+                    status="done" if rc == 0 else "failed",
+                    duration_ms=dur_ms,
+                    error_code=err_code,
+                    game=game_id,
+                    item_name=f"Batch: {self._exp_scope}",
+                    engine=eng,
+                    source_kind=src_kind,
+                    log_tail=log_tail,
+                    app_version=__version__,
+                )
+            except Exception:
+                pass
             if rc == 0:
                 self.parent_win.curated_maps = load_curated_map_index()
                 self.parent_win._populate_basic_categories()
@@ -1248,18 +1249,21 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             dur_ms = int(max(0.0, time.monotonic() - self._exp_start_t) * 1000)
             log_lines = self.log_box.toPlainText().splitlines()
             game_id, src_kind, eng = self._telemetry_ctx(log_lines)
-            telemetry.send_export_telemetry_async(
-                category=self._exp_scope,
-                status="failed",
-                duration_ms=dur_ms,
-                error_code=str(msg or "error")[:500],
-                game=game_id,
-                item_name=f"Batch: {self._exp_scope}",
-                engine=eng,
-                source_kind=src_kind,
-                log_tail="\n".join(log_lines)[-2500:],
-                app_version=__version__,
-            )
+            try:
+                telemetry.send_export_telemetry_async(
+                    category=self._exp_scope,
+                    status="failed",
+                    duration_ms=dur_ms,
+                    error_code=str(msg or "error")[:500],
+                    game=game_id,
+                    item_name=f"Batch: {self._exp_scope}",
+                    engine=eng,
+                    source_kind=src_kind,
+                    log_tail="\n".join(log_lines)[-2500:],
+                    app_version=__version__,
+                )
+            except Exception:
+                pass
             _capture_handled_error(
                 f"Export failed ({self._exp_scope})",
                 msg,
@@ -3992,13 +3996,13 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             error_reporting.record_breadcrumb(f"Switch tab -> {('Basic', 'Advanced', '3D Viewer')[idx]}")
             if prev_idx == 2 and idx != 2 and self.viewer_widget is not None:
                 self.viewer_widget.unload_scene("left 3D Viewer")
-            if idx == 2:
-                vw = self._ensure_viewer_widget()
-                vw.refresh_catalog()
+            vw = self._ensure_viewer_widget() if idx == 2 else None
             self.mode_stack.setCurrentIndex(idx)
             self.btn_mode_basic.setChecked(idx == 0)
             self.btn_mode_adv.setChecked(idx == 1)
             self.btn_mode_viewer.setChecked(idx == 2)
+            if vw is not None:
+                vw.refresh_catalog()
 
         def _focus_search(self):
             idx = self.mode_stack.currentIndex()
@@ -4121,7 +4125,7 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                 def has_loaded_scene(self) -> bool:
                     return False
 
-                def refresh_catalog(self):
+                def refresh_catalog(self, *_args, **_kwargs):
                     pass
 
                 def shutdown(self):
@@ -4433,34 +4437,32 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                     "dest_dir": str(payload.get("dest_dir") or ""),
                     "error": err_txt,
                 })
-                task_logs = self.task_queue.get_logs(tid)
-                joined_logs = "\n".join(task_logs)
-                if cfg.is_cdn_workspace_root(self.game_root):
-                    src_kind = "pc_cdn"
-                elif cfg.detect_source_kind(self.game_root) == "android":
-                    src_kind = "android"
-                else:
-                    src_kind = "pc_local"
-                if "falling back to legacy AnimeStudio.CLI" in joined_logs:
-                    eng_used = "rust->cli"
-                elif "[Rust]" in joined_logs or "opengacha-rs" in joined_logs or "[rust]" in joined_logs:
-                    eng_used = "rust"
-                elif "AnimeStudio.CLI" in joined_logs:
-                    eng_used = "cli"
-                else:
-                    eng_used = ""
-                telemetry.send_export_telemetry_async(
-                    category=cat or "general",
-                    status=fin_status,
-                    duration_ms=dur_ms,
-                    error_code=err_txt[:500],
-                    game=self._game_id,
-                    item_name=str(payload.get("title") or "")[:120],
-                    engine=eng_used,
-                    source_kind=src_kind,
-                    log_tail=joined_logs[-2500:] if fin_status == "failed" else "",
-                    app_version=__version__,
-                )
+                try:
+                    task_logs = self.task_queue.get_logs(tid)
+                    joined_logs = "\n".join(task_logs)
+                    src_kind = cfg.detect_source_kind(self.game_root)
+                    if "falling back to legacy AnimeStudio.CLI" in joined_logs:
+                        eng_used = "rust->cli"
+                    elif "[Rust]" in joined_logs or "opengacha-rs" in joined_logs or "[rust]" in joined_logs:
+                        eng_used = "rust"
+                    elif "AnimeStudio.CLI" in joined_logs:
+                        eng_used = "cli"
+                    else:
+                        eng_used = ""
+                    telemetry.send_export_telemetry_async(
+                        category=cat or "general",
+                        status=fin_status,
+                        duration_ms=dur_ms,
+                        error_code=err_txt[:500],
+                        game=self._game_id,
+                        item_name=str(payload.get("title") or "")[:120],
+                        engine=eng_used,
+                        source_kind=src_kind,
+                        log_tail=joined_logs[-2500:] if fin_status == "failed" else "",
+                        app_version=__version__,
+                    )
+                except Exception:
+                    pass
                 if payload.get("status") == "done":
                     if self.viewer_widget is not None:
                         self.viewer_widget.refresh_catalog()
