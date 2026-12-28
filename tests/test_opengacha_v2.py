@@ -569,6 +569,7 @@ class BatchExportProgressAndWorkersTests(unittest.TestCase):
             self.assertIn("(mapped so far: 8/400)", joined)
             self.assertIn("Audio Map matched: 8/400", joined)
 
+    @unittest.skipUnless(importlib.util.find_spec("PySide6") is not None, "PySide6 not installed")
     def test_offscreen_export_dialog_workers_unlocked_and_progress_bar(self):
         script = r"""
 import os, sys, tempfile

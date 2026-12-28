@@ -1,6 +1,7 @@
 """Tests for Arknights: Endfield module registration, installer gating, and offscreen Qt Studio UI."""
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 import sys
@@ -190,6 +191,7 @@ class EndfieldModuleTests(unittest.TestCase):
                 self.assertTrue(curated_flags["map01/lv006"])
                 self.assertFalse(curated_flags["map02/terrain"])
 
+    @unittest.skipUnless(importlib.util.find_spec("PySide6") is not None, "PySide6 not installed")
     def test_offscreen_qt_launcher_and_endfield_studio(self):
         env = dict(os.environ)
         env["QT_QPA_PLATFORM"] = "offscreen"
