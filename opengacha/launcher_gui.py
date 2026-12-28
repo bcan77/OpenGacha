@@ -937,6 +937,14 @@ def launch_opengacha_gui(
                     target_root,
                     return_to_launcher_cb=_show_launcher,
                 )
+            elif gid == "endfield":
+                from openendfield.gui import open_endfield_explorer
+
+                studio = open_endfield_explorer(
+                    app,
+                    target_root,
+                    return_to_launcher_cb=_show_launcher,
+                )
             else:
                 from openhkrpg.gui import open_hsr_explorer
 

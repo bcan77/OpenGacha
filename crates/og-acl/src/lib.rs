@@ -42,6 +42,16 @@ extern "C" {
         err_buf_len: i32,
     ) -> i32;
 
+    fn oz_acl_decompress_endfield(
+        transform_data: *const u8,
+        transform_size: i32,
+        scalar_data: *const u8,
+        scalar_size: i32,
+        out: *mut OzAclClipOut,
+        err_buf: *mut c_char,
+        err_buf_len: i32,
+    ) -> i32;
+
     fn oz_acl_free_clip(out: *mut OzAclClipOut);
 
     fn oz_acl_decompress_sr(
@@ -182,6 +192,71 @@ impl Drop for SrClipOutGuard {
     }
 }
 
+/// Decompress vanilla ACL v2 transform (`qvvf`) and scalar (`float1f`) blobs (Endfield).
+pub fn decompress_endfield_acl(
+    transform_data: &[u8],
+    scalar_data: &[u8],
+) -> Result<DecodedAclClip, String> {
+    if transform_data.is_empty() && scalar_data.is_empty() {
+        return Ok(DecodedAclClip::default());
+    }
+    let t_len = i32::try_from(transform_data.len())
+        .map_err(|_| "ACL transform buffer exceeds i32 length".to_string())?;
+    let s_len = i32::try_from(scalar_data.len())
+        .map_err(|_| "ACL scalar buffer exceeds i32 length".to_string())?;
+
+    let mut guard = ClipOutGuard(OzAclClipOut::default());
+    let mut err_buf = [0u8; 512];
+    let rc = unsafe {
+        oz_acl_decompress_endfield(
+            if t_len > 0 {
+                transform_data.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            t_len,
+            if s_len > 0 {
+                scalar_data.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            s_len,
+            &mut guard.0,
+            err_buf.as_mut_ptr().cast::<c_char>(),
+            err_buf.len() as i32,
+        )
+    };
+    if rc != 0 {
+        let nul_pos = err_buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(err_buf.len() - 1);
+        let msg = CStr::from_bytes_with_nul(&err_buf[..=nul_pos])
+            .ok()
+            .and_then(|c| c.to_str().ok())
+            .unwrap_or("Endfield ACL decompression failed");
+        return Err(msg.to_string());
+    }
+    let t_cnt = usize::try_from(guard.0.times_count.max(0)).unwrap_or(0);
+    let v_cnt = usize::try_from(guard.0.values_count.max(0)).unwrap_or(0);
+    let times = if t_cnt > 0 && !guard.0.times.is_null() {
+        unsafe { std::slice::from_raw_parts(guard.0.times, t_cnt) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    let values = if v_cnt > 0 && !guard.0.values.is_null() {
+        unsafe { std::slice::from_raw_parts(guard.0.values, v_cnt) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    Ok(DecodedAclClip {
+        times,
+        values,
+        num_transform_tracks: guard.0.num_transform_tracks,
+        num_scalar_tracks: guard.0.num_scalar_tracks,
+    })
+}
+
 /// Decompress a Honkai: Star Rail ACL v1.x (`0xAC10AC10`) `CompressedClip` buffer.
 pub fn decompress_sr_acl(clip_data: &[u8]) -> Result<DecodedSrAclClip, String> {
     if clip_data.is_empty() {
@@ -246,6 +321,16 @@ mod tests {
 
         assert!(decompress_sr_acl(&[1, 2, 3, 4]).is_err());
         assert!(decompress_sr_acl(&[0xAB; 64]).is_err());
+    }
+
+    #[test]
+    fn endfield_empty_and_truncated_inputs_return_safe_results() {
+        let empty = decompress_endfield_acl(&[], &[]).unwrap();
+        assert!(empty.times.is_empty());
+        assert!(empty.values.is_empty());
+
+        assert!(decompress_endfield_acl(&[1, 2, 3, 4], &[]).is_err());
+        assert!(decompress_endfield_acl(&[0xAB; 64], &[]).is_err());
     }
 
     #[test]

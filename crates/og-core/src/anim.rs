@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use og_acl::{decompress_sr_acl, decompress_zzz_acl};
+use og_acl::{decompress_endfield_acl, decompress_sr_acl, decompress_zzz_acl};
 use rayon::prelude::*;
 
 use crate::mesh::UnityMesh;
@@ -1005,6 +1005,9 @@ impl UnityAnimationClip {
             true
         };
         let _compressed = r.read_bool()?;
+        if sf.is_endfield() {
+            let _transfer_compressed = r.read_bool()?;
+        }
         if ver_ge(ver, 4, 3) {
             let _use_hq = r.read_bool()?;
         }
@@ -1108,6 +1111,9 @@ impl UnityAnimationClip {
 
         clip.sample_rate = r.read_f32()?;
         let _wrap_mode = r.read_i32()?;
+        if sf.is_endfield() {
+            let _acl_type = r.read_i32()?;
+        }
         if ver_ge(ver, 3, 4) {
             // m_Bounds AABB (center + extent)
             skip_vec3(&mut r, ver)?;
@@ -1151,7 +1157,24 @@ impl UnityAnimationClip {
             let _dense_begin_time = r.read_f32()?;
             dense_samples = r.read_f32_array()?;
 
-            if sf.is_zzz() {
+            if sf.is_endfield() {
+                // Endfield ACLDenseClip trailer + ConstantClip + m_CompressedCurveCount
+                let _dense_acl_type = r.read_i32()?;
+                let _dense_acl_array = r.read_u8_array()?;
+                r.align4();
+                let _pos_factor = r.read_f32()?;
+                let _euler_factor = r.read_f32()?;
+                let _scale_factor = r.read_f32()?;
+                let _float_factor = r.read_f32()?;
+                let _n_pos_curves = r.read_u32()?;
+                let _n_rot_curves = r.read_u32()?;
+                let _n_euler_curves = r.read_u32()?;
+                let _n_scale_curves = r.read_u32()?;
+                if ver_ge(ver, 4, 3) {
+                    const_data = r.read_f32_array()?;
+                }
+                let _compressed_curve_count = r.read_u32()?;
+            } else if sf.is_zzz() {
                 if ver_ge(ver, 4, 3) {
                     const_data = r.read_f32_array()?;
                 }
@@ -1316,6 +1339,46 @@ impl UnityAnimationClip {
             }
         }
 
+        let mut ef_transform_buf = Vec::new();
+        let mut ef_float_buf = Vec::new();
+        if sf.is_endfield() && r.remaining() >= 4 {
+            // AnimClipAclCompressedBuffer (0xac11ac11 ACL v2 tracks)
+            let _ef_acl_ver = r.read_i32()?;
+            ef_transform_buf = r.read_u8_array()?;
+            r.align4();
+            let _ef_root_motion_buf = r.read_u8_array()?;
+            r.align4();
+            ef_float_buf = r.read_u8_array()?;
+            r.align4();
+            let _ef_sub_track_masks = r.read_u8_array()?;
+            r.align4();
+            let _ef_sub_track_const_masks = r.read_u8_array()?;
+            r.align4();
+            if r.remaining() >= 12 {
+                let _output_track_count = r.read_u16()?;
+                let _root_pos_index = r.read_u16()?;
+                let _root_rot_index = r.read_u16()?;
+                let _root_scale_index = r.read_u16()?;
+                let _root_track_count = r.read_u16()?;
+                let _float_curve_count = r.read_u16()?;
+            }
+            if r.remaining() >= 4 {
+                let _default_indices = r.read_i16_array()?;
+                r.align4();
+            }
+            if r.remaining() >= 4 {
+                let _const_indices = r.read_i16_array()?;
+                r.align4();
+            }
+            if r.remaining() >= 4 {
+                let _const_values = r.read_f32_array()?;
+                r.align4();
+            }
+            if !ef_transform_buf.is_empty() || !ef_float_buf.is_empty() {
+                clip.has_acl = true;
+            }
+        }
+
         if ver_ge(ver, 2018, 3) {
             let _has_generic_root = r.read_bool()?;
             let _has_motion_float = r.read_bool()?;
@@ -1338,6 +1401,9 @@ impl UnityAnimationClip {
                     let _int_param = r.read_i32()?;
                 }
                 let _msg_opts = r.read_i32()?;
+                if sf.is_endfield() {
+                    let _hash_code_type = r.read_i32()?;
+                }
             }
         }
 
@@ -1345,7 +1411,7 @@ impl UnityAnimationClip {
             r.align4();
         }
 
-        let stream_info = if r.remaining() >= 12 {
+        let stream_info = if !sf.is_endfield() && r.remaining() >= 12 {
             r.read_streaming_info(ver)?
         } else {
             StreamingInfo::default()
@@ -1499,6 +1565,38 @@ impl UnityAnimationClip {
                         &dense_samples[frame_off + ci..frame_off + dense_cc],
                     );
                     ci += step.max(1);
+                }
+            }
+        }
+
+        // Pass 3c: Endfield ACL v2 tracks (`AnimClipAclCompressedBuffer`)
+        if sf.is_endfield() && (!ef_transform_buf.is_empty() || !ef_float_buf.is_empty()) {
+            if let Ok(decoded) = decompress_endfield_acl(&ef_transform_buf, &ef_float_buf) {
+                let stride = 10usize * decoded.num_transform_tracks as usize
+                    + decoded.num_scalar_tracks as usize;
+                if stride > 0 {
+                    for (frame_idx, &time) in decoded.times.iter().enumerate() {
+                        let frame_base = frame_idx * stride;
+                        if frame_base + stride > decoded.values.len() {
+                            break;
+                        }
+                        let mut ci = 0usize;
+                        while ci < stride {
+                            let step = decode_slice_at(
+                                &mut acc,
+                                tos,
+                                &clip.bindings,
+                                &ranges,
+                                ci,
+                                time,
+                                &decoded.values[frame_base + ci..frame_base + stride],
+                            );
+                            ci += step.max(1);
+                        }
+                        if time.is_finite() {
+                            last_frame = last_frame.max(time);
+                        }
+                    }
                 }
             }
         }

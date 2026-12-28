@@ -108,6 +108,9 @@ impl UnityTexture2D {
         } else {
             let _wrap_mode = r.read_i32()?;
         }
+        if sf.is_endfield() {
+            let _texture_group = r.read_u32()?;
+        }
         if ver[0] >= 3 {
             let _lightmap_format = r.read_i32()?;
         }
@@ -115,6 +118,19 @@ impl UnityTexture2D {
             let _color_space = r.read_i32()?;
         }
         if ver[0] > 2020 || (ver[0] == 2020 && ver[1] >= 2) {
+            if sf.is_endfield() && r.remaining() < 4 {
+                return Ok(Self {
+                    path_id: obj.path_id,
+                    name,
+                    width,
+                    height,
+                    complete_image_size,
+                    texture_format,
+                    mip_count,
+                    image_data: Vec::new(),
+                    stream_data: StreamingInfo::default(),
+                });
+            }
             let blob_len = r.read_i32()?;
             if blob_len > 0 && (blob_len as usize) <= r.remaining() {
                 r.skip(blob_len as usize)?;
@@ -124,7 +140,11 @@ impl UnityTexture2D {
             r.align4();
         }
 
-        let image_data_size = r.read_i32()?;
+        let image_data_size = if sf.is_endfield() && r.remaining() < 4 {
+            0
+        } else {
+            r.read_i32()?
+        };
         let mut image_data = Vec::new();
         let mut stream_data = StreamingInfo::default();
         if image_data_size == 0 && (ver[0] > 5 || (ver[0] == 5 && ver[1] >= 3)) {

@@ -1,10 +1,10 @@
 {
   "schema_version": 2,
   "project": "OpenGacha",
-  "version": "2.5.1",
+  "version": "2.6.0",
   "branches": {
     "MainLauncher": {
-      "role": "Primary unified branch: OpenIV-style hub, Endfield theme, shared StudioGameBackend UI, packaging, CI, and multi-game Rust engine (Phases 1-10).",
+      "role": "Primary unified branch: OpenIV-style hub, Endfield theme, shared StudioGameBackend UI, packaging, CI, and multi-game Rust engine (ZZZ, HSR, and pure-Rust Arknights: Endfield).",
       "owns": [
         "opengacha.py",
         "opengacha/",
@@ -89,6 +89,14 @@
       "owns": [
         "openhkrpg/",
         "crates/og-core/src/games/hsr/"
+      ]
+    },
+    "ArknightsEndfield": {
+      "role": "Arknights: Endfield module branch with 100% pure-Rust engine (VFS, BundleManifest, SparkBuffer, AKPK audio, ACL v2, catalog v2) and unified 13-category Studio UI adapter.",
+      "owns": [
+        "openendfield/",
+        "assets/games/endfield_icon.png",
+        "crates/og-core/src/games/endfield/"
       ]
     }
   },

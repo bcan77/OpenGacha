@@ -55,6 +55,18 @@ struct hoyo_scalar_decompression_settings : public default_hoyo_scalar_decompres
     static constexpr bool skip_initialize_safety_checks() { return true; }
 };
 
+struct endfield_transform_decompression_settings : public default_transform_decompression_settings {
+    static constexpr compressed_tracks_version16 version_supported() {
+        return compressed_tracks_version16::any;
+    }
+};
+
+struct endfield_scalar_decompression_settings : public default_scalar_decompression_settings {
+    static constexpr compressed_tracks_version16 version_supported() {
+        return compressed_tracks_version16::any;
+    }
+};
+
 constexpr uint32_t QVVF_STRIDE = 10;
 
 struct acl_writer : public track_writer {
@@ -439,6 +451,125 @@ int32_t oz_acl_decompress_zzz(
         return -1;
     } catch (...) {
         write_err(err_buf, err_buf_len, "Unknown ACL native decompression exception");
+        return -1;
+    }
+}
+
+int32_t oz_acl_decompress_endfield(
+    const uint8_t* transform_data,
+    int32_t transform_size,
+    const uint8_t* scalar_data,
+    int32_t scalar_size,
+    OzAclClipOut* out,
+    char* err_buf,
+    int32_t err_buf_len) {
+    if (out == nullptr) {
+        write_err(err_buf, err_buf_len, "Null output struct");
+        return -1;
+    }
+    std::memset(out, 0, sizeof(*out));
+    write_err(err_buf, err_buf_len, "");
+
+    acl::ansi_allocator alloc;
+    AlignedCopy t_buf(alloc);
+    AlignedCopy s_buf(alloc);
+
+    try {
+        if (!t_buf.copy_from(transform_data, transform_size) ||
+            !s_buf.copy_from(scalar_data, scalar_size)) {
+            throw std::bad_alloc();
+        }
+
+        const compressed_tracks* transform_tracks = parse_tracks(t_buf.ptr, t_buf.size, "transform");
+        const compressed_tracks* scalar_tracks = parse_tracks(s_buf.ptr, s_buf.size, "scalar");
+        if (transform_tracks == nullptr && scalar_tracks == nullptr) {
+            return 0;
+        }
+
+        decompression_context<endfield_transform_decompression_settings> transform_ctx;
+        if (transform_tracks != nullptr) {
+            if (!transform_ctx.initialize(*transform_tracks)) {
+                throw std::runtime_error("Failed to initialize Endfield ACL transform context");
+            }
+        }
+
+        decompression_context<endfield_scalar_decompression_settings> scalar_ctx;
+        if (scalar_tracks != nullptr) {
+            if (!scalar_ctx.initialize(*scalar_tracks)) {
+                throw std::runtime_error("Failed to initialize Endfield ACL scalar context");
+            }
+        }
+
+        float step = 0.0f;
+        int32_t times_count = 0;
+        uint32_t num_transform_tracks = 0;
+        uint32_t num_scalar_tracks = 0;
+
+        if (transform_tracks != nullptr) {
+            num_transform_tracks = transform_tracks->get_num_tracks();
+            times_count = static_cast<int32_t>(transform_tracks->get_num_samples_per_track());
+            step = rtm::scalar_reciprocal(transform_tracks->get_sample_rate());
+        }
+        if (scalar_tracks != nullptr) {
+            num_scalar_tracks = scalar_tracks->get_num_tracks();
+            if (times_count == 0) {
+                times_count = static_cast<int32_t>(scalar_tracks->get_num_samples_per_track());
+            }
+            if (step == 0.0f) {
+                step = rtm::scalar_reciprocal(scalar_tracks->get_sample_rate());
+            }
+        }
+
+        const size_t stride = static_cast<size_t>(QVVF_STRIDE) * num_transform_tracks + num_scalar_tracks;
+        const size_t values_count_sz = stride * static_cast<size_t>(times_count);
+        if (times_count <= 0 || values_count_sz == 0) {
+            return 0;
+        }
+
+        float* times_ptr = static_cast<float*>(std::malloc(sizeof(float) * static_cast<size_t>(times_count)));
+        float* values_ptr = static_cast<float*>(std::malloc(sizeof(float) * values_count_sz));
+        if (times_ptr == nullptr || values_ptr == nullptr) {
+            std::free(times_ptr);
+            std::free(values_ptr);
+            throw std::bad_alloc();
+        }
+        std::memset(values_ptr, 0, sizeof(float) * values_count_sz);
+        for (int32_t sample_index = 0; sample_index < times_count; ++sample_index) {
+            times_ptr[sample_index] = static_cast<float>(sample_index) * step;
+        }
+
+        acl_writer writer(values_ptr, num_transform_tracks, num_scalar_tracks);
+        if (transform_ctx.is_initialized()) {
+            const int32_t t_samples = static_cast<int32_t>(transform_tracks->get_num_samples_per_track());
+            const int32_t limit = t_samples < times_count ? t_samples : times_count;
+            for (int32_t sample_index = 0; sample_index < limit; ++sample_index) {
+                writer.set_frame(static_cast<uint32_t>(sample_index));
+                transform_ctx.seek(times_ptr[sample_index], sample_rounding_policy::none);
+                transform_ctx.decompress_tracks(writer);
+            }
+        }
+        if (scalar_ctx.is_initialized()) {
+            const int32_t s_samples = static_cast<int32_t>(scalar_tracks->get_num_samples_per_track());
+            const int32_t limit = s_samples < times_count ? s_samples : times_count;
+            for (int32_t sample_index = 0; sample_index < limit; ++sample_index) {
+                writer.set_frame(static_cast<uint32_t>(sample_index));
+                scalar_ctx.seek(times_ptr[sample_index], sample_rounding_policy::none);
+                scalar_ctx.decompress_tracks(writer);
+            }
+        }
+
+        out->times = times_ptr;
+        out->times_count = times_count;
+        out->values = values_ptr;
+        out->values_count = static_cast<int32_t>(values_count_sz);
+        out->num_transform_tracks = num_transform_tracks;
+        out->num_scalar_tracks = num_scalar_tracks;
+        return 0;
+    } catch (const std::exception& e) {
+        write_err(err_buf, err_buf_len, e.what());
+        return -1;
+    } catch (...) {
+        write_err(err_buf, err_buf_len, "Unknown Endfield ACL native decompression exception");
         return -1;
     }
 }

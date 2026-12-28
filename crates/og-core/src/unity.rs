@@ -863,6 +863,7 @@ impl SerializedFile {
             GameProfile::HonkaiStarRail
             | GameProfile::GenshinImpact
             | GameProfile::HonkaiImpact3
+            | GameProfile::ArknightsEndfield
             | GameProfile::UnityGeneric => false,
             GameProfile::Auto => {
                 self.version_tuple[0] >= 2020
@@ -881,6 +882,7 @@ impl SerializedFile {
             GameProfile::ZenlessZoneZero
             | GameProfile::GenshinImpact
             | GameProfile::HonkaiImpact3
+            | GameProfile::ArknightsEndfield
             | GameProfile::UnityGeneric => false,
             GameProfile::Auto => {
                 self.version_tuple[0] == 2019
@@ -888,6 +890,12 @@ impl SerializedFile {
                     && self.version_tuple[2] < 40
             }
         }
+    }
+
+    /// Returns true when this `SerializedFile` uses Arknights: Endfield's Unity 2021.3.x layout.
+    #[inline]
+    pub fn is_endfield(&self) -> bool {
+        matches!(self.game_profile, GameProfile::ArknightsEndfield)
     }
 
     #[cfg(test)]
@@ -1035,6 +1043,9 @@ impl UnityAssetBundle {
             .object_reader(raw, obj)
             .ok_or_else(|| OzError::InvalidFormat("AssetBundle offset out of bounds".into()))?;
         let name = read_named_object_header(&mut r, sf)?;
+        if sf.is_endfield() {
+            let _path_flags = r.read_i32()?;
+        }
         let preload_cnt = r.read_i32()?;
         let safe_preload = preload_cnt.max(0) as usize;
         let mut preload_table = Vec::with_capacity(safe_preload.min(65_536));
@@ -1334,6 +1345,11 @@ fn read_renderer_base(
         }
         if ver[0] >= 2021 {
             let _static_shadow_caster = r.read_u8()?;
+            if sf.is_endfield() {
+                let _realtime_shadow_caster = r.read_u8()?;
+                let _submesh_render_mode = r.read_u8()?;
+                let _character_index = r.read_u8()?;
+            }
         }
         let _motion_vectors = r.read_u8()?;
         let _light_probe_usage = r.read_u8()?;
@@ -1352,7 +1368,13 @@ fn read_renderer_base(
         if ver[0] > 2023 || (ver[0] == 2023 && ver[1] >= 3) {
             let _ = r.read_u8()?;
         }
+        if sf.is_endfield() {
+            let _render_foliage_occluder = r.read_u8()?;
+        }
         r.align4();
+        if sf.is_endfield() {
+            let _platform_specific_cast_shadows = r.read_u32()?;
+        }
         if ver[0] >= 2018 {
             let _rendering_layer_mask = r.read_u32()?;
         }
@@ -1379,10 +1401,10 @@ fn read_renderer_base(
     }
 
     let mat_cnt = r.read_i32()?;
-    if mat_cnt < 0 {
-        return Err(OzError::InvalidFormat("Negative material count".into()));
+    if mat_cnt < 0 || mat_cnt > 1_000_000 {
+        return Err(OzError::InvalidFormat(format!("Invalid material count: {mat_cnt}")));
     }
-    let mut materials = Vec::with_capacity(mat_cnt as usize);
+    let mut materials = Vec::with_capacity((mat_cnt as usize).min(65_536));
     for _ in 0..mat_cnt {
         materials.push(r.read_pptr(sf.version)?);
     }
@@ -1411,6 +1433,10 @@ fn read_renderer_base(
         let _anchor = r.read_pptr(sf.version)?;
     }
 
+    if sf.is_endfield() {
+        let _shadow_proxy_mesh = r.read_pptr(sf.version)?;
+    }
+
     if ver[0] > 4 || (ver[0] == 4 && ver[1] >= 3) {
         if ver[0] == 4 && ver[1] == 3 {
             let _sorting_layer = r.read_i16()?;
@@ -1432,6 +1458,15 @@ fn read_renderer_base(
             // HSR 2019.4.34f1 8-byte extra renderer trailer
             let _hsr_extra_0 = r.read_u32()?;
             let _hsr_extra_1 = r.read_u32()?;
+        } else if sf.is_endfield() {
+            let _enable_character_outline = r.read_bool()?;
+            let _enable_per_renderer_lighting = r.read_bool()?;
+            r.align4();
+            let _per_renderer_lighting_offset = r.read_vec3()?;
+            let _per_renderer_lighting_anchor = r.read_pptr(sf.version)?;
+            let _light_mode_mask = r.read_u32()?;
+            let _renderer_sorting_fudge = r.read_f32()?;
+            r.align4();
         }
     }
 
@@ -1497,10 +1532,10 @@ impl UnitySkinnedMeshRenderer {
 
         let mesh = r.read_pptr(sf.version)?;
         let num_bones = r.read_i32()?;
-        if num_bones < 0 {
-            return Err(OzError::InvalidFormat("Negative bone count".into()));
+        if num_bones < 0 || num_bones > 1_000_000 {
+            return Err(OzError::InvalidFormat(format!("Invalid bone count: {num_bones}")));
         }
-        let mut bones = Vec::with_capacity(num_bones as usize);
+        let mut bones = Vec::with_capacity((num_bones as usize).min(65_536));
         for _ in 0..num_bones {
             bones.push(r.read_pptr(sf.version)?);
         }
@@ -1524,6 +1559,14 @@ impl UnitySkinnedMeshRenderer {
                 path_id: 0,
             }
         };
+        if sf.is_endfield() && r.remaining() >= 28 {
+            r.skip(24)?; // m_AABB
+            let _dirty_aabb = r.read_bool()?;
+            r.align4();
+            if r.remaining() >= 12 {
+                let _skinning_root = r.read_pptr(sf.version)?;
+            }
+        }
 
         Ok(Self {
             base,
@@ -1597,14 +1640,20 @@ impl UnityMaterial {
 
         let has_max_mip = sf.type_hash_matches(obj, &["E1EE5B1091AC21B95BAED1351F8FB1C2"]);
         let tex_cnt = r.read_i32()?;
-        let mut tex_envs = Vec::with_capacity(tex_cnt.max(0) as usize);
-        for _ in 0..tex_cnt.max(0) {
+        if tex_cnt < 0 || tex_cnt > 1_000_000 {
+            return Err(OzError::InvalidFormat(format!("Invalid Material tex_cnt: {tex_cnt}")));
+        }
+        let mut tex_envs = Vec::with_capacity((tex_cnt as usize).min(65_536));
+        for _ in 0..tex_cnt {
             let prop_name = r.read_aligned_string()?;
             let texture = r.read_pptr(sf.version)?;
             let scale = r.read_vec2()?;
             let offset = r.read_vec2()?;
             if has_max_mip {
                 r.skip(4)?;
+            }
+            if sf.is_endfield() {
+                let _uv_set_index = r.read_i32()?;
             }
             tex_envs.push(UnityTexEnv {
                 name: prop_name,
@@ -1615,24 +1664,37 @@ impl UnityMaterial {
         }
         if ver[0] >= 2021 {
             let int_cnt = r.read_i32()?;
-            for _ in 0..int_cnt.max(0) {
+            if int_cnt < 0 || int_cnt > 1_000_000 {
+                return Err(OzError::InvalidFormat(format!("Invalid Material int_cnt: {int_cnt}")));
+            }
+            for _ in 0..int_cnt {
                 let _ = r.read_aligned_string()?;
                 let _ = r.read_i32()?;
             }
         }
         let flt_cnt = r.read_i32()?;
-        let mut floats = Vec::with_capacity(flt_cnt.max(0) as usize);
-        for _ in 0..flt_cnt.max(0) {
+        if flt_cnt < 0 || flt_cnt > 1_000_000 {
+            return Err(OzError::InvalidFormat(format!("Invalid Material flt_cnt: {flt_cnt}")));
+        }
+        let mut floats = Vec::with_capacity((flt_cnt as usize).min(65_536));
+        for _ in 0..flt_cnt {
             let k = r.read_aligned_string()?;
             let v = r.read_f32()?;
             floats.push((k, v));
         }
         let col_cnt = r.read_i32()?;
-        let mut colors = Vec::with_capacity(col_cnt.max(0) as usize);
-        for _ in 0..col_cnt.max(0) {
+        if col_cnt < 0 || col_cnt > 1_000_000 {
+            return Err(OzError::InvalidFormat(format!("Invalid Material col_cnt: {col_cnt}")));
+        }
+        let mut colors = Vec::with_capacity((col_cnt as usize).min(65_536));
+        for _ in 0..col_cnt {
             let k = r.read_aligned_string()?;
             let c = r.read_vec4()?;
             colors.push((k, c));
+        }
+
+        if sf.is_endfield() && r.remaining() >= 12 {
+            let _subsurface_profile = r.read_pptr(sf.version)?;
         }
 
         Ok(Self {
@@ -1649,8 +1711,11 @@ impl UnityMaterial {
         for slot in [
             "_MainTex",
             "_BaseMap",
+            "_BaseColorMap",
             "_AlbedoTex",
+            "_AlbedoMap",
             "_DiffuseTex",
+            "_DiffuseMap",
             "_ColorTex",
             "_Diffuse",
             "_Albedo",
@@ -2105,40 +2170,50 @@ impl UnityWorkspace {
         for item in per_blk {
             let (blk_name, bundles) = item?;
             for bundle in bundles {
-                let bundle_idx = ws.bundle_resources.len();
-                let mut res_map: HashMap<String, Vec<u8>> = HashMap::new();
-                let mut cab_entries: Vec<(String, String, Vec<u8>, SerializedFile)> = Vec::new();
-                for entry in bundle.files {
-                    let base = cab_basename_lower(&entry.path);
-                    if base.ends_with(".ress") || base.ends_with(".resource") {
-                        ws.resource_fallback
-                            .entry(base.clone())
-                            .or_insert(bundle_idx);
-                        res_map.entry(base).or_insert(entry.data);
-                        continue;
-                    }
-                    let Ok(sf) = SerializedFile::parse_with_profile(&entry.data, profile) else {
-                        continue;
-                    };
-                    cab_entries.push((entry.path, base, entry.data, sf));
-                }
-                ws.bundle_resources.push(res_map);
-                for (name, base, raw, sf) in cab_entries {
-                    let idx = ws.files.len();
-                    ws.cab_index.entry(base.clone()).or_insert(idx);
-                    ws.cab_candidates.entry(base.clone()).or_default().push(idx);
-                    ws.files.push(LoadedCab {
-                        name,
-                        name_lower: base,
-                        blk_name: blk_name.clone(),
-                        bundle_idx,
-                        sf,
-                        raw,
-                    });
-                }
+                ws.add_bundle_container(blk_name.clone(), bundle, profile);
             }
         }
         Ok(ws)
+    }
+
+    /// Parse and insert a single decrypted `BundleContainer` into this workspace.
+    pub fn add_bundle_container(
+        &mut self,
+        blk_name: String,
+        bundle: BundleContainer,
+        profile: GameProfile,
+    ) {
+        let bundle_idx = self.bundle_resources.len();
+        let mut res_map: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut cab_entries: Vec<(String, String, Vec<u8>, SerializedFile)> = Vec::new();
+        for entry in bundle.files {
+            let base = cab_basename_lower(&entry.path);
+            if base.ends_with(".ress") || base.ends_with(".resource") {
+                self.resource_fallback
+                    .entry(base.clone())
+                    .or_insert(bundle_idx);
+                res_map.entry(base).or_insert(entry.data);
+                continue;
+            }
+            let Ok(sf) = SerializedFile::parse_with_profile(&entry.data, profile) else {
+                continue;
+            };
+            cab_entries.push((entry.path, base, entry.data, sf));
+        }
+        self.bundle_resources.push(res_map);
+        for (name, base, raw, sf) in cab_entries {
+            let idx = self.files.len();
+            self.cab_index.entry(base.clone()).or_insert(idx);
+            self.cab_candidates.entry(base.clone()).or_default().push(idx);
+            self.files.push(LoadedCab {
+                name,
+                name_lower: base,
+                blk_name: blk_name.clone(),
+                bundle_idx,
+                sf,
+                raw,
+            });
+        }
     }
 
     pub fn resource_count(&self) -> usize {

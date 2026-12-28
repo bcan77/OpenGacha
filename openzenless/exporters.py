@@ -184,8 +184,10 @@ def export_blk_asset_types(
         blks = [source_path] if source_path.is_file() else sorted(source_path.rglob("*.blk"))
         if not blks:
             raise FileNotFoundError(f"No .blk files found under {source_path}")
-        for b in blks:
+        for idx, b in enumerate(blks, 1):
             shutil.copy2(b, out_dir / b.name)
+            if len(blks) <= 20 or idx % 20 == 0 or idx == len(blks):
+                _emit(log_cb, f"[{idx}/{len(blks)}] Copied {b.name} ({idx}/{len(blks)})")
         _emit(log_cb, f"Copied {len(blks)} raw .blk container(s) -> {out_dir}")
         return 0
     if not cfg.CLI_EXE.exists() or not cfg.can_run_cli():
@@ -1842,6 +1844,7 @@ def export_character_family(
     if not clean_ids:
         return 1
     first_rc = 0
+    ok_cnt = 0
     for idx, cid in enumerate(clean_ids, 1):
         if _EXPORT_CANCEL.is_set():
             _emit(log_cb, "[Cancelled] Family export stopped by user.")
@@ -1856,8 +1859,11 @@ def export_character_family(
         except Exception as exc:
             _emit(log_cb, f"[ERROR] Family member {cid} failed: {exc}")
             rc = 1
-        if rc != 0 and first_rc == 0:
+        if rc == 0:
+            ok_cnt += 1
+        elif first_rc == 0:
             first_rc = rc
+    _emit(log_cb, f"Family export complete: {ok_cnt}/{len(clean_ids)} succeeded")
     return 130 if _EXPORT_CANCEL.is_set() else first_rc
 
 
@@ -2232,20 +2238,29 @@ def export_scene_map(
                 return rc
 
             last_rc = 0
+            done_maps = 0
             if workers > 1 and len(oz_targets) > 1:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(oz_targets))) as pool:
-                    futs = [pool.submit(_export_one_oz_map, sname, entry) for sname, entry in oz_targets]
-                    for fut in concurrent.futures.as_completed(futs):
+                    fut_map = {pool.submit(_export_one_oz_map, sname, entry): sname for sname, entry in oz_targets}
+                    for fut in concurrent.futures.as_completed(fut_map):
+                        sname = fut_map[fut]
                         rc_one = fut.result()
                         if rc_one != 0:
                             last_rc = rc_one
+                        done_maps += 1
+                        _emit(_safe_log, f"[{done_maps}/{len(oz_targets)}] Completed map {sname} (rc={rc_one})")
             else:
-                for sname, entry in oz_targets:
+                for idx, (sname, entry) in enumerate(oz_targets, 1):
                     if _EXPORT_CANCEL.is_set():
                         return 130
+                    if len(oz_targets) > 1:
+                        _emit(_safe_log, f"[{idx}/{len(oz_targets)}] Exporting map {sname}...")
                     rc_one = _export_one_oz_map(sname, entry)
                     if rc_one != 0:
                         last_rc = rc_one
+                    done_maps += 1
+                    if len(oz_targets) > 1:
+                        _emit(_safe_log, f"[{done_maps}/{len(oz_targets)}] Completed map {sname} (rc={rc_one})")
             return 130 if _EXPORT_CANCEL.is_set() else last_rc
 
     stages = load_curated_map_index()
@@ -2260,7 +2275,7 @@ def export_scene_map(
         if targets:
             base_out = out_dir or (cfg.FINAL_ROOT / "Exports")
             last_rc = 0
-            for sname, blocks in targets:
+            for idx, (sname, blocks) in enumerate(targets, 1):
                 if _EXPORT_CANCEL.is_set():
                     return 130
                 resolved = ensure_required_blks(
@@ -2275,9 +2290,10 @@ def export_scene_map(
                     continue
                 dest = base_out / sname
                 cab_active = _zzz_cab_map_exists()
+                prefix = f"[{idx}/{len(targets)}] " if len(targets) > 1 else ""
                 _emit(
                     log_cb,
-                    f"Exporting map {sname} ({len(resolved)} .blk(s)) via AnimeStudio.CLI "
+                    f"{prefix}Exporting map {sname} ({len(resolved)} .blk(s)) via AnimeStudio.CLI "
                     f"({'CABMap' if cab_active else 'fallback'} mode) -> {dest}",
                 )
                 if cab_active:
@@ -2632,7 +2648,7 @@ def _resolve_wem_dest(
     return sub_out / entry_name, False
 
 
-def _decode_wav_jobs(wav_jobs: list[tuple[Path, Path]]) -> None:
+def _decode_wav_jobs(wav_jobs: list[tuple[Path, Path]], workers: int | None = None) -> None:
     if not wav_jobs:
         return
     if rust_bridge.is_rust_accelerator_available():
@@ -2651,7 +2667,8 @@ def _decode_wav_jobs(wav_jobs: list[tuple[Path, Path]]) -> None:
         )
         if proc.returncode == 0 and w_dst.is_file():
             w_src.unlink(missing_ok=True)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=cfg.adaptive_worker_count("audio", max_workers=12)) as pool:
+    max_w = max(1, int(workers)) if workers is not None else cfg.adaptive_worker_count("audio", max_workers=12)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
         list(pool.map(_decode_one, remaining))
 
 
@@ -2689,6 +2706,7 @@ def export_audio_pck(
     use_wwise_map: bool = True,
     decode_wav: bool = False,
     extract_bnk: bool = True,
+    workers: int = 1,
     log_cb=None,
     game_root: Path | None = None,
 ) -> int:
@@ -2700,22 +2718,30 @@ def export_audio_pck(
         raise FileNotFoundError(f"No .pck files found in {source_path}")
     decode_wav = _ensure_audio_tools(use_wwise_map, decode_wav, log_cb=log_cb, game_root=game_root)
     mapper = None
+    map_total = 0
     if use_wwise_map:
         mapper = load_wwise_mapper(game_root=game_root, auto_build=True, log_cb=log_cb)
         if mapper is not None:
             st = mapper.stats() if hasattr(mapper, "stats") else {}
+            ext_cnt = int(st.get("ext_key_count") or 0)
+            wem_cnt = int(st.get("wem_key_count") or 0)
+            map_total = ext_cnt + wem_cnt
             _emit(
                 log_cb,
                 f"Loaded OpenZenless Audio Map ({st.get('source_format', 'map')}: "
-                f"{int(st.get('ext_key_count') or 0):,} EXT, {int(st.get('wem_key_count') or 0):,} WEM)",
+                f"{ext_cnt:,} EXT, {wem_cnt:,} WEM)",
             )
         else:
             _emit(log_cb, "WARNING: Audio Map not built; falling back to raw AKPK filenames.")
+
+    def _fmt_mapped(n: int) -> str:
+        return f"{n}/{map_total}" if map_total > 0 else f"{n}"
 
     out_dir.mkdir(parents=True, exist_ok=True)
     total = 0
     mapped_count = 0
     bnk_wem_count = 0
+    eff_workers = max(1, int(workers))
 
     ozam_path = getattr(mapper, "source_path", None) if (use_wwise_map and mapper is not None) else None
     can_rust_pck = (not use_wwise_map) or (mapper is None) or (ozam_path is not None)
@@ -2728,8 +2754,8 @@ def export_audio_pck(
             if rst is not None:
                 if decode_wav and int(rst.get("wav_failed") or 0) > 0:
                     rem_jobs = [(w, w.with_suffix(".wav")) for w in out_dir.rglob("*.wem") if not w.with_suffix(".wav").is_file()]
-                    _decode_wav_jobs(rem_jobs)
-                _emit(log_cb, f"Extracted {int(rst.get('bnk_wems') or 0)} embedded WEM(s) from {source_path.name} (mapped: {int(rst.get('mapped') or 0)})")
+                    _decode_wav_jobs(rem_jobs, workers=eff_workers)
+                _emit(log_cb, f"Extracted {int(rst.get('bnk_wems') or 0)} embedded WEM(s) from {source_path.name} (mapped: {_fmt_mapped(int(rst.get('mapped') or 0))})")
                 return 0
         raw = source_path.read_bytes()
         lang_hint = _infer_audio_lang_hint(source_path)
@@ -2748,13 +2774,13 @@ def export_audio_pck(
             if decode_wav:
                 wav_jobs.append((dest, dest.with_suffix(".wav")))
         if not _EXPORT_CANCEL.is_set():
-            _decode_wav_jobs(wav_jobs)
-        _emit(log_cb, f"Extracted {len(wems)} embedded WEM(s) from {source_path.name} (mapped: {mapped_count})")
+            _decode_wav_jobs(wav_jobs, workers=eff_workers)
+        _emit(log_cb, f"Extracted {len(wems)} embedded WEM(s) from {source_path.name} (mapped: {_fmt_mapped(mapped_count)})")
         return 130 if _EXPORT_CANCEL.is_set() else 0
 
-    for pck in pcks:
+    def _unpack_one_pck(pck: Path) -> tuple[Path, int, int, int, str | None]:
         if _EXPORT_CANCEL.is_set():
-            return 130
+            return pck, 0, 0, 0, None
         if can_rust_pck:
             rst = rust_bridge.extract_pck_openzenless_fast(
                 pck,
@@ -2767,31 +2793,29 @@ def export_audio_pck(
             )
             if rst is not None:
                 if decode_wav and int(rst.get("wav_failed") or 0) > 0:
-                    rem_jobs = [(w, w.with_suffix(".wav")) for w in out_dir.rglob("*.wem") if not w.with_suffix(".wav").is_file()]
-                    _decode_wav_jobs(rem_jobs)
-                n_ent = int(rst.get("entries_extracted") or 0)
-                n_bnk = int(rst.get("bnk_wems") or 0)
-                mapped_count += int(rst.get("mapped") or 0)
-                bnk_wem_count += n_bnk
-                total += n_ent
-                _emit(
-                    log_cb,
-                    f"Unpacked {n_ent} entries (+{n_bnk} .bnk WEMs) from {pck.name} "
-                    f"(mapped so far: {mapped_count})",
+                    pck_sub = out_dir / pck.stem if len(pcks) > 1 else out_dir
+                    scan_root = pck_sub if pck_sub.is_dir() else out_dir
+                    rem_jobs = [(w, w.with_suffix(".wav")) for w in scan_root.rglob("*.wem") if not w.with_suffix(".wav").is_file()]
+                    _decode_wav_jobs(rem_jobs, workers=eff_workers)
+                return (
+                    pck,
+                    int(rst.get("entries_extracted") or 0),
+                    int(rst.get("bnk_wems") or 0),
+                    int(rst.get("mapped") or 0),
+                    None,
                 )
-                continue
         ak = parse_akpk(pck)
         if ak.get("error"):
-            _emit(log_cb, f"SKIP {pck.name}: {ak['error']}")
-            continue
+            return pck, 0, 0, 0, str(ak["error"])
         entries = ak["entries"][:limit] if limit > 0 else ak["entries"]
         lang_hint = _infer_audio_lang_hint(pck)
         wav_jobs: list[tuple[Path, Path]] = []
         pck_bnk_wems = 0
+        pck_mapped = 0
         with pck.open("rb") as src:
             for e in entries:
                 if _EXPORT_CANCEL.is_set():
-                    return 130
+                    return pck, 0, pck_bnk_wems, pck_mapped, None
                 src.seek(e["offset"])
                 raw = src.read(e["size"])
                 is_bnk = e["name"].lower().endswith(".bnk") or raw[:4] == b"BKHD"
@@ -2804,34 +2828,66 @@ def export_audio_pck(
                                 out_dir, lang_hint, pck.stem, f"{wid}.wem", mapper, len(pcks) > 1, bank_stem=bank_stem
                             )
                             if is_map:
-                                mapped_count += 1
+                                pck_mapped += 1
                             dest.parent.mkdir(parents=True, exist_ok=True)
                             dest.write_bytes(wbytes)
                             if decode_wav:
                                 wav_jobs.append((dest, dest.with_suffix(".wav")))
                         pck_bnk_wems += len(wems)
-                        bnk_wem_count += len(wems)
                         continue
                 dest, is_map = _resolve_wem_dest(
                     out_dir, lang_hint, pck.stem, e["name"], mapper, len(pcks) > 1
                 )
                 if is_map:
-                    mapped_count += 1
+                    pck_mapped += 1
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(raw)
                 if decode_wav and dest.suffix.lower() == ".wem":
                     wav_jobs.append((dest, dest.with_suffix(".wav")))
         if not _EXPORT_CANCEL.is_set():
-            _decode_wav_jobs(wav_jobs)
-        total += len(entries)
-        _emit(
-            log_cb,
-            f"Unpacked {len(entries)} entries (+{pck_bnk_wems} .bnk WEMs) from {pck.name} "
-            f"(mapped so far: {mapped_count})",
-        )
+            _decode_wav_jobs(wav_jobs, workers=eff_workers)
+        return pck, len(entries), pck_bnk_wems, pck_mapped, None
+
+    state_lock = threading.Lock()
+    done_pcks = 0
+
+    def _record_pck(res: tuple[Path, int, int, int, str | None]) -> None:
+        nonlocal done_pcks, total, mapped_count, bnk_wem_count
+        pck, n_ent, n_bnk, pck_mapped, skip_err = res
+        with state_lock:
+            done_pcks += 1
+            if skip_err is not None:
+                _emit(log_cb, f"[{done_pcks}/{len(pcks)}] SKIP {pck.name}: {skip_err}")
+                return
+            total += n_ent
+            mapped_count += pck_mapped
+            bnk_wem_count += n_bnk
+            _emit(
+                log_cb,
+                f"[{done_pcks}/{len(pcks)}] Unpacked {n_ent} entries (+{n_bnk} .bnk WEMs) from {pck.name} "
+                f"(mapped so far: {_fmt_mapped(mapped_count)})",
+            )
+
+    if eff_workers > 1 and len(pcks) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(eff_workers, len(pcks))) as pool:
+            futs = [pool.submit(_unpack_one_pck, pck) for pck in pcks]
+            for fut in concurrent.futures.as_completed(futs):
+                res = fut.result()
+                if _EXPORT_CANCEL.is_set():
+                    return 130
+                _record_pck(res)
+    else:
+        for pck in pcks:
+            if _EXPORT_CANCEL.is_set():
+                return 130
+            res = _unpack_one_pck(pck)
+            if _EXPORT_CANCEL.is_set():
+                return 130
+            _record_pck(res)
+
     _emit(
         log_cb,
-        f"Total audio entries extracted: {total} (+{bnk_wem_count} embedded .bnk WEMs, Audio Map matched: {mapped_count})",
+        f"Total audio entries extracted: {total} (+{bnk_wem_count} embedded .bnk WEMs, Audio Map matched: {_fmt_mapped(mapped_count)})",
     )
     return 130 if _EXPORT_CANCEL.is_set() else 0
 
@@ -2929,14 +2985,15 @@ def export_audio_entries(
             if decode_wav and int(rst.get("wav_failed") or 0) > 0:
                 rem_jobs = [(w, w.with_suffix(".wav")) for w in out_dir.rglob("*.wem") if not w.with_suffix(".wav").is_file()]
                 _decode_wav_jobs(rem_jobs)
-            _emit(log_cb, f"Extracted {int(rst.get('entries_extracted') or 0)} audio file(s) -> {out_dir}")
+            n_ext = int(rst.get("entries_extracted") or 0)
+            _emit(log_cb, f"[{len(entries)}/{len(entries)}] Extracted {n_ext}/{len(entries)} audio file(s) -> {out_dir}")
             return 0
     by_pck: dict[str, list[tuple[int, int, str, bool]]] = {}
     for pck_s, off, sz, rel_d, is_bnk in entries:
         by_pck.setdefault(pck_s, []).append((off, sz, rel_d, bool(is_bnk)))
     wav_jobs: list[tuple[Path, Path]] = []
     written = 0
-    for pck_s, jobs in by_pck.items():
+    for idx, (pck_s, jobs) in enumerate(by_pck.items(), 1):
         pck = Path(pck_s)
         if not pck.is_file():
             continue
@@ -2965,8 +3022,9 @@ def export_audio_entries(
                 written += 1
                 if decode_wav and dest.suffix.lower() == ".wem":
                     wav_jobs.append((dest, dest.with_suffix(".wav")))
+        _emit(log_cb, f"[{idx}/{len(by_pck)}] Unpacked {pck.name} (extracted so far: {written}/{len(entries)})")
     _decode_wav_jobs(wav_jobs)
-    _emit(log_cb, f"Extracted {written} audio file(s) -> {out_dir}")
+    _emit(log_cb, f"Extracted {written}/{len(entries)} audio file(s) -> {out_dir}")
     return 0
 
 
@@ -3115,6 +3173,7 @@ def export_full_game(
     use_wwise_map: bool = True,
     decode_wav: bool = False,
     dry_run: bool = False,
+    workers: int = 1,
     log_cb=None,
     export_shaders: bool = False,
 ) -> int:
@@ -3167,31 +3226,78 @@ def export_full_game(
     out_dir.mkdir(parents=True, exist_ok=True)
     ran_any = False
     had_errors = False
+    eff_workers = max(1, int(workers))
+    enabled_stages = sum((bool(include_chars), bool(include_scenes), bool(include_fonts), bool(include_audio)))
+    stage_idx = 0
 
     if include_chars:
+        stage_idx += 1
+        _emit(log_cb, f"[Stage {stage_idx}/{enabled_stages}] Characters ({len(chars)})...")
         if not chars_ready:
             _emit(log_cb, f"[SKIP] Characters: {char_reason}")
         else:
             ran_any = True
-            for idx, ch in enumerate(chars, 1):
+            char_lock = threading.Lock()
+            done_chars = 0
+            ok_chars = 0
+
+            def _safe_char_log(msg: str) -> None:
+                if log_cb is not None:
+                    with char_lock:
+                        log_cb(msg)
+
+            def _run_one_char(ch: str) -> tuple[str, int, str | None]:
                 if _EXPORT_CANCEL.is_set():
-                    return 130
-                _emit(log_cb, f"[{idx}/{len(chars)}] Exporting character {ch}...")
+                    return ch, 130, None
                 try:
-                    rc = export_character_full(
-                        ch, out_dir=out_dir / "Characters", convert_glb=convert_glb, log_cb=log_cb,
+                    rc_c = export_character_full(
+                        ch, out_dir=out_dir / "Characters", convert_glb=convert_glb, log_cb=_safe_char_log,
                         game_root=game_root, export_shaders=export_shaders,
                     )
+                    return ch, rc_c, None
+                except Exception as exc:
+                    return ch, 1, str(exc)
+
+            if eff_workers > 1 and len(chars) > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(eff_workers, len(chars))) as pool:
+                    futs = [pool.submit(_run_one_char, ch) for ch in chars]
+                    for fut in concurrent.futures.as_completed(futs):
+                        ch, rc, exc_msg = fut.result()
+                        if rc == 130 or _EXPORT_CANCEL.is_set():
+                            return 130
+                        with char_lock:
+                            done_chars += 1
+                            if rc == 0:
+                                ok_chars += 1
+                            else:
+                                had_errors = True
+                                if exc_msg:
+                                    _emit(log_cb, f"[ERROR] Character {ch} failed: {exc_msg}")
+                                else:
+                                    _emit(log_cb, f"[WARN] Character {ch} exited with code {rc}")
+                            _emit(log_cb, f"[{done_chars}/{len(chars)}] Exported character {ch} (ok so far: {ok_chars}/{len(chars)})")
+            else:
+                for idx, ch in enumerate(chars, 1):
+                    if _EXPORT_CANCEL.is_set():
+                        return 130
+                    _emit(log_cb, f"[{idx}/{len(chars)}] Exporting character {ch}...")
+                    ch, rc, exc_msg = _run_one_char(ch)
                     if rc == 130 or _EXPORT_CANCEL.is_set():
                         return 130
-                    if rc != 0:
+                    done_chars += 1
+                    if rc == 0:
+                        ok_chars += 1
+                    else:
                         had_errors = True
-                        _emit(log_cb, f"[WARN] Character {ch} exited with code {rc}")
-                except Exception as exc:
-                    had_errors = True
-                    _emit(log_cb, f"[ERROR] Character {ch} failed: {exc}")
+                        if exc_msg:
+                            _emit(log_cb, f"[ERROR] Character {ch} failed: {exc_msg}")
+                        else:
+                            _emit(log_cb, f"[WARN] Character {ch} exited with code {rc}")
+            _emit(log_cb, f"Characters complete: {ok_chars}/{len(chars)} succeeded")
 
     if include_scenes and not _EXPORT_CANCEL.is_set():
+        stage_idx += 1
+        _emit(log_cb, f"[Stage {stage_idx}/{enabled_stages}] Curated Maps ({len(maps)})...")
         if not scenes_ready:
             _emit(log_cb, f"[SKIP] Curated Maps: {map_reason}")
         else:
@@ -3199,7 +3305,7 @@ def export_full_game(
             _emit(log_cb, "Exporting curated maps...")
             try:
                 rc = export_scene_map(
-                    "all", resume=True, workers=1, out_dir=out_dir / "Maps_Combined",
+                    "all", resume=True, workers=eff_workers, out_dir=out_dir / "Maps_Combined",
                     log_cb=log_cb, game_root=game_root, export_shaders=export_shaders,
                 )
                 if rc == 130 or _EXPORT_CANCEL.is_set():
@@ -3212,6 +3318,8 @@ def export_full_game(
                 _emit(log_cb, f"[ERROR] Curated Maps failed: {exc}")
 
     if include_fonts and not _EXPORT_CANCEL.is_set():
+        stage_idx += 1
+        _emit(log_cb, f"[Stage {stage_idx}/{enabled_stages}] Fonts...")
         if not fonts_ready:
             _emit(log_cb, f"[SKIP] Fonts: {font_reason}")
         else:
@@ -3229,6 +3337,8 @@ def export_full_game(
                 _emit(log_cb, f"[ERROR] Fonts export failed: {exc}")
 
     if include_audio and not _EXPORT_CANCEL.is_set():
+        stage_idx += 1
+        _emit(log_cb, f"[Stage {stage_idx}/{enabled_stages}] Audio (.pck)...")
         if not audio_ready:
             _emit(log_cb, f"[SKIP] Audio: no .pck files found under {files_root}")
         else:
@@ -3237,7 +3347,7 @@ def export_full_game(
             try:
                 rc = export_audio_pck(
                     audio_dir, out_dir / "Audio",
-                    use_wwise_map=use_wwise_map, decode_wav=decode_wav, log_cb=log_cb,
+                    use_wwise_map=use_wwise_map, decode_wav=decode_wav, workers=eff_workers, log_cb=log_cb,
                     game_root=game_root,
                 )
                 if rc == 130 or _EXPORT_CANCEL.is_set():
@@ -3405,6 +3515,7 @@ def export_game_shaders(
     out_dir: Path,
     game_root: Path | None = None,
     shader_filter: str = "",
+    workers: int = 1,
     log_cb=None,
 ) -> int:
     """Batch-export decompiled Unity `.shader` files across indexed shader blocks into `<out_dir>/Shaders`."""
@@ -3445,22 +3556,53 @@ def export_game_shaders(
 
     chunk_size = 6
     name_pat = re.escape(shader_filter.strip()) if shader_filter.strip() else ""
-    for i in range(0, len(resolved), chunk_size):
+    batches = [resolved[i : i + chunk_size] for i in range(0, len(resolved), chunk_size)]
+    total_batches = len(batches)
+    eff_workers = max(1, int(workers))
+    sh_lock = threading.Lock()
+    done_batches = 0
+    done_blks = 0
+
+    def _safe_sh_log(msg: str) -> None:
+        if log_cb is not None:
+            with sh_lock:
+                log_cb(msg)
+
+    def _run_batch(batch: list[Path]) -> int:
         if _EXPORT_CANCEL.is_set():
-            return 130
-        batch = resolved[i : i + chunk_size]
-        _emit(log_cb, f"Shader batch {i // chunk_size + 1}/{(len(resolved) + chunk_size - 1) // chunk_size} ({len(batch)} .blk)...")
+            return 0
         export_blks_batch(
             batch,
             dest,
             types=["Shader"],
             export_mode="Convert",
             name_filter=name_pat,
-            log_cb=log_cb,
+            log_cb=_safe_sh_log,
             use_cab_map=False,
             group_assets="ByType",
             skip_animations=True,
         )
+        return len(batch)
+
+    if eff_workers > 1 and total_batches > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(eff_workers, total_batches)) as pool:
+            futs = [pool.submit(_run_batch, b) for b in batches]
+            for fut in concurrent.futures.as_completed(futs):
+                n_b = fut.result()
+                if _EXPORT_CANCEL.is_set():
+                    return 130
+                with sh_lock:
+                    done_batches += 1
+                    done_blks += n_b
+                    _emit(log_cb, f"[{done_batches}/{total_batches}] Shader batch ({done_blks}/{len(resolved)} .blk)")
+    else:
+        for batch in batches:
+            if _EXPORT_CANCEL.is_set():
+                return 130
+            n_b = _run_batch(batch)
+            done_batches += 1
+            done_blks += n_b
+            _emit(log_cb, f"[{done_batches}/{total_batches}] Shader batch ({done_blks}/{len(resolved)} .blk)")
 
     shader_files = sorted(dest.rglob("*.shader"))
     index_entries: list[dict] = []

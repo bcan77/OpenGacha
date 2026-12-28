@@ -228,7 +228,7 @@ class RustPhase4BridgeTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         doc = json.loads(proc.stdout)
         self.assertEqual(doc["engine"], "opengacha-rs")
-        self.assertEqual(doc["version"], "2.5.1")
+        self.assertEqual(doc["version"], "2.6.0")
         self.assertIn("Native OZ Indexer (dump-index)", doc["capabilities"])
         self.assertIn("Native ShaderLab Extractor", doc["capabilities"])
         self.assertIn("Native Rigged Character/Map Scene GLB", doc["capabilities"])
@@ -519,6 +519,106 @@ with tempfile.TemporaryDirectory() as td:
         self.assertIn("LAUNCHER_OK", proc.stdout)
         self.assertIn("STUDIO_OK", proc.stdout)
         print(f"\n[Offscreen Qt Resize Guard] {proc.stdout.strip()}")
+
+
+class BatchExportProgressAndWorkersTests(unittest.TestCase):
+    def test_parse_progress_hint_formats(self):
+        from openzenless.task_queue import _parse_progress_hint
+
+        self.assertEqual(_parse_progress_hint("[14/68] Unpacked file.pck"), 20)
+        self.assertEqual(_parse_progress_hint("Unpacked 2159 entries (mapped so far: 74696/383664)"), 19)
+        self.assertEqual(_parse_progress_hint("Shader batch 3/10"), 30)
+        self.assertEqual(_parse_progress_hint("Progress 42%"), 42)
+        self.assertIsNone(_parse_progress_hint("No ratio here"))
+
+    def test_audio_pck_reports_mapped_total_and_parallel_progress(self):
+        from openzenless import exporters
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            pck1 = base / "a.pck"
+            pck2 = base / "b.pck"
+            pck1.write_bytes(b"pck")
+            pck2.write_bytes(b"pck")
+            out_dir = base / "out"
+            logs: list[str] = []
+
+            class _FakeMapper:
+                source_path = base / "fake.ozam"
+
+                def stats(self):
+                    return {"source_format": "native_ozam", "ext_key_count": 300, "wem_key_count": 100}
+
+            with (
+                mock.patch.object(exporters, "_ensure_audio_tools", return_value=False),
+                mock.patch.object(exporters, "load_wwise_mapper", return_value=_FakeMapper()),
+                mock.patch.object(
+                    exporters.rust_bridge,
+                    "extract_pck_openzenless_fast",
+                    return_value={"entries_extracted": 5, "bnk_wems": 1, "mapped": 4, "wav_failed": 0},
+                ),
+            ):
+                rc = exporters.export_audio_pck(
+                    base, out_dir, use_wwise_map=True, decode_wav=False, extract_bnk=True, workers=2, log_cb=logs.append
+                )
+            self.assertEqual(rc, 0)
+            joined = "\n".join(logs)
+            self.assertIn("[1/2]", joined)
+            self.assertIn("[2/2]", joined)
+            self.assertIn("(mapped so far: 4/400)", joined)
+            self.assertIn("(mapped so far: 8/400)", joined)
+            self.assertIn("Audio Map matched: 8/400", joined)
+
+    def test_offscreen_export_dialog_workers_unlocked_and_progress_bar(self):
+        script = r"""
+import os, sys, tempfile
+from pathlib import Path
+from unittest import mock
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+os.environ["OPENZENLESS_TELEMETRY_NO_SEND"] = "1"
+from PySide6.QtWidgets import QApplication, QLabel
+from openzenless import config as cfg, gui as zgui
+
+with tempfile.TemporaryDirectory() as td:
+    base = Path(td)
+    (base / "Blocks").mkdir()
+    (base / "Audio").mkdir()
+    cfg.CACHE_DIR = base / "cache"
+    cfg.CONFIG_DIR = base / "config"
+    cfg.CONFIG_FILE = cfg.CONFIG_DIR / "config.json"
+
+    app = QApplication(sys.argv)
+    os.environ["_OG_BUILD_ONLY"] = "1"
+    try:
+        _bf, BlkExplorerCls = zgui.launch_gui(base)
+    finally:
+        os.environ.pop("_OG_BUILD_ONLY", None)
+    win = BlkExplorerCls(base)
+    # Trigger ExportDialog class lookup via open_batch_export_dialog monkeypatch
+    captured = {}
+    from PySide6.QtWidgets import QDialog
+    def _cap(self):
+        captured["dlg"] = self
+        return QDialog.Rejected
+    with mock.patch.object(QDialog, "exec", _cap):
+        win.open_batch_export_dialog()
+    dlg = captured["dlg"]
+    for scope in ("audio", "full", "map", "fonts", "assets"):
+        idx = dlg.scope_combo.findData(scope)
+        dlg.scope_combo.setCurrentIndex(idx)
+        app.processEvents()
+        assert dlg.spin_workers.isEnabled(), f"spin_workers disabled on scope {scope}"
+    labels = [w.text() for w in dlg.findChildren(QLabel)]
+    assert "Workers:" in labels, f"Missing 'Workers:' label in {labels}"
+    dlg._on_log_line("[5/10] Unpacked 10 entries (mapped so far: 50/100)")
+    assert dlg.progress_bar.value() == 50, dlg.progress_bar.value()
+    dlg.close()
+    win.close()
+print("EXPORT_DIALOG_OK")
+"""
+        proc = subprocess.run([sys.executable, "-c", script], cwd=str(ROOT), capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        self.assertIn("EXPORT_DIALOG_OK", proc.stdout)
 
 
 if __name__ == "__main__":

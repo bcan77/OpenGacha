@@ -57,8 +57,8 @@ def _zzz_default_descriptor() -> GameDescriptor:
         ),
         ComponentSpec(
             id="opengacha_rs",
-            name="HoYoverse Common Assets (opengacha-rs)",
-            description="Shared native UnityFS / Asb / Block / mhy1 / ACL v2 / WEM / GLB engine required by all HoYoverse games.",
+            name="OpenGacha Native Engine (opengacha-rs)",
+            description="Shared native multi-game Rust engine (UnityFS, mhy1, Asb, Endfield VFS/ChaCha20, ACL, WEM, GLB) required by game modules.",
             required=True,
             category="engine",
             size_hint="~5 MB",
@@ -138,8 +138,8 @@ def _hsr_default_descriptor() -> GameDescriptor:
         ),
         ComponentSpec(
             id="opengacha_rs",
-            name="HoYoverse Common Assets (opengacha-rs)",
-            description="Shared native UnityFS / Asb / Block / mhy1 / ACL v2 / WEM / GLB engine required by all HoYoverse games.",
+            name="OpenGacha Native Engine (opengacha-rs)",
+            description="Shared native multi-game Rust engine (UnityFS, mhy1, Asb, Endfield VFS/ChaCha20, ACL, WEM, GLB) required by game modules.",
             required=True,
             category="engine",
             size_hint="~5 MB",
@@ -160,6 +160,45 @@ def _hsr_default_descriptor() -> GameDescriptor:
         repo_archive_url=f"https://github.com/{cfg.GITHUB_REPO}/archive/refs/heads/HonkaiStarRail.zip",
         components=comps,
         hyp_biz="hkrpg_global",
+    )
+
+
+def _endfield_default_descriptor() -> GameDescriptor:
+    comps = (
+        ComponentSpec(
+            id="endfield_module",
+            name="Arknights: Endfield Explorer Module",
+            description="Thin Endfield UI adapter delegating all VFS, catalog, audio, table, and GLB work to opengacha-rs.",
+            required=False,
+            category="module",
+            size_hint="<1 MB",
+            install_kind="game_module",
+            game_id="endfield",
+        ),
+        ComponentSpec(
+            id="opengacha_rs",
+            name="OpenGacha Native Engine (opengacha-rs)",
+            description="Shared native multi-game Rust engine (UnityFS, mhy1, Asb, Endfield VFS/ChaCha20, ACL, WEM, GLB) required by game modules.",
+            required=True,
+            category="engine",
+            size_hint="~5 MB",
+            install_kind="rust_engine",
+            game_id="endfield",
+        ),
+    )
+    return GameDescriptor(
+        id="endfield",
+        name="Arknights: Endfield",
+        short_code="AK // ENDFIELD",
+        subtitle="Operators, Weapons, Enemies, Factory, Maps, Wwise Audio & Pure-Rust VFS Studio",
+        engine_tag="UNITY // VFS // WWISE // RUST",
+        branch="ArknightsEndfield",
+        status="available",
+        accent_color="#f5d800",
+        module_package="openendfield",
+        repo_archive_url=f"https://github.com/{cfg.GITHUB_REPO}/archive/refs/heads/ArknightsEndfield.zip",
+        components=comps,
+        icon_path="assets/games/endfield_icon.png",
     )
 
 
@@ -210,6 +249,7 @@ class GameRegistry:
         self._games: dict[str, GameDescriptor] = {}
         self.register_game(_zzz_default_descriptor())
         self.register_game(_hsr_default_descriptor())
+        self.register_game(_endfield_default_descriptor())
         if discover_external:
             self.discover_installed_modules()
 

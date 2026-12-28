@@ -452,6 +452,29 @@ fn read_elem_f32(b: &[u8], fmt: VertexFmt, le: bool) -> f32 {
     }
 }
 
+/// Decode Endfield 10-bit octahedral packed normal word into a unit-length `[x, y, z]` vector.
+pub(crate) fn decompress_endfield_normal(bits: i32) -> [f32; 3] {
+    let r0y = ((bits << 22) >> 22) as f32;
+    let r0z = ((bits << 12) >> 22) as f32;
+    let r1y = 0.001_956_947_2_f32 * r0y;
+    let r1z = 0.001_956_947_2_f32 * r0z;
+    let r2x = 1.0_f32 - r1y.abs();
+    let r2y = 1.0_f32 - r1z.abs();
+    let r2z = 1.0_f32 - r1y.abs();
+    let r3z = r2x - r1z.abs();
+    let fold = r3z < 0.0;
+    let sy = if r0y >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+    let sz = if r0z >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+    let r3x = if fold { r2y * sy } else { r1y };
+    let r3y = if fold { r2z * sz } else { r1z };
+    let len = (r3x * r3x + r3y * r3y + r3z * r3z).sqrt();
+    if len > 1e-8 {
+        [r3x / len, r3y / len, r3z / len]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
 fn read_elem_i32(b: &[u8], fmt: VertexFmt, le: bool) -> i32 {
     let take2 = || {
         let mut arr = [b[0], b[1]];
@@ -645,6 +668,11 @@ impl UnityMesh {
                 let _is_readable = r.read_bool()?;
                 let _keep_verts = r.read_bool()?;
                 let _keep_indices = r.read_bool()?;
+                if sf.is_endfield() {
+                    let _collision_mesh_only = r.read_bool()?;
+                    let _collision_mesh_baked = r.read_bool()?;
+                    let _collision_mesh_convex = r.read_bool()?;
+                }
             }
             r.align4();
 
@@ -849,9 +877,12 @@ impl UnityMesh {
             if (ver[0] > 2018 || (ver[0] == 2018 && ver[1] >= 2)) && r.remaining() >= 8 {
                 let _ = r.read_f32();
                 let _ = r.read_f32();
+                if sf.is_endfield() && r.remaining() >= 4 {
+                    let _mesh_metrics_2 = r.read_f32();
+                }
             }
             // ZZZ custom compression/BVH block matching Mesh.cs L823-844
-            if r.remaining() >= 20 {
+            if !sf.is_endfield() && r.remaining() >= 20 {
                 let _metrics_dirty = r.read_bool();
                 r.align4();
                 let _close_dyn_comp = r.read_bool();
@@ -881,6 +912,9 @@ impl UnityMesh {
                 if let Ok(sd) = r.read_streaming_info(ver) {
                     stream_data = sd;
                 }
+            }
+            if sf.is_endfield() && r.remaining() >= 4 {
+                let _bones_per_vertex = r.read_u32();
             }
         }
 
@@ -972,6 +1006,18 @@ impl UnityMesh {
                     0 if dim >= 3 => {
                         vertices = (0..vertex_count)
                             .map(|v| [f_vals[v * dim], f_vals[v * dim + 1], f_vals[v * dim + 2]])
+                            .collect();
+                    }
+                    1 if sf.is_endfield() && dim == 1 => {
+                        normals = (0..vertex_count)
+                            .map(|v| {
+                                let bits = if !f_vals.is_empty() {
+                                    f_vals[v].to_bits() as i32
+                                } else {
+                                    i_vals[v]
+                                };
+                                decompress_endfield_normal(bits)
+                            })
                             .collect();
                     }
                     1 if dim >= 3 => {
@@ -3375,5 +3421,20 @@ mod tests {
         assert_eq!(doc["accessors"][input_acc]["count"], 2);
         let weight_out_acc = anim["samplers"][2]["output"].as_u64().unwrap() as usize;
         assert_eq!(doc["accessors"][weight_out_acc]["count"], 4);
+    }
+
+    #[test]
+    fn decompress_endfield_normal_produces_unit_vectors() {
+        let zero = decompress_endfield_normal(0);
+        let len0 = (zero[0] * zero[0] + zero[1] * zero[1] + zero[2] * zero[2]).sqrt();
+        assert!((len0 - 1.0).abs() < 1e-5);
+        assert!((zero[2] - 1.0).abs() < 1e-5);
+
+        // Positive quadrant octahedral fold check
+        let bits = (400i32 & 0x3FF) | ((300i32 & 0x3FF) << 10);
+        let n = decompress_endfield_normal(bits);
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        assert!((len - 1.0).abs() < 1e-5);
+        assert!(n[0] > 0.0 && n[1] > 0.0 && n[2] < 0.0);
     }
 }

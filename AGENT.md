@@ -1,6 +1,6 @@
 # AGENT.md — OpenGacha Engineering Guide
 
-Authoritative guide for coding agents working in **OpenGacha** (`bcan77/OpenGacha`, v2.5.1).
+Authoritative guide for coding agents working in **OpenGacha** (`bcan77/OpenGacha`, v2.6.0).
 
 ## 1. Architecture Overview
 
@@ -17,8 +17,9 @@ OpenGacha is a multi-game HoYoverse asset explorer, audio organizer, and native 
 | `opengacha/` | `launcher_gui.py`, `theme.py`, `registry.py`, `installer.py`, `studio_template.py`, `game_art.py`, `cli.py`. |
 | `openzenless/` | ZZZ module + shared runtime helpers (`config.py`, `rust_bridge.py`, `viewer3d.py`, `gui.py`, `catalog.py`, `indexer.py`, `exporters.py`, `vfx.py`, `cdn_downloader.py`, `diff.py`, `relaunch.py`, `storage.py`, `telemetry.py`, `error_reporting.py`, `updater.py`, `diagnostics.py`, `adb_import.py`). |
 | `openhkrpg/` | Honkai: Star Rail module (`settings.py`, `indexer.py`, `exporters.py`, `icons.py`, `cdn.py`, `gui.py`). Isolated config at `~/.config/opengacha/games/hsr.json`. |
-| `crates/og-acl/` | C++ FFI wrapper around vendor ACL v2 (ZZZ) and ACL v1.x (HSR `vendor_sr`). Static MinGW-safe linking. |
-| `crates/og-core/` | Multi-game Rust core: `mhy`, `encr`, `bundle`, `unity`, `mesh`, `texture`, `anim`, `anim_parse`, `glb_loader`, `glb_merge`, `obj_loader`, `viewer_skin`, `materials`, `fs_scan`, `zip_io`, `app_utils`, `lighting`, `containers`, `audio_decode`, `sophon`, `hash` (XXH64/FNV/MD5), `indexer`, `games/zzz/*`, `games/hsr/*`. |
+| `openendfield/` | Arknights: Endfield thin UI adapter (`gui.py`) backed 100% by pure-Rust `opengacha-rs`. |
+| `crates/og-acl/` | C++ FFI wrapper around vendor ACL v2 (ZZZ / Endfield) and ACL v1.x (HSR `vendor_sr`). Static MinGW-safe linking. |
+| `crates/og-core/` | Multi-game Rust core: `mhy`, `encr`, `bundle`, `unity`, `mesh`, `texture`, `anim`, `anim_parse`, `glb_loader`, `glb_merge`, `obj_loader`, `viewer_skin`, `materials`, `fs_scan`, `zip_io`, `app_utils`, `lighting`, `containers`, `audio_decode`, `sophon`, `hash` (XXH64/FNV/MD5), `indexer`, `games/zzz/*`, `games/hsr/*`, `games/endfield/*`. |
 | `crates/og-cli/` | `opengacha-rs` CLI binary wrapping `og-core`. |
 | `crates/og-ffi/` | `opengacha_ffi` C-ABI `cdylib` (`.so` / `.dll`) for zero-spawn-overhead in-process `ctypes` acceleration. |
 | `packaging/` | `win_launcher.cpp`, `win_launcher.manifest`, `build_windows_exe.sh`, `build_appimage.sh`, `sign_windows.sh`, `bootstrap_env.sh`. |
@@ -32,6 +33,7 @@ See [docs/BRANCHES.md](docs/BRANCHES.md) and [branch_manifest.json](branch_manif
 - **`MainLauncher`**: Active primary development branch (launcher, shared UI, packaging, CI, Rust engine Phases 1–15).
 - **`ZenlessZoneZero`**: ZZZ module snapshot branch.
 - **`HonkaiStarRail`**: HSR module branch (for future split-branch delivery).
+- **`ArknightsEndfield`**: Arknights: Endfield pure-Rust engine & Studio UI adapter branch.
 - **Retired**: `rust-v2` (folded into `MainLauncher` at v2.0.0; deleted locally), `main` (legacy v1.x archive).
 
 ## 4. Rust Port Status (Phases 1–20 Complete)
@@ -79,7 +81,7 @@ x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/opengacha-rs.
 x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/opengacha_ffi.dll | grep -i "DLL Name"
 
 # Package Windows portable launcher (.exe)
-bash packaging/build_windows_exe.sh 2.5.1
+bash packaging/build_windows_exe.sh 2.6.0
 
 # Python offline unit & parity tests
 python3 -m unittest discover -s tests -p "test_*.py"

@@ -4,10 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Multi-game pure-Rust Unity/HoYoverse bundle, asset, audio, lighting, and indexing engine for OpenGacha"
+description = "Multi-game pure-Rust Unity/HoYoverse/Hypergryph bundle, VFS, asset, audio, lighting, and indexing engine for OpenGacha"
+
+[features]
+default = []
+cdn = ["dep:ureq"]
 
 [dependencies]
 aes = "0.8"
+brotli-decompressor = "4"
 flate2 = "1"
 half = "2"
 og-acl = { path = "../og-acl" }
@@ -19,4 +24,5 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 symphonia = { version = "0.6", default-features = false, features = ["ogg", "vorbis", "pcm", "adpcm", "wav", "opt-simd"] }
 texture2ddecoder = "0.1"
+ureq = { version = "2", default-features = false, features = ["tls", "gzip"], optional = true }
 ww2ogg = "0.1"

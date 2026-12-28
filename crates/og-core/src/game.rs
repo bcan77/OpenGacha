@@ -14,6 +14,7 @@ pub enum GameProfile {
     GenshinImpact,
     HonkaiStarRail,
     HonkaiImpact3,
+    ArknightsEndfield,
     UnityGeneric,
 }
 
@@ -36,6 +37,9 @@ impl GameProfile {
             "genshin" | "genshinimpact" | "gi" | "hk4e" => Some(Self::GenshinImpact),
             "hsr" | "starrail" | "honkaistarrail" | "hkrpg" => Some(Self::HonkaiStarRail),
             "hi3" | "honkai3" | "honkaiimpact3" | "bh3" => Some(Self::HonkaiImpact3),
+            "endfield" | "arknights_endfield" | "arknights-endfield" | "ak_endfield" | "ef" => {
+                Some(Self::ArknightsEndfield)
+            }
             "unity" | "generic" | "unityfs" => Some(Self::UnityGeneric),
             _ => None,
         }
@@ -49,6 +53,7 @@ impl GameProfile {
             Self::GenshinImpact => "genshin",
             Self::HonkaiStarRail => "hsr",
             Self::HonkaiImpact3 => "hi3",
+            Self::ArknightsEndfield => "endfield",
             Self::UnityGeneric => "unity",
         }
     }
@@ -91,6 +96,13 @@ impl GameProfile {
                 containers: &["wmv", "unity3d", "asb", "pck", "bnk"],
                 status: "planned_engine_ready",
             },
+            Self::ArknightsEndfield => GameProfileMeta {
+                id: "endfield",
+                name: "Arknights: Endfield",
+                branch: "ArknightsEndfield",
+                containers: &["blc", "chk", "ab", "pck", "usm"],
+                status: "active",
+            },
             Self::UnityGeneric => GameProfileMeta {
                 id: "unity",
                 name: "Generic UnityFS",
@@ -108,6 +120,7 @@ impl GameProfile {
             Self::GenshinImpact,
             Self::HonkaiStarRail,
             Self::HonkaiImpact3,
+            Self::ArknightsEndfield,
             Self::UnityGeneric,
         ]
     }
@@ -159,6 +172,13 @@ pub fn resolve_files_root_for(profile: GameProfile, game_root: &Path) -> PathBuf
             game_root.join("files"),
             game_root.join("StreamingAssets"),
         ],
+        GameProfile::ArknightsEndfield => vec![
+            game_root.join("Endfield_Data").join("StreamingAssets"),
+            game_root.join("com.gryphline.endfieldg").join("files"),
+            game_root.join("com.hypergryph.endfield").join("files"),
+            game_root.join("StreamingAssets"),
+            game_root.join("files"),
+        ],
         GameProfile::UnityGeneric => vec![
             game_root.join("StreamingAssets"),
             game_root.join("files"),
@@ -183,6 +203,7 @@ pub fn resolve_files_root_for(profile: GameProfile, game_root: &Path) -> PathBuf
             game_root.join("YuanShen_Data").join("StreamingAssets"),
             game_root.join("StarRail_Data").join("StreamingAssets"),
             game_root.join("BH3_Data").join("StreamingAssets"),
+            game_root.join("Endfield_Data").join("StreamingAssets"),
             game_root.join("StreamingAssets"),
         ],
     };
@@ -213,15 +234,17 @@ pub fn resolve_files_root_for(profile: GameProfile, game_root: &Path) -> PathBuf
     if game_root.join("Blocks").exists()
         || game_root.join("Audio").exists()
         || game_root.join("Asb").exists()
+        || game_root.join("VFS").exists()
     {
         return game_root.to_path_buf();
     }
     if let Some(name) = game_root.file_name().and_then(|s| s.to_str()) {
-        if matches!(name, "Blocks" | "Audio" | "Asb") {
+        if matches!(name, "Blocks" | "Audio" | "Asb" | "VFS") {
             if let Some(parent) = game_root.parent() {
                 if parent.join("Blocks").exists()
                     || parent.join("Audio").exists()
                     || parent.join("Asb").exists()
+                    || parent.join("VFS").exists()
                 {
                     return parent.to_path_buf();
                 }
@@ -243,6 +266,8 @@ mod tests {
         assert_eq!(GameProfile::parse_id("gi"), Some(GameProfile::GenshinImpact));
         assert_eq!(GameProfile::parse_id("hsr"), Some(GameProfile::HonkaiStarRail));
         assert_eq!(GameProfile::parse_id("hi3"), Some(GameProfile::HonkaiImpact3));
+        assert_eq!(GameProfile::parse_id("endfield"), Some(GameProfile::ArknightsEndfield));
+        assert_eq!(GameProfile::parse_id("arknights-endfield"), Some(GameProfile::ArknightsEndfield));
         assert_eq!(GameProfile::parse_id("unityfs"), Some(GameProfile::UnityGeneric));
         assert_eq!(GameProfile::parse_id("unknown"), None);
     }

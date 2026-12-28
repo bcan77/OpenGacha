@@ -10,6 +10,10 @@ from typing import Callable
 
 _PCT_RE = re.compile(r"\b(\d{1,3})%")
 _RATIO_RE = re.compile(r"\[(\d+)\s*/\s*(\d+)\]")
+_LABELED_RATIO_RE = re.compile(
+    r"(?:batch|so far:|extracted|exported|decoded|copied)\s+(\d+)\s*/\s*(\d+)",
+    re.IGNORECASE,
+)
 _EXIT_CODE_ONLY_RE = re.compile(r"^exited with code \d+$", re.IGNORECASE)
 _MEANINGFUL_ERR_MARKERS = (
     "ERROR:",
@@ -100,6 +104,12 @@ def _parse_progress_hint(msg: str) -> int | None:
     if m_ratio:
         cur = int(m_ratio.group(1))
         tot = int(m_ratio.group(2))
+        if tot > 0:
+            return max(0, min(100, int(cur * 100 / tot)))
+    m_labeled = _LABELED_RATIO_RE.search(msg)
+    if m_labeled:
+        cur = int(m_labeled.group(1))
+        tot = int(m_labeled.group(2))
         if tot > 0:
             return max(0, min(100, int(cur * 100 / tot)))
     m_pct = _PCT_RE.search(msg)

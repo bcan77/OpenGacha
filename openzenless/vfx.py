@@ -1676,15 +1676,15 @@ def export_vfx_batch(
 
         fast_bundles = rust_bridge.build_vfx_bundles_fast(shared_dep_dir, batch_items) if batch_items else None
         if fast_bundles is not None:
-            for item in batch_items:
+            for idx, item in enumerate(batch_items, 1):
                 nm = item["eff_name"]
                 bp = fast_bundles.get(nm)
                 if bp:
                     result[nm] = Path(bp)
-                    _emit(log_cb, f"Exported VFX bundle: {nm}")
+                    _emit(log_cb, f"[{idx}/{len(batch_items)}] Exported VFX bundle: {nm} (exported so far: {idx}/{len(batch_items)})")
         else:
             preparsed_dep_mats = _collect_dir_materials(shared_dep_dir)
-            for item in batch_items:
+            for idx, item in enumerate(batch_items, 1):
                 nm = item["eff_name"]
                 ed = Path(item["eff_dir"])
                 _build_vfx_bundle_from_dirs(
@@ -1697,7 +1697,7 @@ def export_vfx_batch(
                     allow_unfiltered_dep_fallback=item["allow_unfiltered_dep_fallback"],
                 )
                 result[nm] = ed / "vfx_bundle.json"
-                _emit(log_cb, f"Exported VFX bundle: {nm}")
+                _emit(log_cb, f"[{idx}/{len(batch_items)}] Exported VFX bundle: {nm} (exported so far: {idx}/{len(batch_items)})")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

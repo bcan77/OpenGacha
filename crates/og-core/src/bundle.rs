@@ -12,6 +12,7 @@ pub enum BundleFormat {
     Mhy0,
     Mhy1,
     UnityFs,
+    EndfieldVfs,
 }
 
 /// Single embedded file entry (`CAB-*`, `.resS`, `.resource`) inside a bundle container.
@@ -245,12 +246,19 @@ pub fn parse_unityfs_bundle(raw: &[u8]) -> Result<BundleContainer> {
 }
 
 /// Decode either a standard `UnityFS` bundle, HoYoverse `ENCR` `.block`, or `mhy0`/`mhy1` `.blk` container.
-pub fn parse_any_bundle(raw: &[u8], _profile: GameProfile) -> Result<Vec<BundleContainer>> {
+pub fn parse_any_bundle(raw: &[u8], profile: GameProfile) -> Result<Vec<BundleContainer>> {
     if raw.starts_with(b"ENCR\0") {
         return crate::encr::parse_encr_bundles(raw);
     }
     if raw.starts_with(b"UnityFS\0") {
         return Ok(vec![parse_unityfs_bundle(raw)?]);
+    }
+    if matches!(profile, GameProfile::ArknightsEndfield | GameProfile::Auto)
+        && crate::games::endfield::bundle::is_endfield_vfs_bundle(raw)
+    {
+        return Ok(vec![crate::games::endfield::bundle::parse_endfield_bundle(
+            raw,
+        )?]);
     }
     let mhy_bundles = parse_blk_bundles(raw)?;
     Ok(mhy_bundles.into_iter().map(BundleContainer::from).collect())

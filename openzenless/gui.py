@@ -21,7 +21,7 @@ from opengacha.theme import (
     load_cropped_pixmap,
 )
 from . import __version__, audio_map, catalog, cdn_downloader, config as cfg, diagnostics, diff, error_reporting, portraits, rust_bridge, telemetry, updater, vfx
-from .task_queue import TaskQueueEngine
+from .task_queue import TaskQueueEngine, _parse_progress_hint
 from .adb_import import (
     adb_connect_wireless,
     detect_remote_files_dir,
@@ -141,14 +141,22 @@ CATEGORY_ACCENTS: dict[str, str] = {
     "monsters": "#ef4444",
     "npcs": "#22c55e",
     "weapons": "#a855f7",
+    "factory": "#fb923c",
+    "interactives": "#06b6d4",
     "props": "#fbbf24",
     "maps": "#38bdf8",
+    "stages": "#38bdf8",
     "vfx": "#c084fc",
+    "effects": "#c084fc",
     "media2d": "#e879f9",
+    "ui": "#e879f9",
     "spine": "#f472b6",
     "audio": "#2dd4bf",
     "textmap": "#f5d800",
+    "story": "#f5d800",
+    "tables": "#a1a1aa",
     "fonts": "#8f8f99",
+    "other": "#8f8f99",
 }
 
 
@@ -157,7 +165,7 @@ def resolve_vector_icon_kind(cat: str, subkind: str = "", kind_key: str = "") ->
     c = str(cat or "").strip().lower()
     sk = str(subkind or "").strip().lower()
     kk = str(kind_key or "").strip().lower()
-    if c == "maps":
+    if c in ("maps", "stages"):
         return "maps"
     if c == "characters":
         return "characters"
@@ -169,19 +177,23 @@ def resolve_vector_icon_kind(cat: str, subkind: str = "", kind_key: str = "") ->
         return "npcs"
     if c == "weapons":
         return "wengine" if kk == "wengine" else "weapons"
+    if c == "factory":
+        return "factory"
+    if c == "interactives":
+        return "interactives"
     if c == "props":
         return "props"
-    if c == "vfx":
+    if c in ("vfx", "effects"):
         return "vfx"
-    if c == "media2d":
+    if c in ("media2d", "ui"):
         return "spine" if sk == "spine" else "media2d"
     if c == "spine":
         return "spine"
     if c == "audio":
         return "voice" if sk == "voice_line" else "audio"
-    if c == "textmap":
+    if c in ("textmap", "story"):
         return "textmap"
-    if c == "fonts":
+    if c in ("fonts", "tables", "other"):
         return "fonts"
     if c == "multi":
         return "multi"
@@ -377,6 +389,35 @@ def render_vector_icon_pixmap(kind: str, size: int, accent: str = "#38bdf8", *, 
         p.drawLine(QPointF(8.6, 11.4), QPointF(15.6, 11.4))
         p.drawLine(QPointF(8.6, 14.8), QPointF(15.6, 14.8))
         p.drawLine(QPointF(8.6, 18.2), QPointF(13.2, 18.2))
+    elif kind == "factory":
+        # Industrial sawtooth-roof facility with smokestack.
+        fac = QPolygonF([
+            QPointF(3.0, 20.5), QPointF(3.0, 10.5), QPointF(8.5, 13.8),
+            QPointF(8.5, 10.5), QPointF(14.0, 13.8), QPointF(14.0, 10.5),
+            QPointF(17.2, 12.2), QPointF(17.2, 4.0), QPointF(21.0, 4.0),
+            QPointF(21.0, 20.5),
+        ])
+        fill_c = QColor(stroke_col)
+        fill_c.setAlpha(28)
+        p.setBrush(fill_c)
+        p.drawPolygon(fac)
+        p.setBrush(Qt.NoBrush)
+        p.drawLine(QPointF(6.5, 17.0), QPointF(8.5, 17.0))
+        p.drawLine(QPointF(12.0, 17.0), QPointF(14.0, 17.0))
+    elif kind == "interactives":
+        # Hexagonal mechanism housing with central node/bolt.
+        hx = QPolygonF([
+            QPointF(12.0, 2.8), QPointF(20.0, 7.4), QPointF(20.0, 16.6),
+            QPointF(12.0, 21.2), QPointF(4.0, 16.6), QPointF(4.0, 7.4),
+        ])
+        fill_c = QColor(stroke_col)
+        fill_c.setAlpha(24)
+        p.setBrush(fill_c)
+        p.drawPolygon(hx)
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(QPointF(12.0, 12.0), 3.6, 3.6)
+        p.drawLine(QPointF(12.0, 6.0), QPointF(12.0, 8.4))
+        p.drawLine(QPointF(12.0, 15.6), QPointF(12.0, 18.0))
     elif kind == "multi":
         top = QPolygonF([
             QPointF(12.0, 3.0), QPointF(20.5, 7.6), QPointF(12.0, 12.2), QPointF(3.5, 7.6),
@@ -861,11 +902,12 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self.chk_resume.setChecked(True)
             self.chk_dry = QCheckBox("Dry Run (Preview Full Plan)")
             self.spin_workers = QSpinBox()
-            self.spin_workers.setRange(1, 8)
+            self.spin_workers.setRange(1, 16)
             self.spin_workers.setValue(cfg.default_worker_count(4))
+            self.spin_workers.setToolTip("Parallel worker threads for audio unpacking, maps, shaders, and mass exports")
             workers_row = QHBoxLayout()
             workers_row.setContentsMargins(0, 0, 0, 0)
-            workers_row.addWidget(QLabel("Map Workers:"))
+            workers_row.addWidget(QLabel("Workers:"))
             workers_row.addWidget(self.spin_workers)
             workers_row.addStretch()
 
@@ -903,6 +945,17 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             full_row.addStretch()
             opts_lay.addLayout(full_row, 3, 0, 1, 3)
             lay.addWidget(opts)
+
+            self.progress_lbl = QLabel("")
+            self.progress_lbl.setStyleSheet("color: #f5d800; font-weight: 600;")
+            self.progress_lbl.setMinimumWidth(0)
+            self.progress_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            self.progress_lbl.setVisible(False)
+            lay.addWidget(self.progress_lbl)
+
+            self.progress_bar = QProgressBar()
+            self.progress_bar.setVisible(False)
+            lay.addWidget(self.progress_bar)
 
             self.log_box = QPlainTextEdit()
             self.log_box.setReadOnly(True)
@@ -1056,7 +1109,7 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self.chk_shaders.setEnabled(scope in ("character", "monster", "npc", "weapon", "map", "stage", "full"))
             self.chk_extract_bnk.setEnabled(scope in ("audio", "full"))
             self.chk_resume.setEnabled(scope in ("map", "stage", "full"))
-            self.spin_workers.setEnabled(scope in ("map", "stage"))
+            self.spin_workers.setEnabled(True)
             self.chk_dry.setEnabled(scope == "full")
             self.chk_wwise_map.setEnabled(scope in ("audio", "full"))
             self.chk_wav.setEnabled(scope in ("audio", "full"))
@@ -1140,14 +1193,14 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                     return export_audio_pck(
                         src, out / "Audio",
                         use_wwise_map=use_wwise, decode_wav=decode_wav, extract_bnk=extract_bnk,
-                        log_cb=cb, game_root=game_root,
+                        workers=workers, log_cb=cb, game_root=game_root,
                     )
                 return export_full_game(
                     game_root, out,
                     include_chars=inc_chars, include_scenes=inc_scenes,
                     include_fonts=inc_fonts, include_audio=inc_audio,
                     convert_glb=convert_glb, use_wwise_map=use_wwise, decode_wav=decode_wav,
-                    dry_run=dry_run, log_cb=cb, export_shaders=export_shaders,
+                    dry_run=dry_run, workers=workers, log_cb=cb, export_shaders=export_shaders,
                 )
 
             return title, scope, out, task
@@ -1177,15 +1230,28 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self._exp_start_t = time.monotonic()
             self._exp_scope = str(scope or "general")
             self.log_box.clear()
+            self.progress_lbl.setText("Starting export...")
+            self.progress_lbl.setStyleSheet("color: #f5d800; font-weight: 600;")
+            self.progress_lbl.setVisible(True)
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.setVisible(True)
             self.btn_run.setEnabled(False)
             self.btn_add_queue.setEnabled(False)
             self.btn_cancel.setEnabled(True)
 
             self.worker = BatchExportWorker(task)
-            self.worker.log_line.connect(self.log_box.appendPlainText)
+            self.worker.log_line.connect(self._on_log_line)
             self.worker.finished_rc.connect(self._on_done)
             self.worker.failed.connect(self._on_err)
             self.worker.start()
+
+        def _on_log_line(self, line: str):
+            self.log_box.appendPlainText(line)
+            pct = _parse_progress_hint(line)
+            if pct is not None:
+                self.progress_bar.setRange(0, 100)
+                self.progress_bar.setValue(pct)
+                self.progress_lbl.setText(f"{pct}% — {line.strip()[:120]}")
 
         def _telemetry_ctx(self, log_lines: list[str]) -> tuple[str, str, str]:
             game_id = str(getattr(self.parent_win, "_game_id", "zzz") or "zzz")
@@ -1209,6 +1275,14 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self.btn_run.setEnabled(True)
             self.btn_add_queue.setEnabled(True)
             self.btn_cancel.setEnabled(False)
+            self.progress_bar.setRange(0, 100)
+            if rc == 0:
+                self.progress_bar.setValue(100)
+                self.progress_lbl.setStyleSheet("color: #4ade80; font-weight: 600;")
+                self.progress_lbl.setText("Export complete (100%)")
+            else:
+                self.progress_lbl.setStyleSheet("color: #f87171; font-weight: 600;")
+                self.progress_lbl.setText(f"Export finished (exit {rc})")
             self.log_box.appendPlainText(f"\n[Finished with exit code {rc}]")
             dur_ms = int(max(0.0, time.monotonic() - self._exp_start_t) * 1000)
             log_lines = self.log_box.toPlainText().splitlines()
@@ -1245,6 +1319,9 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             self.btn_run.setEnabled(True)
             self.btn_add_queue.setEnabled(True)
             self.btn_cancel.setEnabled(False)
+            self.progress_bar.setRange(0, 100)
+            self.progress_lbl.setStyleSheet("color: #f87171; font-weight: 600;")
+            self.progress_lbl.setText(f"Export failed: {str(msg or 'error')[:100]}")
             self.log_box.appendPlainText(f"\n[ERROR] {msg}")
             dur_ms = int(max(0.0, time.monotonic() - self._exp_start_t) * 1000)
             log_lines = self.log_box.toPlainText().splitlines()
@@ -9190,14 +9267,14 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                 if dlg.exec() == QDialog.Accepted and cat_combo.currentData():
                     _ck, c_items = cat_combo.currentData()
                     out_dir = self._get_default_export_dir()
-                    for row_d in c_items:
+                    for idx, row_d in enumerate(c_items, 1):
                         title, fn = self._make_basic_primary_task(
                             row_d, out_dir,
                             export_shaders=chk_sh.isChecked(),
                             toon_blend=False,
                             extract_bnk=True,
                         )
-                        self._enqueue_export(title, fn, category=str(row_d.get("cat") or ""), dest_dir=out_dir, item_id=str(row_d.get("id") or ""))
+                        self._enqueue_export(f"[{idx}/{len(c_items)}] {title}", fn, category=str(row_d.get("cat") or ""), dest_dir=out_dir, item_id=str(row_d.get("id") or ""))
                 return
             dlg = ExportDialog(self)
             dlg.exec()

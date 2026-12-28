@@ -34,6 +34,7 @@ cp "$ROOT_DIR/README.md" "$PDIR/"
 cp -a "$ROOT_DIR/opengacha" "$PDIR/"
 cp -a "$ROOT_DIR/openzenless" "$PDIR/"
 cp -a "$ROOT_DIR/openhkrpg" "$PDIR/"
+cp -a "$ROOT_DIR/openendfield" "$PDIR/"
 cp -a "$ROOT_DIR/assets" "$PDIR/"
 cp -a "$ROOT_DIR/docs" "$PDIR/"
 

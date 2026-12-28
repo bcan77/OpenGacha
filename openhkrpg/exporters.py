@@ -335,7 +335,7 @@ def export_hsr_entry_glb(
     """Export an indexed HSR entry to a rigged `.glb` (plus optional sidecar assets)."""
     bin_p = rust_bridge.find_rust_bin()
     if bin_p is None:
-        _emit(log_cb, "[ERROR] HoYoverse Common Assets (opengacha-rs) is not installed.")
+        _emit(log_cb, "[ERROR] OpenGacha Native Engine (opengacha-rs) is not installed.")
         return 1, None
 
     blk_paths = _resolve_block_paths(game_root, list(entry.get("blocks") or []))
@@ -526,7 +526,7 @@ def export_hsr_entry_animations_only(
     """Export all decompressed Unity `.anim` clips for an indexed HSR entry."""
     bin_p = rust_bridge.find_rust_bin()
     if bin_p is None:
-        _emit(log_cb, "[ERROR] HoYoverse Common Assets (opengacha-rs) is not installed.")
+        _emit(log_cb, "[ERROR] OpenGacha Native Engine (opengacha-rs) is not installed.")
         return 1, None
     blk_paths = _resolve_block_paths(game_root, list(entry.get("blocks") or []))
     if not blk_paths:
@@ -599,6 +599,7 @@ def export_hsr_audio_pck(
     *,
     decode_wav: bool = True,
     extract_bnk: bool = True,
+    workers: int = 1,
     log_cb: Callable[[str], None] | None = None,
     game_root: Path | None = None,
 ) -> int:
@@ -612,6 +613,7 @@ def export_hsr_audio_pck(
             use_wwise_map=False,
             decode_wav=decode_wav,
             extract_bnk=extract_bnk,
+            workers=workers,
             log_cb=log_cb,
             game_root=game_root,
         )
@@ -630,7 +632,7 @@ def export_hsr_entry_assets(
     """Export sidecar textures/sprites/materials/shaders/animations for an HSR entry."""
     bin_p = rust_bridge.find_rust_bin()
     if bin_p is None:
-        _emit(log_cb, "[ERROR] HoYoverse Common Assets (opengacha-rs) is not installed.")
+        _emit(log_cb, "[ERROR] OpenGacha Native Engine (opengacha-rs) is not installed.")
         return 1, None
 
     blk_paths = _resolve_block_paths(game_root, list(entry.get("blocks") or []))

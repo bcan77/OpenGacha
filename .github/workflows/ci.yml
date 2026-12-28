@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: ["MainLauncher", "ZenlessZoneZero", "HonkaiStarRail", "main"]
+    branches: ["MainLauncher", "ZenlessZoneZero", "HonkaiStarRail", "ArknightsEndfield", "main"]
   pull_request:
-    branches: ["MainLauncher", "ZenlessZoneZero", "HonkaiStarRail", "main"]
+    branches: ["MainLauncher", "ZenlessZoneZero", "HonkaiStarRail", "ArknightsEndfield", "main"]
 
 jobs:
   verify:
@@ -32,6 +32,7 @@ jobs:
               list(pathlib.Path("opengacha").glob("*.py"))
               + list(pathlib.Path("openzenless").glob("*.py"))
               + list(pathlib.Path("openhkrpg").glob("*.py"))
+              + list(pathlib.Path("openendfield").glob("*.py"))
               + list(pathlib.Path("tests").glob("*.py"))
               + [pathlib.Path("opengacha.py"), pathlib.Path("openzenless.py")]
           )
@@ -47,7 +48,7 @@ jobs:
         run: |
           import ast, pathlib
           bad = {}
-          for p in sorted(list(pathlib.Path("opengacha").glob("*.py")) + list(pathlib.Path("openzenless").glob("*.py")) + list(pathlib.Path("openhkrpg").glob("*.py"))):
+          for p in sorted(list(pathlib.Path("opengacha").glob("*.py")) + list(pathlib.Path("openzenless").glob("*.py")) + list(pathlib.Path("openhkrpg").glob("*.py")) + list(pathlib.Path("openendfield").glob("*.py"))):
               if p.name == "blender_convert.py":
                   continue
               tree = ast.parse(p.read_text(encoding="utf-8"))
