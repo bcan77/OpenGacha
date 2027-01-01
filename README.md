@@ -15,7 +15,7 @@
 
   <p>
     <a href="https://github.com/bcan77/OpenGacha/releases">
-      <img src="https://img.shields.io/badge/Version-v2.6.0-F5D800?style=for-the-badge&labelColor=0B0C0F" alt="Version v2.6.0" />
+      <img src="https://img.shields.io/badge/Version-v2.6.1-F5D800?style=for-the-badge&labelColor=0B0C0F" alt="Version v2.6.1" />
     </a>
     <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows-111318?style=for-the-badge" alt="Platforms Linux and Windows" />
     <img src="https://img.shields.io/badge/Rust%20Engine-Phases%201%E2%80%9320%20%2B%20og--ffi-DEA584?style=for-the-badge&logo=rust&logoColor=white" alt="Rust Engine Phases 1 to 20 plus og-ffi" />
@@ -27,6 +27,7 @@
   </p>
 
   <p>
+    <a href="https://bcan77.github.io/OpenGacha/"><strong>Website</strong></a> •
     <a href="#supported-games">Supported Games</a> •
     <a href="#screenshots">Screenshots</a> •
     <a href="#core-features">Core Features</a> •
@@ -46,46 +47,64 @@ OpenGacha uses a **single launcher with modular game studios** backed by one sha
 
 <table>
   <tr>
-    <td width="50%" valign="top">
+    <td width="33%" valign="top">
       <p align="center">
-        <img src="assets/games/zzz_icon.png" width="64" alt="Zenless Zone Zero" align="middle" />
-        &nbsp;&nbsp;
+        <img src="assets/games/zzz_icon.png" width="60" alt="Zenless Zone Zero" align="middle" />
+        <br/><br/>
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="assets/games/zzz_logo.png" />
           <source media="(prefers-color-scheme: light)" srcset="assets/games/zzz_logo_B.png" />
-          <img src="assets/games/zzz_logo.png" width="180" alt="Zenless Zone Zero logo" align="middle" />
+          <img src="assets/games/zzz_logo.png" width="160" alt="Zenless Zone Zero logo" />
         </picture>
         <br/>
         <sub><code>zzz</code> · 🟢 <strong>STUDIO AVAILABLE</strong></sub>
       </p>
-      <p>Full extraction studio: characters, Bangboo, bosses, NPCs, W-Engines, props, maps with lighting, VFX bundles, UI sprite packs, Spine 2D, Wwise audio, TextMap/Subtitles, shaders, and native 3D preview.</p>
+      <p>Characters, Bangboo, bosses, NPCs, W-Engines, lit maps, VFX bundles, UI sprites, Spine 2D, Wwise audio, TextMap/Subtitles, shaders, and native 3D preview.</p>
       <p><sub><strong>Containers:</strong> <code>mhy1</code> / <code>mhy0</code> <code>.blk</code> · Wwise <code>.pck</code> / <code>.bnk</code></sub></p>
     </td>
-    <td width="50%" valign="top">
+    <td width="33%" valign="top">
       <p align="center">
-        <img src="assets/games/hsr_icon.png" width="64" alt="Honkai: Star Rail" align="middle" />
-        &nbsp;&nbsp;
+        <img src="assets/games/hsr_icon.png" width="60" alt="Honkai: Star Rail" align="middle" />
+        <br/><br/>
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="assets/games/hsr_logo.png" />
           <source media="(prefers-color-scheme: light)" srcset="assets/games/hsr_logo_B.png" />
-          <img src="assets/games/hsr_logo.png" width="180" alt="Honkai: Star Rail logo" align="middle" />
+          <img src="assets/games/hsr_logo.png" width="150" alt="Honkai: Star Rail logo" />
         </picture>
         <br/>
         <sub><code>hsr</code> · 🟢 <strong>STUDIO AVAILABLE</strong></sub>
       </p>
-      <p>Schema v3 categorized studio matching ZZZ's browsing workflow: Characters, Monsters, NPCs, Weapons (Light Cones &amp; Relics), Stages grouped by world, UI packs, Props, Effects, Story, and Audio — with portraits, Windows auto-detection, rigged GLB export, and WAV audio extraction.</p>
+      <p>Schema v3 studio matching ZZZ's workflow: Characters, Monsters, NPCs, Light Cones &amp; Relics, world-grouped Stages, UI packs, portraits, rigged GLB export, and WAV audio.</p>
       <p><sub><strong>Containers:</strong> <code>UnityFS</code> / <code>ENCR</code> <code>.block</code> / <code>.asb</code> · Wwise <code>.pck</code> / <code>.bnk</code></sub></p>
     </td>
+    <td width="33%" valign="top">
+      <p align="center">
+        <img src="assets/games/endfield_icon.png" width="60" alt="Arknights: Endfield" align="middle" />
+        <br/><br/>
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/games/endfield_logo.png" />
+          <source media="(prefers-color-scheme: light)" srcset="assets/games/endfield_logo_B.png" />
+          <img src="assets/games/endfield_logo.png" width="150" alt="Arknights: Endfield logo" />
+        </picture>
+        <br/>
+        <sub><code>endfield</code> · 🟢 <strong>STUDIO AVAILABLE · PURE RUST</strong></sub>
+      </p>
+      <p>100% pure-Rust engine and 13-category Studio UI: Operators, Weapons, Enemies, AIC Factory, Interactives, Maps, SparkBuffer tables, ACL v2 animations, and encrypted AKPK audio.</p>
+      <p><sub><strong>Containers:</strong> <code>blc</code> v5 (ChaCha20/AES) · Encrypted <code>AKPK</code></sub></p>
+    </td>
   </tr>
+</table>
+
+<table>
   <tr>
     <td width="50%" valign="top">
       <p align="center">
-        <img src="assets/games/genshin_icon.png" width="64" alt="Genshin Impact" align="middle" />
+        <img src="assets/games/genshin_icon.png" width="52" alt="Genshin Impact" align="middle" />
         &nbsp;&nbsp;
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="assets/games/genshin_logo.png" />
           <source media="(prefers-color-scheme: light)" srcset="assets/games/genshin_logo_B.png" />
-          <img src="assets/games/genshin_logo.png" width="180" alt="Genshin Impact logo" align="middle" />
+          <img src="assets/games/genshin_logo.png" width="150" alt="Genshin Impact logo" align="middle" />
         </picture>
         <br/>
         <sub><code>genshin</code> · 🔵 <strong>ENGINE-READY</strong></sub>
@@ -95,12 +114,12 @@ OpenGacha uses a **single launcher with modular game studios** backed by one sha
     </td>
     <td width="50%" valign="top">
       <p align="center">
-        <img src="assets/games/hi3_icon.png" width="64" alt="Honkai Impact 3rd" align="middle" />
+        <img src="assets/games/hi3_icon.png" width="52" alt="Honkai Impact 3rd" align="middle" />
         &nbsp;&nbsp;
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="assets/games/hi3_logo.png" />
           <source media="(prefers-color-scheme: light)" srcset="assets/games/hi3_logo_B.png" />
-          <img src="assets/games/hi3_logo.png" width="180" alt="Honkai Impact 3rd logo" align="middle" />
+          <img src="assets/games/hi3_logo.png" width="135" alt="Honkai Impact 3rd logo" align="middle" />
         </picture>
         <br/>
         <sub><code>hi3</code> · 🔵 <strong>ENGINE-READY</strong></sub>
@@ -119,20 +138,44 @@ Standard **UnityFS** bundles (`.unity3d`, `.bundle`, `.ab`) are also supported d
 
 <p align="center">
   <a href="docs/screenshots/launcher.png">
-    <img src="docs/screenshots/launcher.png" alt="OpenGacha Launcher showing registered games, component installer, and studio launch controls" width="100%" />
+    <img src="docs/screenshots/launcher.png" alt="OpenGacha v2.6.1 Launcher showing ZZZ, HSR, and Arknights: Endfield with official logos and component installer" width="100%" />
   </a>
   <br/>
-  <sub><strong>Launcher Hub</strong> — game registry, on-demand module and tool deployment, and one-click studio launch.</sub>
+  <sub><strong>Launcher Hub (v2.6.1)</strong> — ZZZ, HSR, and Arknights: Endfield registry with official icons/wordmarks, on-demand engine deployment, and one-click launch.</sub>
+</p>
+
+<p align="center">
+  <a href="docs/screenshots/viewer_3d.png">
+    <img src="docs/screenshots/viewer_3d.png" alt="Built-in OpenGL 3D Viewer rendering a rigged character with toon shading, skybox, and animation timeline" width="100%" />
+  </a>
+  <br/>
+  <sub><strong>Native GPU 3D Viewer</strong> — bone skinning, facial morphs, toon presets, skybox dome, weapon attachment, and camera tracking.</sub>
 </p>
 
 <table>
   <tr>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/endfield_studio.png">
+        <img src="docs/screenshots/endfield_studio.png" alt="Arknights: Endfield Studio showing 13 categories, operator portraits, and pure-Rust VFS inspector" width="100%" />
+      </a>
+      <br/>
+      <sub><strong>Arknights: Endfield Studio</strong> — 100% pure-Rust <code>blc v5</code> VFS engine, 13 unified categories, SparkBuffer tables, ACL v2 animations, and operator portraits.</sub>
+    </td>
     <td width="50%" valign="top">
       <a href="docs/screenshots/basic_mode.png">
         <img src="docs/screenshots/basic_mode.png" alt="Zenless Zone Zero Basic Mode character catalog with portraits and export inspector" width="100%" />
       </a>
       <br/>
       <sub><strong>ZZZ Basic Mode</strong> — curated catalog with portraits, outfits, category filters, and direct export controls.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/hsr_studio.png">
+        <img src="docs/screenshots/hsr_studio.png" alt="Honkai: Star Rail Studio showing categorized sidebar, asset index, and export panel" width="100%" />
+      </a>
+      <br/>
+      <sub><strong>Honkai: Star Rail Studio</strong> — Schema v3 categories, collapsible stage/UI trees, search, portraits, and isolated HSR config.</sub>
     </td>
     <td width="50%" valign="top">
       <a href="docs/screenshots/advanced_mode.png">
@@ -144,27 +187,11 @@ Standard **UnityFS** bundles (`.unity3d`, `.bundle`, `.ab`) are also supported d
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/viewer_3d.png">
-        <img src="docs/screenshots/viewer_3d.png" alt="Built-in OpenGL 3D Viewer rendering a rigged character with toon shading, skybox, and animation timeline" width="100%" />
-      </a>
-      <br/>
-      <sub><strong>Native GPU 3D Viewer</strong> — bone skinning, facial morphs, toon presets, skybox dome, weapon attachment, and camera tracking.</sub>
-    </td>
-    <td width="50%" valign="top">
-      <a href="docs/screenshots/hsr_studio.png">
-        <img src="docs/screenshots/hsr_studio.png" alt="Honkai: Star Rail Studio showing categorized sidebar, asset index, and export panel" width="100%" />
-      </a>
-      <br/>
-      <sub><strong>Honkai: Star Rail Studio</strong> — Schema v3 categories, collapsible stage/UI trees, search, portraits, and isolated HSR config.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
       <a href="docs/screenshots/batch_export.png">
-        <img src="docs/screenshots/batch_export.png" alt="Batch Export dialog with asset type selection, worker count, and format options" width="100%" />
+        <img src="docs/screenshots/batch_export.png" alt="Batch Export dialog with unlocked Workers control and live X/Y progress bar" width="100%" />
       </a>
       <br/>
-      <sub><strong>Batch Export</strong> — queued multi-asset export across models, textures, audio, animations, and data files.</sub>
+      <sub><strong>Batch Export (v2.6.1)</strong> — unlocked <code>Workers:</code> concurrency (1–16) across all scopes with live <code>X/Y</code> progress bar and audio map ratio.</sub>
     </td>
     <td width="50%" valign="top">
       <a href="docs/screenshots/game_sources.png">
@@ -195,12 +222,14 @@ Standard **UnityFS** bundles (`.unity3d`, `.bundle`, `.ab`) are also supported d
 
 ```mermaid
 flowchart TB
-    L["MainLauncher<br/>opengacha/ · Registry · Installer · Packaging"] --> R["opengacha-rs<br/>og-acl · og-core · og-cli"]
+    L["MainLauncher<br/>opengacha/ · Registry · Installer · Packaging"] --> R["opengacha-rs<br/>og-acl · og-core · og-cli · og-ffi"]
     L --> Z["Zenless Zone Zero<br/>openzenless/ · og-core::games::zzz"]
     L --> H["Honkai: Star Rail<br/>openhkrpg/ · og-core::games::hsr"]
+    L --> E["Arknights: Endfield<br/>openendfield/ · og-core::games::endfield"]
     L -.-> F["Future Modules<br/>Genshin Impact · Honkai Impact 3rd"]
     R --> Z
     R --> H
+    R --> E
     R -.-> F
 ```
 
@@ -312,7 +341,7 @@ Full CLI reference: [docs/CLI.md](docs/CLI.md).
 
 ### Prebuilt Releases
 
-- **Windows** — download `OpenGacha-2.6.0-x86_64.exe` from [Releases](https://github.com/bcan77/OpenGacha/releases), or run `run.bat` from source. Both cross-compiled `opengacha-rs.exe` and `opengacha_ffi.dll` statically link C++/pthread runtimes with **0 MinGW DLL dependencies** (system/UCRT DLLs only).
+- **Windows** — download `OpenGacha-2.6.1-x86_64.exe` from [Releases](https://github.com/bcan77/OpenGacha/releases), or run `run.bat` from source. Both cross-compiled `opengacha-rs.exe` and `opengacha_ffi.dll` statically link C++/pthread runtimes with **0 MinGW DLL dependencies** (system/UCRT DLLs only).
 - **Linux** — run the AppImage from Releases, or launch directly from source:
 
 ```bash
@@ -331,8 +360,8 @@ cargo build --release -p og-cli -p og-ffi
 cargo build --release --target x86_64-pc-windows-gnu -p og-cli -p og-ffi
 
 # Build release packages
-./packaging/build_appimage.sh 2.6.0
-./packaging/build_windows_exe.sh 2.6.0
+./packaging/build_appimage.sh 2.6.1
+./packaging/build_windows_exe.sh 2.6.1
 ```
 
 ---
@@ -343,13 +372,13 @@ cargo build --release --target x86_64-pc-windows-gnu -p og-cli -p og-ffi
 - [CLI Reference](docs/CLI.md) — Python & Rust command options
 - [Branch Topology](docs/BRANCHES.md) — `MainLauncher`, `ZenlessZoneZero`, `HonkaiStarRail`, `ArknightsEndfield` ownership
 - [Windows Code Signing](docs/WINDOWS_CODE_SIGNING.md) — Authenticode & packaging notes
-- [Changelogs](docs/changelogs/) — release notes (`v2.0.0`–`v2.6.0`, latest: [v2.6.0](docs/changelogs/PATCH_NOTES_v2.6.0.md))
+- [Changelogs](docs/changelogs/) — release notes (`v2.0.0`–`v2.6.1`, latest: [v2.6.1](docs/changelogs/PATCH_NOTES_v2.6.1.md))
 
 ---
 
 <div align="center">
   <img src="assets/OpenGacha_AppLogo.png" width="64" alt="OpenGacha app icon" />
   <br/>
-  <sub>Built for asset research, modding, and preservation. OpenGacha is not affiliated with HoYoverse or miHoYo.<br/>
+  <sub>Built for asset research, modding, and preservation. OpenGacha is not affiliated with HoYoverse, miHoYo, Hypergryph, or Gryphline.<br/>
   Licensed under <a href="LICENSE">Apache 2.0</a>.</sub>
 </div>

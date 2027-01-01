@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "project": "OpenGacha",
-  "version": "2.6.0",
+  "version": "2.6.1",
   "branches": {
     "MainLauncher": {
       "role": "Primary unified branch: OpenIV-style hub, Endfield theme, shared StudioGameBackend UI, packaging, CI, and multi-game Rust engine (ZZZ, HSR, and pure-Rust Arknights: Endfield).",
@@ -35,6 +35,7 @@
         "assets/OpenGacha_AppLogo.png",
         ".github/workflows/",
         "docs/",
+        "site/",
         "packaging/",
         "run.bat",
         "run.sh",
@@ -96,6 +97,8 @@
       "owns": [
         "openendfield/",
         "assets/games/endfield_icon.png",
+        "assets/games/endfield_logo.png",
+        "assets/games/endfield_logo_B.png",
         "crates/og-core/src/games/endfield/"
       ]
     }

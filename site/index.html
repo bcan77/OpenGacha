@@ -1,0 +1,580 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OpenGacha — Native Rust Asset Explorer &amp; 3D Studio</title>
+  <meta name="description" content="Explore encrypted game containers, inspect rigged 3D models at 60 FPS, decode Wwise audio, and batch export production-ready assets with a shared pure-Rust engine." />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="OpenGacha — Native Speed. Every Game Asset." />
+  <meta property="og:description" content="Multi-game asset explorer, native OpenGL 3D viewer, and batch exporter powered by opengacha-rs. Zenless Zone Zero, Honkai: Star Rail, and Arknights: Endfield." />
+  <meta property="og:image" content="media/screenshots/viewer_3d.png" />
+  <meta property="og:url" content="https://bcan77.github.io/OpenGacha/" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="OpenGacha — Native Speed. Every Game Asset." />
+  <meta name="twitter:description" content="Pure-Rust asset extraction studio for HoYoverse and Unity titles." />
+  <meta name="twitter:image" content="media/screenshots/viewer_3d.png" />
+  <meta name="theme-color" content="#09090b" />
+  <link rel="icon" type="image/png" href="media/brand/OpenGacha_AppLogo.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="bg-grid" aria-hidden="true"></div>
+  <canvas class="bg-nodes" id="bg-nodes" aria-hidden="true"></canvas>
+  <div class="bg-vignette" aria-hidden="true"></div>
+
+  <!-- Sticky Frosted Nav -->
+  <header class="nav-shell">
+    <nav class="nav-inner" aria-label="Primary navigation">
+      <a class="nav-brand" href="#top" aria-label="OpenGacha home">
+        <img src="media/brand/OpenGacha_Header.png" alt="OpenGacha" width="134" height="30" />
+        <span class="nav-ver" data-release-tag>v2.6.1</span>
+      </a>
+
+      <div class="nav-links" role="list">
+        <a href="#overview">Overview</a>
+        <a href="#games">Games</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#download">Download</a>
+      </div>
+
+      <div class="nav-actions">
+        <a class="icon-link" href="https://github.com/bcan77/OpenGacha" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.09 3.29 9.4 7.86 10.92.58.11.79-.25.79-.55 0-.27-.01-1.17-.02-2.12-3.2.69-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.16 1.18a10.9 10.9 0 0 1 5.76 0c2.19-1.49 3.15-1.18 3.15-1.18.63 1.58.24 2.75.12 3.04.74.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.39-5.26 5.67.42.36.78 1.06.78 2.14 0 1.55-.01 2.79-.01 3.17 0 .31.21.67.8.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/>
+          </svg>
+        </a>
+        <a class="btn-nav" href="#download">Download</a>
+      </div>
+    </nav>
+  </header>
+
+  <main id="top">
+    <!-- Hero Section -->
+    <section class="hero">
+      <div class="container hero-copy">
+        <h1 class="hero-title">
+          Native Speed.<br />
+          <span class="hero-title-muted">Every Game Asset.</span>
+        </h1>
+
+        <p class="hero-subtitle">
+          Explore encrypted containers, preview rigged 3D models at 60&nbsp;FPS, decode Wwise audio,
+          and batch export production-ready assets from one lightweight Rust studio.
+        </p>
+
+        <div class="hero-cta-row">
+          <a class="btn-primary" id="hero-download-btn" href="https://github.com/bcan77/OpenGacha/releases/latest">
+            <span id="hero-download-label">Download v2.6.1</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" aria-hidden="true">
+              <path d="M12 4v12m0 0-5-5m5 5 5-5M5 20h14"/>
+            </svg>
+          </a>
+          <a class="btn-ghost" href="https://github.com/bcan77/OpenGacha" target="_blank" rel="noopener noreferrer">
+            <span>View on GitHub</span>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+              <path d="M7 17 17 7M9 7h8v8"/>
+            </svg>
+          </a>
+        </div>
+
+        <ul class="spec-strip" aria-label="Key specifications">
+          <li>~18 MB BINARY</li>
+          <li>ZERO .NET OR WINE</li>
+          <li>60 FPS 3D VIEWER</li>
+          <li>APACHE 2.0</li>
+        </ul>
+      </div>
+
+      <!-- Signature Tilted 3D UI Showcase -->
+      <div class="container showcase-container">
+        <div class="stage-wrap" id="stage-wrap">
+          <div class="stage-ambient" aria-hidden="true"></div>
+
+          <!-- Endfield Technical Fiducials -->
+          <div class="fiducial fid-tl" aria-hidden="true">+<span>CAM // 01 · ISO-14°</span></div>
+          <div class="fiducial fid-tr" aria-hidden="true"><span>OG-RS // NATIVE</span>+</div>
+          <div class="fiducial fid-bl" aria-hidden="true">+<span>VIEWPORT · 1440×860</span></div>
+          <div class="fiducial fid-br" aria-hidden="true"><span id="stage-mode-code">MODE // 01_STUDIO</span>+</div>
+
+          <div class="stage-perspective">
+            <div class="tilted-deck" id="tilted-deck">
+              <div class="deck-bezel">
+                <div class="deck-hazard-rim" aria-hidden="true"></div>
+                <div class="deck-chrome" aria-hidden="true">
+                  <div class="chrome-dots">
+                    <span></span><span></span><span></span>
+                  </div>
+                  <div class="chrome-label" id="deck-chrome-label">OPENGACHA // 03 3D STUDIO — ELLEN JOE</div>
+                  <div class="chrome-badge">GLB · LIVE</div>
+                </div>
+                <button class="deck-screen" id="deck-open-lightbox" type="button" aria-label="Open screenshot in fullscreen viewer">
+                  <img id="hero-screen-img" src="media/screenshots/viewer_3d.png" alt="OpenGacha Native OpenGL 3D Viewer rendering a rigged character with toon shading and animation timeline" width="1440" height="860" fetchpriority="high" />
+                  <span class="deck-sheen" aria-hidden="true"></span>
+                </button>
+              </div>
+
+              <!-- Floating Parallax 3D Telemetry Chips -->
+              <div class="float-chip chip-top-right" aria-hidden="true">
+                <span class="chip-kicker">RUST SKINNING</span>
+                <span class="chip-val">52.1<span class="chip-unit">×</span></span>
+                <span class="chip-sub">12.8 ms · 150 bones × 60f</span>
+              </div>
+
+              <div class="float-chip chip-bottom-left" aria-hidden="true">
+                <span class="chip-kicker">EXTERNAL RUNTIMES</span>
+                <span class="chip-val">0<span class="chip-unit"> REQ</span></span>
+                <span class="chip-sub">Pure Rust · 0 MinGW DLLs</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Showcase Mode Switcher -->
+        <div class="switcher-bar">
+          <div class="switcher-tabs" role="tablist" aria-label="Application screenshots">
+            <button class="sw-tab is-active" type="button" role="tab" aria-selected="true" data-view="0">
+              <span>01</span> 3D Studio
+            </button>
+            <button class="sw-tab" type="button" role="tab" aria-selected="false" data-view="1">
+              <span>02</span> Endfield
+            </button>
+            <button class="sw-tab" type="button" role="tab" aria-selected="false" data-view="2">
+              <span>03</span> ZZZ Catalog
+            </button>
+            <button class="sw-tab" type="button" role="tab" aria-selected="false" data-view="3">
+              <span>04</span> HSR Studio
+            </button>
+            <button class="sw-tab" type="button" role="tab" aria-selected="false" data-view="4">
+              <span>05</span> Launcher Hub
+            </button>
+            <button class="sw-tab" type="button" role="tab" aria-selected="false" data-view="5">
+              <span>06</span> Archives
+            </button>
+          </div>
+          <button class="expand-btn" id="expand-lightbox-btn" type="button">
+            <span>Inspect Full</span>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+              <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>
+            </svg>
+          </button>
+        </div>
+
+        <p class="showcase-caption" id="showcase-caption">
+          Built-in OpenGL 3D Studio — GPU skeletal skinning, blend-shape morphs, toon presets, skybox dome, weapon toggles, and animation playback.
+        </p>
+      </div>
+    </section>
+
+    <!-- 01 // Architecture Bento -->
+    <section class="section" id="overview">
+      <div class="container">
+        <div class="section-head reveal">
+          <p class="section-tag">01 // ARCHITECTURE</p>
+          <h2 class="section-title">Built to feel instantaneous.</h2>
+          <p class="section-lead">One zero-dependency Rust engine underneath a quiet, focused studio interface.</p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="card span-4 reveal">
+            <div class="card-meta">
+              <span class="card-kicker">OPENGACHA-RS</span>
+              <span class="mono-pill">PHASES 1–20 + OG-FFI</span>
+            </div>
+            <h3 class="card-title">Pure-Rust Engine Core</h3>
+            <p class="card-body">
+              Four-crate workspace (<code>og-acl</code>, <code>og-core</code>, <code>og-cli</code>, <code>og-ffi</code>) handling
+              <code>UnityFS</code>, <code>mhy0/mhy1</code>, <code>ENCR</code>, Endfield <code>blc v5</code>, ACL v1/v2 animation
+              decompression, and deterministic rigged <code>.glb</code> export with zero MinGW runtime DLLs.
+            </p>
+            <div class="inline-metrics">
+              <div><strong>39.5K</strong><span>Rust LOC</span></div>
+              <div><strong>0</strong><span>.NET / Wine</span></div>
+              <div><strong>4</strong><span>Crates</span></div>
+            </div>
+          </article>
+
+          <article class="card span-2 reveal">
+            <div class="card-meta">
+              <span class="card-kicker">OPENGL 3D</span>
+              <span class="mono-pill">60 FPS</span>
+            </div>
+            <h3 class="card-title">Native 3D Studio</h3>
+            <p class="card-body">
+              Lazy-loaded <code>QOpenGLWidget</code> with zero WebEngine bloat. Bone skinning, face morphs,
+              toon shaders, skybox domes, weapon attachments, and <code>--safe-gl</code> VM fallback.
+            </p>
+          </article>
+
+          <article class="card span-2 reveal">
+            <div class="card-meta">
+              <span class="card-kicker">AUDIO</span>
+              <span class="mono-pill">AKPK / BNK</span>
+            </div>
+            <h3 class="card-title">Wwise Audio Pipeline</h3>
+            <p class="card-body">
+              Parallel <code>.pck</code> and <code>.bnk</code> unpacking, <code>.ozam</code> path resolution across
+              383K+ keys, and native Rust <code>.wem → .wav</code> decoding without external codecs.
+            </p>
+          </article>
+
+          <article class="card span-2 reveal">
+            <div class="card-meta">
+              <span class="card-kicker">INGEST</span>
+              <span class="mono-pill">LOCAL · CDN · ADB</span>
+            </div>
+            <h3 class="card-title">Flexible Game Sources</h3>
+            <p class="card-body">
+              Auto-detect Windows installs, pull Android assets over ADB, or stream official CDN builds with
+              parallel MD5 chunk verification and <code>Res.dat</code> patch diffing.
+            </p>
+          </article>
+
+          <article class="card span-2 reveal">
+            <div class="card-meta">
+              <span class="card-kicker">LAUNCHER</span>
+              <span class="mono-pill">MODULAR</span>
+            </div>
+            <h3 class="card-title">Isolated Game Hubs</h3>
+            <p class="card-body">
+              Install only the studios you need. Each title maintains separate settings, caches, asset indexes,
+              and output folders under one low-RAM desktop launcher.
+            </p>
+          </article>
+
+          <article class="card span-6 split-card reveal">
+            <div class="split-copy">
+              <div class="card-meta">
+                <span class="card-kicker">THROUGHPUT</span>
+                <span class="mono-pill mono-pill-accent">1–16 WORKERS</span>
+              </div>
+              <h3 class="card-title">Universal Batch Exporter</h3>
+              <p class="card-body">
+                Adjust worker concurrency across every scope—audio, characters, maps, fonts, shaders, and raw assets.
+                Live queue progress tracks exact <code>X/Y</code> completion from CLI and GUI simultaneously.
+              </p>
+            </div>
+            <div class="terminal-preview" aria-label="Sample batch export readout">
+              <div class="term-head">
+                <span>EXPORT_STREAM // LIVE</span>
+                <span class="term-pct">19%</span>
+              </div>
+              <div class="term-track">
+                <div class="term-fill" style="width: 19%"></div>
+              </div>
+              <div class="term-lines">
+                <div><span class="t-accent">[14/68]</span> Unpacked 2,159 entries from External_En_4.pck</div>
+                <div class="t-muted">mapped so far: 74,696 / 383,664 audio keys</div>
+                <div><span class="t-ok">DONE</span> &nbsp;0 errors · 8 parallel workers active</div>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 02 // Supported Games -->
+    <section class="section" id="games">
+      <div class="container">
+        <div class="section-head reveal">
+          <p class="section-tag">02 // MODULE REGISTRY</p>
+          <h2 class="section-title">One launcher. Every world.</h2>
+          <p class="section-lead">Production studios with dedicated asset categorization, backed by shared native decoders.</p>
+        </div>
+
+        <div class="games-grid">
+          <article class="game-card reveal">
+            <div class="game-top">
+              <div class="game-icon-wrap">
+                <img src="media/games/zzz_icon.png" alt="Zenless Zone Zero icon" width="44" height="44" loading="lazy" />
+              </div>
+              <span class="status-pill status-ok">STUDIO AVAILABLE</span>
+            </div>
+            <div class="game-logo-banner">
+              <img src="media/games/zzz_logo.png" alt="Zenless Zone Zero logo" width="150" height="53" loading="lazy" />
+            </div>
+            <div class="game-code">MODULE // ZZZ</div>
+            <h3 class="game-title">Zenless Zone Zero</h3>
+            <p class="game-desc">
+              Characters, Bangboo, bosses, NPCs, W-Engines, lit maps, VFX bundles, UI sprites, Spine 2D,
+              TextMap localization, Wwise audio, and full toon-shaded 3D preview.
+            </p>
+            <div class="game-tags">
+              <span>mhy0 / mhy1 .blk</span>
+              <span>AKPK .pck</span>
+              <span>CDN + ADB</span>
+            </div>
+          </article>
+
+          <article class="game-card reveal">
+            <div class="game-top">
+              <div class="game-icon-wrap">
+                <img src="media/games/hsr_icon.png" alt="Honkai: Star Rail icon" width="44" height="44" loading="lazy" />
+              </div>
+              <span class="status-pill status-ok">STUDIO AVAILABLE</span>
+            </div>
+            <div class="game-logo-banner">
+              <img src="media/games/hsr_logo.png" alt="Honkai: Star Rail logo" width="132" height="67" loading="lazy" />
+            </div>
+            <div class="game-code">MODULE // HSR</div>
+            <h3 class="game-title">Honkai: Star Rail</h3>
+            <p class="game-desc">
+              Schema v3 studio with ZZZ-parity navigation: Characters, Monsters, NPCs, Light Cones,
+              chapter-grouped Stages, UI packs, portraits, rigged GLB export, and WAV decoding.
+            </p>
+            <div class="game-tags">
+              <span>UnityFS / ENCR</span>
+              <span>.block / .asb</span>
+              <span>Schema v3</span>
+            </div>
+          </article>
+
+          <article class="game-card game-card-featured reveal">
+            <div class="game-top">
+              <div class="game-icon-wrap">
+                <img src="media/games/endfield_icon.png" alt="Arknights: Endfield icon" width="44" height="44" loading="lazy" />
+              </div>
+              <span class="status-pill status-accent">NEW · v2.6 PURE RUST</span>
+            </div>
+            <div class="game-logo-banner game-logo-banner-accent">
+              <img src="media/games/endfield_logo.png" alt="Arknights: Endfield logo" width="164" height="83" loading="lazy" />
+            </div>
+            <div class="game-code">MODULE // ENDFIELD</div>
+            <h3 class="game-title">Arknights: Endfield</h3>
+            <p class="game-desc">
+              100% pure-Rust pipeline: <code>blc v5</code> VFS decryption, 270K bundle manifest decoded in 4.4s,
+              799/799 SparkBuffer tables, encrypted <code>AKPK</code> audio, ACL v2 animations, and 13-category Studio UI.
+            </p>
+            <div class="game-tags">
+              <span>blc v5 / ChaCha20</span>
+              <span>ACL v2</span>
+              <span>AIC Factory</span>
+            </div>
+          </article>
+        </div>
+
+        <div class="cli-games-strip reveal">
+          <span class="strip-label">ENGINE-READY CLI PROFILES</span>
+          <div class="strip-items">
+            <div class="strip-item">
+              <img src="media/games/genshin_icon.png" alt="Genshin Impact icon" width="22" height="22" loading="lazy" />
+              <span>Genshin Impact</span>
+              <code>genshin</code>
+            </div>
+            <div class="strip-item">
+              <img src="media/games/hi3_icon.png" alt="Honkai Impact 3rd icon" width="22" height="22" loading="lazy" />
+              <span>Honkai Impact 3rd</span>
+              <code>hi3</code>
+            </div>
+            <div class="strip-item">
+              <span class="unity-glyph" aria-hidden="true">U</span>
+              <span>Generic UnityFS</span>
+              <code>unity</code>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 03 // Benchmarks -->
+    <section class="section" id="benchmarks">
+      <div class="container">
+        <div class="section-head reveal">
+          <p class="section-tag">03 // PERFORMANCE</p>
+          <h2 class="section-title">Benchmarked on real builds.</h2>
+          <p class="section-lead">Measured against the oldest git tag producing identical output on real ZZZ 3.4, HSR 4.7, and Endfield 1.7.2 data.</p>
+        </div>
+
+        <div class="kpi-row reveal">
+          <div class="kpi-card">
+            <div class="kpi-num">52.1<span>×</span></div>
+            <div class="kpi-label">Peak Bone Eval Speedup</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-num">5.9<span>s</span></div>
+            <div class="kpi-label">Full Character Export</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-num">4.4<span>s</span></div>
+            <div class="kpi-label">270K Endfield Bundles</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-num">0</div>
+            <div class="kpi-label">External Runtimes</div>
+          </div>
+        </div>
+
+        <div class="bench-list reveal" id="bench-list">
+          <div class="bench-row">
+            <div class="bench-info">
+              <span class="bench-name">3D Viewer — 60 FPS Bone Eval <small>150 bones × 60 frames</small></span>
+              <span class="bench-times">667.2 ms → <strong>12.8 ms</strong></span>
+            </div>
+            <div class="bench-bar-wrap">
+              <div class="bench-track"><div class="bench-fill" data-width="100"></div></div>
+              <span class="bench-mult">52.1×</span>
+            </div>
+          </div>
+
+          <div class="bench-row">
+            <div class="bench-info">
+              <span class="bench-name">HSR Audio — Banks0.pck Scan <small>72.6 MB · 1,069 BNKs</small></span>
+              <span class="bench-times">1,589.4 ms → <strong>64.5 ms</strong></span>
+            </div>
+            <div class="bench-bar-wrap">
+              <div class="bench-track"><div class="bench-fill" data-width="47"></div></div>
+              <span class="bench-mult">24.6×</span>
+            </div>
+          </div>
+
+          <div class="bench-row">
+            <div class="bench-info">
+              <span class="bench-name">Res.dat Full Parse <small>ZZZ 3.4 · 44 MB · 831K bundles</small></span>
+              <span class="bench-times">1,707.3 ms → <strong>111.8 ms</strong></span>
+            </div>
+            <div class="bench-bar-wrap">
+              <div class="bench-track"><div class="bench-fill" data-width="29"></div></div>
+              <span class="bench-mult">15.3×</span>
+            </div>
+          </div>
+
+          <div class="bench-row">
+            <div class="bench-info">
+              <span class="bench-name">Storage Scanner <small>Full 30 GB ZZZ install</small></span>
+              <span class="bench-times">115.1 ms → <strong>7.8 ms</strong></span>
+            </div>
+            <div class="bench-bar-wrap">
+              <div class="bench-track"><div class="bench-fill" data-width="28"></div></div>
+              <span class="bench-mult">14.8×</span>
+            </div>
+          </div>
+
+          <div class="bench-row">
+            <div class="bench-info">
+              <span class="bench-name">Character Export — Anbi <small>28,873 tris · 144 anims · zero Blender</small></span>
+              <span class="bench-times">87.4 s → <strong>5.9 s</strong></span>
+            </div>
+            <div class="bench-bar-wrap">
+              <div class="bench-track"><div class="bench-fill" data-width="28"></div></div>
+              <span class="bench-mult">14.8×</span>
+            </div>
+          </div>
+
+          <div class="bench-row">
+            <div class="bench-info">
+              <span class="bench-name">3D Viewer — .anim YAML Load ×10 <small>153.6 MB animation data</small></span>
+              <span class="bench-times">4,608.2 ms → <strong>433.9 ms</strong></span>
+            </div>
+            <div class="bench-bar-wrap">
+              <div class="bench-track"><div class="bench-fill" data-width="20"></div></div>
+              <span class="bench-mult">10.6×</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 04 // Download / Deploy -->
+    <section class="section section-last" id="download">
+      <div class="container">
+        <div class="section-head reveal">
+          <p class="section-tag">04 // DEPLOY</p>
+          <h2 class="section-title">Ready to launch.</h2>
+          <p class="section-lead">Standalone prebuilt binaries with SHA-256 checksums, or run directly from source.</p>
+        </div>
+
+        <div class="download-grid">
+          <article class="dl-card reveal" id="dl-windows" data-os="windows">
+            <div class="dl-head">
+              <div>
+                <span class="dl-kicker">WINDOWS X86_64</span>
+                <h3 class="dl-title">Windows Executable</h3>
+              </div>
+              <span class="dl-detected" hidden>YOUR OS</span>
+            </div>
+            <p class="dl-file" data-win-name>OpenGacha-2.6.1-x86_64.exe</p>
+            <p class="dl-meta">~18.1 MB · Statically linked · 0 MinGW runtime DLLs</p>
+            <div class="dl-actions">
+              <a class="btn-primary btn-full" data-win-url href="https://github.com/bcan77/OpenGacha/releases/download/v2.6.1/OpenGacha-2.6.1-x86_64.exe">
+                Download for Windows
+              </a>
+              <a class="dl-sha" data-sha-url href="https://github.com/bcan77/OpenGacha/releases/download/v2.6.1/SHA256SUMS.txt">SHA256SUMS.txt</a>
+            </div>
+          </article>
+
+          <article class="dl-card reveal" id="dl-linux" data-os="linux">
+            <div class="dl-head">
+              <div>
+                <span class="dl-kicker">LINUX X86_64</span>
+                <h3 class="dl-title">Linux AppImage</h3>
+              </div>
+              <span class="dl-detected" hidden>YOUR OS</span>
+            </div>
+            <p class="dl-file" data-linux-name>OpenGacha-2.6.1-x86_64.AppImage</p>
+            <p class="dl-meta">~17.6 MB · Portable single-file bundle · No install required</p>
+            <div class="dl-actions">
+              <a class="btn-primary btn-full" data-linux-url href="https://github.com/bcan77/OpenGacha/releases/download/v2.6.1/OpenGacha-2.6.1-x86_64.AppImage">
+                Download for Linux
+              </a>
+              <a class="dl-sha" data-sha-url href="https://github.com/bcan77/OpenGacha/releases/download/v2.6.1/SHA256SUMS.txt">SHA256SUMS.txt</a>
+            </div>
+          </article>
+        </div>
+
+        <div class="source-box reveal">
+          <div class="source-label">RUN FROM SOURCE</div>
+          <div class="source-cmd-row">
+            <code id="source-cmd">git clone https://github.com/bcan77/OpenGacha.git &amp;&amp; cd OpenGacha &amp;&amp; python3 opengacha.py</code>
+            <button class="copy-btn" id="copy-cmd-btn" type="button" aria-label="Copy source launch command">COPY</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Fullscreen Lightbox -->
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Screenshot preview" hidden>
+    <div class="lightbox-backdrop" id="lightbox-backdrop"></div>
+    <div class="lightbox-dialog">
+      <div class="lightbox-bar">
+        <span class="lightbox-title" id="lightbox-title">01 // 3D Studio</span>
+        <div class="lightbox-controls">
+          <button class="lb-btn" id="lb-prev" type="button" aria-label="Previous screenshot">←</button>
+          <button class="lb-btn" id="lb-next" type="button" aria-label="Next screenshot">→</button>
+          <button class="lb-btn lb-close" id="lb-close" type="button" aria-label="Close preview">ESC ×</button>
+        </div>
+      </div>
+      <div class="lightbox-body">
+        <img id="lightbox-img" src="media/screenshots/viewer_3d.png" alt="Expanded OpenGacha screenshot" />
+      </div>
+      <p class="lightbox-caption" id="lightbox-caption"></p>
+    </div>
+  </div>
+
+  <!-- Minimal Footer -->
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="media/brand/OpenGacha_AppLogo.png" alt="OpenGacha icon" width="28" height="28" loading="lazy" />
+        <div>
+          <div class="footer-name">OpenGacha</div>
+          <div class="footer-note">Apache 2.0 · Not affiliated with HoYoverse, miHoYo, Hypergryph, or Gryphline.</div>
+        </div>
+      </div>
+
+      <div class="footer-links">
+        <a href="https://github.com/bcan77/OpenGacha/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/bcan77/OpenGacha/blob/MainLauncher/docs/USER_GUIDE.md" target="_blank" rel="noopener noreferrer">User Guide</a>
+        <a href="https://github.com/bcan77/OpenGacha/blob/MainLauncher/docs/CLI.md" target="_blank" rel="noopener noreferrer">CLI</a>
+        <a href="https://github.com/bcan77/OpenGacha/blob/MainLauncher/docs/changelogs/PATCH_NOTES_v2.6.1.md" target="_blank" rel="noopener noreferrer">Changelog</a>
+        <a href="https://github.com/bcan77/OpenGacha/blob/MainLauncher/LICENSE" target="_blank" rel="noopener noreferrer">License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

@@ -898,7 +898,7 @@ def launch_opengacha_gui(
         game_desc = launcher.registry.get(gid) if launcher is not None else None
         g_name = game_desc.name if game_desc is not None else gid.upper()
 
-        if gid not in ("zzz", "hsr"):
+        if gid not in ("zzz", "hsr", "endfield"):
             branch = game_desc.branch if game_desc is not None else gid
             QMessageBox.information(
                 launcher,

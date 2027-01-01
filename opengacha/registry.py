@@ -159,6 +159,8 @@ def _hsr_default_descriptor() -> GameDescriptor:
         module_package="openhkrpg",
         repo_archive_url=f"https://github.com/{cfg.GITHUB_REPO}/archive/refs/heads/HonkaiStarRail.zip",
         components=comps,
+        icon_path="assets/games/hsr_icon.png",
+        logo_path="assets/games/hsr_logo.png",
         hyp_biz="hkrpg_global",
     )
 
@@ -199,6 +201,7 @@ def _endfield_default_descriptor() -> GameDescriptor:
         repo_archive_url=f"https://github.com/{cfg.GITHUB_REPO}/archive/refs/heads/ArknightsEndfield.zip",
         components=comps,
         icon_path="assets/games/endfield_icon.png",
+        logo_path="assets/games/endfield_logo.png",
     )
 
 

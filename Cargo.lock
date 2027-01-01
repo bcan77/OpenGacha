@@ -663,14 +663,14 @@ dependencies = [
 
 [[package]]
 name = "og-acl"
-version = "2.6.0"
+version = "2.6.1"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "og-cli"
-version = "2.6.0"
+version = "2.6.1"
 dependencies = [
  "og-core",
  "rayon",
@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "og-core"
-version = "2.6.0"
+version = "2.6.1"
 dependencies = [
  "aes",
  "brotli-decompressor",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "og-ffi"
-version = "2.6.0"
+version = "2.6.1"
 dependencies = [
  "og-core",
  "serde_json",

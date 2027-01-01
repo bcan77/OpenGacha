@@ -26,6 +26,9 @@ class EndfieldModuleTests(unittest.TestCase):
         req_ids = {c.id for c in ef.components if c.required}
         self.assertEqual(req_ids, {"opengacha_rs"})
         self.assertTrue((cfg.APP_DIR / "assets" / "games" / "endfield_icon.png").is_file())
+        self.assertEqual(ef.logo_path, "assets/games/endfield_logo.png")
+        self.assertTrue((cfg.APP_DIR / "assets" / "games" / "endfield_logo.png").is_file())
+        self.assertTrue((cfg.APP_DIR / "assets" / "games" / "endfield_logo_B.png").is_file())
 
     def test_installer_gates_and_unlocks_endfield(self):
         with tempfile.TemporaryDirectory() as td:
@@ -34,7 +37,7 @@ class EndfieldModuleTests(unittest.TestCase):
             tools_dir = base / "tools"
             cache_dir = base / "cache"
             fake_rs = base / ("opengacha-rs.exe" if cfg.is_windows() else "opengacha-rs")
-            fake_rs.write_bytes(b"#!/bin/sh\necho opengacha-rs 2.6.0\n")
+            fake_rs.write_bytes(b"#!/bin/sh\necho opengacha-rs 2.6.1\n")
             if not cfg.is_windows():
                 fake_rs.chmod(0o755)
 
