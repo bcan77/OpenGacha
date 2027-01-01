@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SITE_SRC = ROOT / "site"
 
-STATIC_FILES = ("index.html", "styles.css", "app.js")
+STATIC_FILES = ("index.html", "styles.css", "app.js", "robots.txt", "sitemap.xml")
 
 MEDIA_MAP: dict[str, Path] = {
     # Brand assets

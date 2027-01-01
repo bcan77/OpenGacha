@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://bcan77.github.io/OpenGacha/sitemap.xml
