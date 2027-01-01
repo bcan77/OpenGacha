@@ -942,7 +942,7 @@ def launch_opengacha_gui(
 
                 studio = open_endfield_explorer(
                     app,
-                    target_root,
+                    None,
                     return_to_launcher_cb=_show_launcher,
                 )
             else:

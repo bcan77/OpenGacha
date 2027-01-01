@@ -276,7 +276,7 @@ def _run_rs(args: list[str], log_cb: Callable[[str], None] | None = None) -> tup
         stderr=subprocess.STDOUT,
         text=True,
         errors="replace",
-        **cfg.hidden_subprocess_kwargs(),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if cfg.is_windows() else 0,
     )
     assert proc.stdout is not None
     for line in proc.stdout:
