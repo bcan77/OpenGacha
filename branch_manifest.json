@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "project": "OpenGacha",
-  "version": "2.6.1",
+  "version": "2.6.2",
   "branches": {
     "MainLauncher": {
       "role": "Primary unified branch: OpenIV-style hub, Endfield theme, shared StudioGameBackend UI, packaging, CI, and multi-game Rust engine (ZZZ, HSR, and pure-Rust Arknights: Endfield).",

@@ -15,7 +15,7 @@
 
   <p>
     <a href="https://github.com/bcan77/OpenGacha/releases">
-      <img src="https://img.shields.io/badge/Version-v2.6.1-F5D800?style=for-the-badge&labelColor=0B0C0F" alt="Version v2.6.1" />
+      <img src="https://img.shields.io/badge/Version-v2.6.2-F5D800?style=for-the-badge&labelColor=0B0C0F" alt="Version v2.6.2" />
     </a>
     <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows-111318?style=for-the-badge" alt="Platforms Linux and Windows" />
     <img src="https://img.shields.io/badge/Rust%20Engine-Phases%201%E2%80%9320%20%2B%20og--ffi-DEA584?style=for-the-badge&logo=rust&logoColor=white" alt="Rust Engine Phases 1 to 20 plus og-ffi" />
@@ -138,10 +138,10 @@ Standard **UnityFS** bundles (`.unity3d`, `.bundle`, `.ab`) are also supported d
 
 <p align="center">
   <a href="docs/screenshots/launcher.png">
-    <img src="docs/screenshots/launcher.png" alt="OpenGacha v2.6.1 Launcher showing ZZZ, HSR, and Arknights: Endfield with official logos and component installer" width="100%" />
+    <img src="docs/screenshots/launcher.png" alt="OpenGacha v2.6.2 Launcher showing ZZZ, HSR, and Arknights: Endfield with official logos and component installer" width="100%" />
   </a>
   <br/>
-  <sub><strong>Launcher Hub (v2.6.1)</strong> — ZZZ, HSR, and Arknights: Endfield registry with official icons/wordmarks, on-demand engine deployment, and one-click launch.</sub>
+  <sub><strong>Launcher Hub (v2.6.2)</strong> — ZZZ, HSR, and Arknights: Endfield registry with official icons/wordmarks, on-demand engine deployment, and one-click launch.</sub>
 </p>
 
 <p align="center">
@@ -191,7 +191,7 @@ Standard **UnityFS** bundles (`.unity3d`, `.bundle`, `.ab`) are also supported d
         <img src="docs/screenshots/batch_export.png" alt="Batch Export dialog with unlocked Workers control and live X/Y progress bar" width="100%" />
       </a>
       <br/>
-      <sub><strong>Batch Export (v2.6.1)</strong> — unlocked <code>Workers:</code> concurrency (1–16) across all scopes with live <code>X/Y</code> progress bar and audio map ratio.</sub>
+      <sub><strong>Batch Export (v2.6.2)</strong> — unlocked <code>Workers:</code> concurrency (1–16) across all scopes with live <code>X/Y</code> progress bar and audio map ratio.</sub>
     </td>
     <td width="50%" valign="top">
       <a href="docs/screenshots/game_sources.png">
@@ -341,7 +341,7 @@ Full CLI reference: [docs/CLI.md](docs/CLI.md).
 
 ### Prebuilt Releases
 
-- **Windows** — download `OpenGacha-2.6.1-x86_64.exe` from [Releases](https://github.com/bcan77/OpenGacha/releases), or run `run.bat` from source. Both cross-compiled `opengacha-rs.exe` and `opengacha_ffi.dll` statically link C++/pthread runtimes with **0 MinGW DLL dependencies** (system/UCRT DLLs only).
+- **Windows** — download `OpenGacha-2.6.2-x86_64.exe` from [Releases](https://github.com/bcan77/OpenGacha/releases), or run `run.bat` from source. Both cross-compiled `opengacha-rs.exe` and `opengacha_ffi.dll` statically link C++/pthread runtimes with **0 MinGW DLL dependencies** (system/UCRT DLLs only).
 - **Linux** — run the AppImage from Releases, or launch directly from source:
 
 ```bash
@@ -360,8 +360,8 @@ cargo build --release -p og-cli -p og-ffi
 cargo build --release --target x86_64-pc-windows-gnu -p og-cli -p og-ffi
 
 # Build release packages
-./packaging/build_appimage.sh 2.6.1
-./packaging/build_windows_exe.sh 2.6.1
+./packaging/build_appimage.sh 2.6.2
+./packaging/build_windows_exe.sh 2.6.2
 ```
 
 ---
@@ -372,7 +372,7 @@ cargo build --release --target x86_64-pc-windows-gnu -p og-cli -p og-ffi
 - [CLI Reference](docs/CLI.md) — Python & Rust command options
 - [Branch Topology](docs/BRANCHES.md) — `MainLauncher`, `ZenlessZoneZero`, `HonkaiStarRail`, `ArknightsEndfield` ownership
 - [Windows Code Signing](docs/WINDOWS_CODE_SIGNING.md) — Authenticode & packaging notes
-- [Changelogs](docs/changelogs/) — release notes (`v2.0.0`–`v2.6.1`, latest: [v2.6.1](docs/changelogs/PATCH_NOTES_v2.6.1.md))
+- [Changelogs](docs/changelogs/) — release notes (`v2.0.0`–`v2.6.2`, latest: [v2.6.2](docs/changelogs/PATCH_NOTES_v2.6.2.md))
 
 ---
 
