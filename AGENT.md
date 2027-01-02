@@ -1,6 +1,6 @@
-# AGENT.md — OpenGacha Engineering Guide
+# OpenGacha Engineering Guide
 
-Authoritative guide for coding agents working in **OpenGacha** (`bcan77/OpenGacha`, v2.6.0).
+Authoritative guide for coding agents working in **OpenGacha** (`bcan77/OpenGacha`, v2.7.0).
 
 ## 1. Architecture Overview
 
@@ -17,10 +17,10 @@ OpenGacha is a multi-game HoYoverse asset explorer, audio organizer, and native 
 | `opengacha/` | `launcher_gui.py`, `theme.py`, `registry.py`, `installer.py`, `studio_template.py`, `game_art.py`, `cli.py`. |
 | `openzenless/` | ZZZ module + shared runtime helpers (`config.py`, `rust_bridge.py`, `viewer3d.py`, `gui.py`, `catalog.py`, `indexer.py`, `exporters.py`, `vfx.py`, `cdn_downloader.py`, `diff.py`, `relaunch.py`, `storage.py`, `telemetry.py`, `error_reporting.py`, `updater.py`, `diagnostics.py`, `adb_import.py`). |
 | `openhkrpg/` | Honkai: Star Rail module (`settings.py`, `indexer.py`, `exporters.py`, `icons.py`, `cdn.py`, `gui.py`). Isolated config at `~/.config/opengacha/games/hsr.json`. |
-| `openendfield/` | Arknights: Endfield thin UI adapter (`gui.py`) backed 100% by pure-Rust `opengacha-rs`. |
-| `crates/og-acl/` | C++ FFI wrapper around vendor ACL v2 (ZZZ / Endfield) and ACL v1.x (HSR `vendor_sr`). Static MinGW-safe linking. |
-| `crates/og-core/` | Multi-game Rust core: `mhy`, `encr`, `bundle`, `unity`, `mesh`, `texture`, `anim`, `anim_parse`, `glb_loader`, `glb_merge`, `obj_loader`, `viewer_skin`, `materials`, `fs_scan`, `zip_io`, `app_utils`, `lighting`, `containers`, `audio_decode`, `sophon`, `hash` (XXH64/FNV/MD5), `indexer`, `games/zzz/*`, `games/hsr/*`, `games/endfield/*`. |
-| `crates/og-cli/` | `opengacha-rs` CLI binary wrapping `og-core`. |
+| `openendfield/` | Arknights: Endfield thin UI adapter (`gui.py`, `settings.py`) backed 100% by pure-Rust `opengacha-rs` / `og-ffi`. |
+| `crates/og-acl/` | C++ FFI wrapper around vendor ACL v2 (ZZZ / Endfield) and ACL v1.x (HSR `vendor_sr`). Static CRT linking (`+crt-static` / MinGW-safe). |
+| `crates/og-core/` | Multi-game Rust core: `mhy`, `encr`, `bundle`, `unity`, `mesh`, `texture`, `anim`, `anim_parse`, `glb_loader`, `glb_merge`, `obj_loader`, `viewer_skin`, `materials`, `fs_scan`, `zip_io`, `app_utils`, `lighting`, `containers`, `audio_decode`, `sophon`, `hash` (XXH64/FNV/MD5), `indexer`, `games/zzz/*`, `games/hsr/*`, `games/endfield/*` (incl. `portrait.rs`). |
+| `crates/og-cli/` | `opengacha-rs` CLI binary wrapping `og-core` (`main.rs` + `cmd_endfield.rs`). |
 | `crates/og-ffi/` | `opengacha_ffi` C-ABI `cdylib` (`.so` / `.dll`) for zero-spawn-overhead in-process `ctypes` acceleration. |
 | `packaging/` | `win_launcher.cpp`, `win_launcher.manifest`, `build_windows_exe.sh`, `build_appimage.sh`, `sign_windows.sh`, `bootstrap_env.sh`. |
 | `docs/` | `USER_GUIDE.md`, `CLI.md`, `BRANCHES.md`, `WINDOWS_CODE_SIGNING.md`, `changelogs/PATCH_NOTES_v2.*.md`, `screenshots/`. |
@@ -36,7 +36,7 @@ See [docs/BRANCHES.md](docs/BRANCHES.md) and [branch_manifest.json](branch_manif
 - **`ArknightsEndfield`**: Arknights: Endfield pure-Rust engine & Studio UI adapter branch.
 - **Retired**: `rust-v2` (folded into `MainLauncher` at v2.0.0; deleted locally), `main` (legacy v1.x archive).
 
-## 4. Rust Port Status (Phases 1–20 Complete)
+## 4. Rust Port Status (Phases 1–21 Complete)
 
 | Phase | Capability | Rust Module | CLI Command | Python Bridge |
 | :--- | :--- | :--- | :--- | :--- |
@@ -57,6 +57,7 @@ See [docs/BRANCHES.md](docs/BRANCHES.md) and [branch_manifest.json](branch_manif
 | 18 | Full OZ v5 index validator/repair engine, `prebuilt_index.zip` bundler, `zzz_assets_map.json` supplementary builder, streaming CABMap reader, TextMap search & subset exporter | `games/zzz/cab_map.rs`, `games/zzz/oz_validate.rs`, `games/zzz/oz_index.rs`, `games/zzz/textmap.rs` | `validate-zzz-index`, `bundle-prebuilt-index`, `build-zzz-supplementary`, `textmap-export-subset` | `indexer.py` |
 | 19 | Full ZZZ asset catalog & family-tree classifier engine (exact custom dict order) & PortraitCatalog matcher | `games/zzz/catalog.rs`, `games/zzz/portraits.rs` | `catalog <op>`, `og_catalog_dispatch` | `catalog.py` |
 | 20 | Pure-Rust FIPS 180-4 SHA-256, version compare, crash-log sanitizer, fingerprint, task progress/error & log-tail utilities | `app_utils.rs` | `app-util <sha256\|parse-version\|log-tail>`, `og_sha256_file`, `og_sanitize_text` | `updater.py`, `error_reporting.py` |
+| 21 | Zero-subprocess in-process Endfield VFS portrait session (O(1) bundle index), HSR path classifier, Wwise `.bnk` parser & `.wem → .wav` decoder | `games/endfield/portrait.rs`, `crates/og-ffi` | `og_endfield_open/close/extract_portrait`, `og_hsr_classify_path`, `og_parse_bnk_file`, `og_decode_wem_bytes` | `rust_bridge.py`, `openendfield/gui.py`, `openhkrpg/indexer.py` |
 
 ## 5. Compatibility Rules (Linux & Windows)
 
@@ -64,7 +65,7 @@ See [docs/BRANCHES.md](docs/BRANCHES.md) and [branch_manifest.json](branch_manif
 2. **No Console Popups on Windows**: Pass `**cfg.subprocess_no_window_kwargs()` on every Windows-reachable `subprocess.run` / `Popen`.
 3. **Explicit UTF-8**: Always pass `encoding="utf-8"` for text file I/O and `subprocess` text mode.
 4. **Rust Binary Priority**: `find_rust_bin()` prefers env override (`OPENGACHA_RS_BIN`/`OPENZENLESS_RS_BIN`), then the **newest `st_mtime_ns`** across `APP_DIR/bin`, `APP_DIR/target/release`, and `TOOLS_DIR/opengacha-rs`.
-5. **Static MinGW Linking**: Keep zero non-system DLL dependencies in `opengacha-rs.exe` (`objdump -p` must list only Windows system/UCRT DLLs). Never add external Cargo crates unnecessarily.
+5. **Static CRT & Zero Non-System DLLs**: Windows MSVC builds use `.cargo/config.toml` (`+crt-static`) + `og-acl/build.rs` `.static_crt(true)` + `winres` `VERSIONINFO`; PE import tables are checked in CI/packaging to guarantee 0 imports of `vcruntime140`, `msvcp140`, `libstdc++`, `libgcc`, or `libwinpthread`.
 6. **Zero Unused Imports**: CI enforces an AST check across `opengacha/`, `openzenless/`, and `openhkrpg/` (excluding `blender_convert.py`).
 7. **GL 1.1 Safe Fallback**: Never invoke GL 2.0+ APIs in `viewer3d.py` before checking `self._gl_supported`.
 

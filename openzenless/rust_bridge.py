@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 from . import config as cfg
@@ -43,6 +44,7 @@ def find_rust_ffi_lib() -> Path | None:
         return env_lib
     primary = _pick_newest_existing([
         cfg.APP_DIR / "bin" / lib_name,
+        cfg.APP_DIR / "target" / "x86_64-pc-windows-msvc" / "release" / lib_name,
         cfg.APP_DIR / "target" / "release" / lib_name,
         cfg.TOOLS_DIR / "opengacha-rs" / lib_name,
     ])
@@ -140,6 +142,20 @@ def _bind_ffi_signatures(lib) -> None:
     lib.og_sanitize_text.restype = c_i32
     lib.og_parse_akpk_file.argtypes = [c_u8_p, c_sz, c_u8_pp, c_sz_p]
     lib.og_parse_akpk_file.restype = c_i32
+
+    # Phase 21 optional symbols (backward-compatible with older FFI libraries)
+    for _sym, _args, _res in (
+        ("og_endfield_open", [c_u8_p, c_sz], c_vp),
+        ("og_endfield_close", [c_vp], None),
+        ("og_endfield_extract_portrait", [c_vp, c_u8_p, c_sz, c_u8_p, c_sz, c_u8_p, c_sz], c_i32),
+        ("og_hsr_classify_path", [c_u8_p, c_sz, c_u8_pp, c_sz_p], c_i32),
+        ("og_parse_bnk_file", [c_u8_p, c_sz, c_u8_pp, c_sz_p], c_i32),
+        ("og_decode_wem_bytes", [c_u8_p, c_sz, c_u8_pp, c_sz_p], c_i32),
+    ):
+        fn = getattr(lib, _sym, None)
+        if fn is not None:
+            fn.argtypes = _args
+            fn.restype = _res
 
 
 def _load_ffi():
@@ -239,6 +255,7 @@ def find_rust_bin() -> Path | None:
     # so Windows app upgrades and local release builds are never shadowed by stale copies.
     og_primary = _pick_newest_existing([
         cfg.APP_DIR / "bin" / og_exe,
+        cfg.APP_DIR / "target" / "x86_64-pc-windows-msvc" / "release" / og_exe,
         cfg.APP_DIR / "target" / "release" / og_exe,
         cfg.TOOLS_DIR / "opengacha-rs" / og_exe,
     ])
@@ -562,12 +579,33 @@ def decode_wem_to_wav_fast(
     *,
     delete_wem: bool = False,
 ) -> bool:
-    """Decode a single `.wem` file to `.wav` natively via `openzenless-rs wem-decode`."""
+    """Decode a single `.wem` file to `.wav` natively (in-process FFI first, CLI fallback)."""
     src = Path(wem_path)
     dst = Path(wav_path)
-    if not src.is_file() or find_rust_bin() is None:
+    if not src.is_file():
         return False
     dst.parent.mkdir(parents=True, exist_ok=True)
+    lib = _load_ffi()
+    fn = getattr(lib, "og_decode_wem_bytes", None) if lib is not None else None
+    if fn is not None:
+        try:
+            raw = src.read_bytes()
+            op = ctypes.c_void_p()
+            ol = ctypes.c_size_t(0)
+            if fn(raw, len(raw), ctypes.byref(op), ctypes.byref(ol)) == 0:
+                wav_bytes = _read_and_free_buf(lib, op, ol)
+                if len(wav_bytes) > 44:
+                    dst.write_bytes(wav_bytes)
+                    if delete_wem:
+                        try:
+                            src.unlink()
+                        except OSError:
+                            pass
+                    return True
+        except Exception:
+            pass
+    if find_rust_bin() is None:
+        return False
     args = ["wem-decode", str(src), "--out", str(dst)]
     if delete_wem:
         args.append("--delete-wem")
@@ -1843,12 +1881,26 @@ def parse_akpk_fast(pck_path: Path, *, timeout: int = 60) -> dict | None:
 
 
 def parse_bnk_fast(bnk_path: Path, *, timeout: int = 60) -> dict | None:
-    """Parse Wwise `.bnk` BKHD/DIDX/DATA tables natively in Rust."""
+    """Parse Wwise `.bnk` BKHD/DIDX/DATA tables natively in Rust (in-process FFI first, CLI fallback)."""
+    p = Path(bnk_path)
+    if not p.is_file():
+        return None
+    lib = _load_ffi()
+    fn = getattr(lib, "og_parse_bnk_file", None) if lib is not None else None
+    if fn is not None:
+        try:
+            pb = str(p).encode("utf-8")
+            op = ctypes.c_void_p()
+            ol = ctypes.c_size_t(0)
+            if fn(pb, len(pb), ctypes.byref(op), ctypes.byref(ol)) == 0:
+                return json.loads(_read_and_free_buf(lib, op, ol).decode("utf-8", errors="replace"))
+        except Exception:
+            pass
     bin_p = find_rust_bin()
-    if bin_p is None or not Path(bnk_path).is_file():
+    if bin_p is None:
         return None
     try:
-        proc = _run_rust(["bnk-info", str(bnk_path), "--json"], timeout=timeout)
+        proc = _run_rust(["bnk-info", str(p), "--json"], timeout=timeout)
         if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
             return None
         return json.loads(proc.stdout)
@@ -2818,3 +2870,94 @@ def sanitize_text_ffi(text: str, home_dir: str, username: str) -> str | None:
         return _read_and_free_buf(lib, op, ol).decode("utf-8", errors="replace")
     except Exception:
         return None
+
+
+def hsr_classify_path_fast(path: str) -> tuple[str, str, str, dict | None] | None:
+    """Classify an HSR asset path in-process via `og_hsr_classify_path` (Phase 21)."""
+    lib = _load_ffi()
+    fn = getattr(lib, "og_hsr_classify_path", None) if lib is not None else None
+    if fn is None:
+        return None
+    try:
+        pb = str(path or "").encode("utf-8", errors="replace")
+        op = ctypes.c_void_p()
+        ol = ctypes.c_size_t(0)
+        if fn(pb, len(pb), ctypes.byref(op), ctypes.byref(ol)) != 0:
+            return None
+        doc = json.loads(_read_and_free_buf(lib, op, ol).decode("utf-8", errors="replace"))
+        return (
+            str(doc["category"]),
+            str(doc["group_key"]),
+            str(doc["display_name"]),
+            doc.get("stage_meta") if isinstance(doc.get("stage_meta"), dict) else None,
+        )
+    except Exception:
+        return None
+
+
+class EndfieldFfiSession:
+    """Persistent, thread-safe in-process Endfield VFS handle backed by `og-ffi` (Phase 21)."""
+
+    def __init__(self, game_root: str | Path):
+        self.game_root = Path(game_root)
+        self._lock = threading.Lock()
+        self._lib = None
+        self._handle = None
+        lib = _load_ffi()
+        open_fn = getattr(lib, "og_endfield_open", None) if lib is not None else None
+        close_fn = getattr(lib, "og_endfield_close", None) if lib is not None else None
+        ext_fn = getattr(lib, "og_endfield_extract_portrait", None) if lib is not None else None
+        if lib is not None and open_fn is not None and close_fn is not None and ext_fn is not None:
+            rb = str(self.game_root).encode("utf-8")
+            handle = open_fn(rb, len(rb))
+            if handle:
+                self._lib = lib
+                self._handle = handle
+
+    @property
+    def is_open(self) -> bool:
+        return self._handle is not None and self._lib is not None
+
+    def extract_portrait(self, bundle_name: str, portrait_name: str, out_path: str | Path) -> bool | None:
+        """Extract portrait PNG in-process. Returns True (written), False (not found), or None (FFI unavailable/error)."""
+        with self._lock:
+            if not self.is_open:
+                return None
+            bb = str(bundle_name or "").encode("utf-8")
+            nb = str(portrait_name or "").encode("utf-8")
+            ob = str(Path(out_path)).encode("utf-8")
+            try:
+                rc = int(
+                    self._lib.og_endfield_extract_portrait(
+                        self._handle,
+                        bb,
+                        len(bb),
+                        nb if nb else None,
+                        len(nb),
+                        ob,
+                        len(ob),
+                    )
+                )
+            except Exception:
+                return None
+            if rc == 1:
+                return True
+            if rc == 0:
+                return False
+            return None
+
+    def close(self) -> None:
+        with self._lock:
+            if self._handle is not None and self._lib is not None:
+                try:
+                    self._lib.og_endfield_close(self._handle)
+                except Exception:
+                    pass
+                self._handle = None
+                self._lib = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

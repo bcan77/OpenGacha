@@ -3936,6 +3936,8 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             QShortcut(QKeySequence("Ctrl+K"), self, activated=self.show_quick_jump)
             QShortcut(QKeySequence("Ctrl+E"), self, activated=self.open_batch_export_dialog)
             QShortcut(QKeySequence("Ctrl+Shift+Q"), self, activated=self._toggle_queue_drawer)
+            QShortcut(QKeySequence("Ctrl+Shift+O"), self, activated=self._shortcut_open_export_folder)
+            QShortcut(QKeySequence("Ctrl+Shift+R"), self, activated=self._shortcut_reload_catalog)
             QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._shortcut_queue_selected)
             QShortcut(QKeySequence("Ctrl+Enter"), self, activated=self._shortcut_queue_selected)
             QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self._handle_escape_shortcut)
@@ -4261,6 +4263,35 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
             d = self._get_default_export_dir()
             d.mkdir(parents=True, exist_ok=True)
             self._open_path_in_os(d)
+
+        def _shortcut_open_export_folder(self):
+            target = None
+            row = getattr(self, "_selected_basic_item", None)
+            if isinstance(row, dict) and self._backend is not None:
+                try:
+                    glb_p, dir_p = self._backend.find_exported_target(row, [self._get_default_export_dir()])
+                    target = dir_p or (glb_p.parent if glb_p is not None else None)
+                except Exception:
+                    target = None
+            if target is None:
+                target = self._get_default_export_dir()
+            target.mkdir(parents=True, exist_ok=True)
+            self._open_path_in_os(target)
+            self.show_toast(f"Opened {target}", kind="info", timeout_ms=2500)
+
+        def _shortcut_reload_catalog(self):
+            if self._backend is not None:
+                try:
+                    self._backend.reload_catalog()
+                except Exception:
+                    pass
+            self._refresh_current_view()
+            if hasattr(self, "_populate_basic_sidebar"):
+                try:
+                    self._populate_basic_sidebar()
+                except Exception:
+                    pass
+            self.show_toast("Catalog & view reloaded", kind="success", timeout_ms=2500)
 
         @staticmethod
         def _open_path_in_os(path: Path):
@@ -8347,6 +8378,8 @@ def launch_gui(root_path: Path, *, skip_launcher: bool = False):
                 "<td><code>Ctrl+F</code></td><td>Focus search in active tab</td></tr>"
                 "<tr><td><code>Ctrl+E</code></td><td>Open Batch Export wizard</td>"
                 "<td><code>F5</code></td><td>Refresh current view &amp; status bar</td></tr>"
+                "<tr><td><code>Ctrl+Shift+O</code></td><td>Open active/selected export folder</td>"
+                "<td><code>Ctrl+Shift+R</code></td><td>Reload studio catalog &amp; view</td></tr>"
                 "<tr><td><code>Backspace</code> / <code>Enter</code></td><td>Up / Open in Advanced Mode</td>"
                 "<td><code>F</code> / <code>R</code></td><td>Fly Cam / Reset Camera in 3D Viewer</td></tr>"
                 "</table></td></tr></table>"

@@ -1,53 +1,49 @@
-# Windows Code Signing & SmartScreen Trust Guide
+# Windows Code Signing, SmartScreen & Malware False-Positive Guide
 
-OpenGacha's Windows launcher (`OpenGacha-<version>-x86_64.exe`) is now packaged with an **Authenticode-safe `RT_RCDATA` PE resource payload** (no raw trailing overlay), clean `VERSIONINFO` metadata, and zero `-ExecutionPolicy Bypass` flags, so signatures remain 100% valid after signing and trigger far fewer heuristic flags.
+OpenGacha's Windows release pipeline is engineered to minimize both **Windows SmartScreen** friction and **Windows Defender ML (`Wacatac` `!ml`)** false positives:
 
-> **Important:** A self-signed certificate does **not** remove Windows SmartScreen warnings on other users' machines. To remove SmartScreen warnings for everyone, the binary must be signed by a trusted Certificate Authority (CA).
-
----
-
-## Option 1: SignPath Foundation (Recommended — \$0/yr for Open Source)
-
-OpenGacha is licensed under **Apache-2.0**, which qualifies for free OV code signing via the [SignPath Foundation](https://signpath.org/).
-
-1. Apply at https://signpath.org/ using the `bcan77/OpenGacha` repository (Apache-2.0, public GitHub Releases built exclusively by GitHub Actions).
-2. In SignPath, create project slug `opengacha` and signing policy `release-signing` (connected to `.github/workflows/release.yml`).
-3. Add the following to GitHub **Settings → Secrets and variables → Actions**:
-   - **Secret:** `SIGNPATH_API_TOKEN`
-   - **Variable:** `SIGNPATH_ORGANIZATION_ID`
-   - *(Optional Variables)*: `SIGNPATH_PROJECT_SLUG` (default `opengacha`), `SIGNPATH_POLICY_SLUG` (default `release-signing`)
-4. Tag a release (`git tag v2.0.1 && git push origin v2.0.1`). The `sign-windows` job automatically submits the artifact, waits for approval, verifies the signature, and publishes the signed `.exe` + `SHA256SUMS.txt`.
-
-*(Note: Windows displays the publisher as **SignPath Foundation**, which already builds trusted SmartScreen reputation.)*
+- **Native MSVC + Static CRT (`+crt-static`)**: `build-windows-rust` compiles `opengacha-rs.exe` and `opengacha_ffi.dll` natively on `windows-latest` with `.cargo/config.toml` (`+crt-static`) and `og-acl/build.rs` `.static_crt(true)`. Both binaries embed **zero** `VCRUNTIME140.dll`, `MSVCP140.dll`, or MinGW runtime DLL imports (enforced in CI and `packaging/build_windows_exe.sh`).
+- **PE `VERSIONINFO` Metadata**: `crates/og-cli/build.rs` and `crates/og-ffi/build.rs` embed `ProductName`, `FileDescription`, `CompanyName`, `LegalCopyright`, `OriginalFilename`, and `FileVersion` via `winres`.
+- **Authenticode-safe `RT_RCDATA` Payload**: `OpenGacha-<version>-x86_64.exe` stores its payload as a standard PE resource with zero raw trailing overlay and zero `-ExecutionPolicy Bypass` flags.
+- **Automated VirusTotal Scanning**: `.github/workflows/release.yml` submits every release binary using `VIRUSTOTAL_API_KEY` and appends direct SHA-256 report links to the GitHub Release notes.
 
 ---
 
-## Option 2: Azure Trusted Signing (~\$9.99/mo, Your Own Publisher Name)
+## SmartScreen Reality Check (2025–2026)
 
-If you want your own legal/developer name displayed on the SmartScreen prompt and near-instant Microsoft reputation trust:
-
-1. Create an Azure Trusted Signing account and Certificate Profile with identity validation.
-2. Configure federated OIDC credentials between GitHub Actions and Microsoft Entra ID.
-3. Add these GitHub **Secrets & Variables**:
-   - **Secrets:** `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`
-   - **Variables:** `AZURE_TRUSTED_SIGNING_ENDPOINT`, `AZURE_CERT_PROFILE_NAME`
-4. `.github/workflows/release.yml` automatically detects those variables and signs via `azure/trusted-signing-action`.
+1. **EV certificates no longer grant instant SmartScreen bypass.** Microsoft evaluates both **publisher identity** and **per-hash download velocity**; even signed new releases experience a short warm-up window.
+2. **Self-signed certs never clear SmartScreen** for other users' machines.
+3. **Custom EXE stubs & portable ZIPs:** If an outer `.exe` is signed but unpacks an *unsigned* inner `.exe`/`.dll`, SmartScreen and Defender still inspect the inner binaries. Always sign every layer.
+4. **Unsigned releases reset reputation per SHA-256:** Every version gets a new hash until trusted by a CA or distributed through a Store channel.
 
 ---
 
-## Option 3: Traditional OV/EV Certificate (`.pfx` — e.g. Certum Open Source)
+## Distribution & Signing Options
 
-1. Store your base64-encoded `.pfx` as GitHub secret `WINDOWS_CERT_PFX_B64` (and optional `WINDOWS_CERT_PASSWORD`).
-2. For local cross-compiled signing on Linux/macOS (requires `osslsigncode`):
-   ```bash
-   WINDOWS_SIGN_PFX=/path/to/cert.pfx WINDOWS_SIGN_PASS="secret" \
-     bash packaging/build_windows_exe.sh 2.0.0
-   ```
-   This automatically signs both `opengacha-rs.exe` (before embedding into `payload.zip`) and the final `dist/OpenGacha-2.0.0-x86_64.exe` using SHA-256 + RFC 3161 timestamping.
+### Option 1: Microsoft Store via MSIX (\$0 Individual Account — Best Free No-SmartScreen Path)
+- Microsoft waived the old \$19 individual registration fee at **https://storedeveloper.microsoft.com** (quick government ID + selfie check).
+- Packaging the app as **MSIX** and publishing on the Microsoft Store means **Microsoft re-signs the package for free** upon certification — users install with **zero SmartScreen warnings** and automatic updates.
+
+### Option 2: Package Managers — Scoop / WinGet (\$0, No Browser Mark-of-the-Web)
+- Distributing via **Scoop** (`bucket/opengacha.json`) or **WinGet** (`winget install`) lets users install cleanly from the terminal without triggering browser download `Zone.Identifier` SmartScreen prompts.
+
+### Option 3: SignPath Foundation (\$0/yr for Eligible OSS)
+- Already wired in `.github/workflows/release.yml` via `SIGNPATH_API_TOKEN` (secret) and `SIGNPATH_ORGANIZATION_ID` (variable).
+- *Note:* SignPath enforces manual maturity/adoption and policy review criteria; projects rejected today can re-apply once download volume grows.
+
+### Option 4: Azure Trusted Signing / Artifact Signing (~\$9.99/mo)
+- Microsoft-native cloud HSM with streamlined reputation ramp. Already wired in `.github/workflows/release.yml` (`AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_TRUSTED_SIGNING_ENDPOINT`, `AZURE_CERT_PROFILE_NAME`).
+- *Note:* Public-trust individual identity validation is region-limited (primarily US, CA, EU, UK).
+
+### Option 5: Certum Open Source + SimplySign (~\$50–\$100/yr, Global)
+- Cheapest globally available publicly trusted CA certificate for open-source developers.
+- Uses **SimplySign** cloud HSM (`http://time.certum.pl` RFC 3161 timestamping) instead of requiring a physical USB token; best suited to local release signing or a self-hosted runner because SimplySign sessions require mobile 2FA activation.
 
 ---
 
-## Bonus: Reduce Defender False Positives After Every Release
+## Clearing Defender `!ml` False Positives (Free, Per Release)
 
-If Windows Defender flags a freshly signed release before reputation warms up, submit it as a developer false positive at:
-https://www.microsoft.com/en-us/wdsi/filesubmission
+If Windows Defender flags a freshly built binary (for example `Trojan:Win32/Wacatac.C!ml`), submit it at:
+- **https://www.microsoft.com/en-us/wdsi/filesubmission** (*Software developer* → *Incorrectly detected as malware*).
+- *Note:* WDSI requires interactive Microsoft account login and has no public API for unattended CI automation.
+- Keep `SHA256SUMS.txt` and VirusTotal report links published on every GitHub Release.

@@ -7,5 +7,6 @@ pub mod catalog;
 pub mod cdn;
 pub mod crypto;
 pub mod manifest;
+pub mod portrait;
 pub mod sparkbuffer;
 pub mod vfs;

@@ -363,6 +363,9 @@ def _classify_stage_path(n: str, parts: list[str]) -> tuple[str, str, str, dict 
 
 def classify_hsr_path_detailed(path: str) -> tuple[str, str, str, dict | None]:
     """Return `(category, group_key, display_name, stage_meta)` for an HSR asset path."""
+    fast = rust_bridge.hsr_classify_path_fast(path)
+    if fast is not None:
+        return fast
     n = (path or "").strip().lower().replace("\\", "/")
     if not n:
         return "Other", "misc", "Misc", None

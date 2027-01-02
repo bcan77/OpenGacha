@@ -137,13 +137,15 @@ def build_launcher_window_class():
             title.setStyleSheet(
                 "font-size:13px; font-weight:800; color:#f2f2ee; letter-spacing:0.6px;"
             )
-            sub = QLabel(f"{game.short_code}  //  {game.engine_tag}")
+            sub_raw = f"{game.short_code}  //  {game.engine_tag}"
+            sub = QLabel(sub_raw)
             sub.setMinimumWidth(0)
             sub.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             sub.setToolTip(f"{game.short_code} // {game.engine_tag}")
             sub.setStyleSheet(
                 "font-size:9px; color:#8f8f99; font-family:'JetBrains Mono','Consolas',monospace;"
             )
+            sub.setText(sub.fontMetrics().elidedText(sub_raw, Qt.ElideRight, 210))
             text_col.addWidget(title)
             text_col.addWidget(sub)
 
@@ -634,8 +636,27 @@ def build_launcher_window_class():
             self.hero_title.setToolTip(game.name)
             self.hero_sub.setText(game.subtitle)
             self.hero_sub.setToolTip(game.subtitle)
+            display_dir = game_install_dir(game.id)
+            if game.id == "endfield":
+                try:
+                    from openendfield.settings import load_endfield_settings
+                    ef_root = str(load_endfield_settings().get("game_root") or "").strip()
+                    if ef_root:
+                        display_dir = Path(ef_root)
+                except Exception:
+                    pass
+            elif game.id == "hsr":
+                try:
+                    from openhkrpg.settings import load_hsr_settings
+                    hsr_root = str(load_hsr_settings().get("game_root") or "").strip()
+                    if hsr_root:
+                        display_dir = Path(hsr_root)
+                except Exception:
+                    pass
+            elif game.id == "zzz" and cfg.GAME_ROOT and Path(cfg.GAME_ROOT).is_dir():
+                display_dir = Path(cfg.GAME_ROOT)
             meta_txt = (
-                f"BRANCH // {game.branch}   |   ENGINE // {game.engine_tag}   |   DIR // {game_install_dir(game.id)}"
+                f"BRANCH // {game.branch}   |   ENGINE // {game.engine_tag}   |   DIR // {display_dir}"
             )
             self.hero_meta.setText(meta_txt)
             self.hero_meta.setToolTip(meta_txt)

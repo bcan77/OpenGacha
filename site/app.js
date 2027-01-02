@@ -543,20 +543,20 @@
     }
   };
 
-  // Seed default hero button label for v2.6.2 immediately
+  // Seed default hero button label for v2.7.0 immediately
   applyReleaseLinks(
-    "v2.6.2",
+    "v2.7.0",
     {
-      name: "OpenGacha-2.6.2-x86_64.exe",
-      browser_download_url: "https://github.com/bcan77/OpenGacha/releases/download/v2.6.2/OpenGacha-2.6.2-x86_64.exe",
+      name: "OpenGacha-2.7.0-x86_64.exe",
+      browser_download_url: "https://github.com/bcan77/OpenGacha/releases/download/v2.7.0/OpenGacha-2.7.0-x86_64.exe",
     },
     {
-      name: "OpenGacha-2.6.2-x86_64.AppImage",
-      browser_download_url: "https://github.com/bcan77/OpenGacha/releases/download/v2.6.2/OpenGacha-2.6.2-x86_64.AppImage",
+      name: "OpenGacha-2.7.0-x86_64.AppImage",
+      browser_download_url: "https://github.com/bcan77/OpenGacha/releases/download/v2.7.0/OpenGacha-2.7.0-x86_64.AppImage",
     },
     {
       name: "SHA256SUMS.txt",
-      browser_download_url: "https://github.com/bcan77/OpenGacha/releases/download/v2.6.2/SHA256SUMS.txt",
+      browser_download_url: "https://github.com/bcan77/OpenGacha/releases/download/v2.7.0/SHA256SUMS.txt",
     }
   );
 

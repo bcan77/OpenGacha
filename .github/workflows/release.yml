@@ -66,6 +66,58 @@ jobs:
       - name: Build opengacha-rs.exe & opengacha_ffi.dll (MSVC)
         run: cargo build --release --target x86_64-pc-windows-msvc -p og-cli -p og-ffi
 
+      - name: Verify zero CRT/MinGW runtime DLL imports (MSVC static CRT)
+        shell: python
+        run: |
+          import pathlib, struct, sys
+
+          def read_pe_imports(path: pathlib.Path) -> list[str]:
+              data = path.read_bytes()
+              pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+              assert data[pe_off:pe_off+4] == b"PE\x00\x00", f"Not a PE file: {path}"
+              num_sec = struct.unpack_from("<H", data, pe_off + 6)[0]
+              opt_sz = struct.unpack_from("<H", data, pe_off + 20)[0]
+              opt_off = pe_off + 24
+              magic = struct.unpack_from("<H", data, opt_off)[0]
+              assert magic == 0x20B, f"Expected PE32+ (0x20B), got {magic:#x} for {path}"
+              imp_rva, imp_sz = struct.unpack_from("<II", data, opt_off + 112 + 8)
+              if imp_rva == 0 or imp_sz == 0:
+                  return []
+              sec_off = opt_off + opt_sz
+              sections = []
+              for i in range(num_sec):
+                  o = sec_off + i * 40
+                  vsz, va, rsz, raw = struct.unpack_from("<IIII", data, o + 8)
+                  sections.append((va, max(vsz, rsz), raw))
+              def rva_to_off(rva: int) -> int:
+                  for va, sz, raw in sections:
+                      if va <= rva < va + sz:
+                          return raw + (rva - va)
+                  raise ValueError(f"Unmapped RVA {rva:#x} in {path}")
+              dlls = []
+              pos = rva_to_off(imp_rva)
+              while True:
+                  orig_ft, ts, fwd, name_rva, ft = struct.unpack_from("<IIIII", data, pos)
+                  if orig_ft == 0 and name_rva == 0 and ft == 0:
+                      break
+                  no = rva_to_off(name_rva)
+                  end = data.index(b"\x00", no)
+                  dlls.append(data[no:end].decode("ascii", "replace"))
+                  pos += 20
+              return dlls
+
+          forbidden = ("vcruntime140", "msvcp140", "libstdc++", "libgcc", "libwinpthread")
+          for rel in (
+              "target/x86_64-pc-windows-msvc/release/opengacha-rs.exe",
+              "target/x86_64-pc-windows-msvc/release/opengacha_ffi.dll",
+          ):
+              p = pathlib.Path(rel)
+              imports = read_pe_imports(p)
+              print(f"{p.name}: imports = {imports}")
+              bad = [d for d in imports if any(tok in d.lower() for tok in forbidden)]
+              if bad:
+                  sys.exit(f"ERROR: {p.name} has forbidden runtime DLL imports: {bad}")
+
       - name: Upload MSVC Rust binaries
         uses: actions/upload-artifact@v4
         with:

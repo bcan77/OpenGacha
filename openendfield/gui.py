@@ -2,23 +2,27 @@
 from __future__ import annotations
 
 import html
-import json
-import os
 import re
 import subprocess
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
 from opengacha.studio_template import StudioGameBackend, build_studio_window, open_studio_window
 from openzenless import config as cfg, rust_bridge
+from . import settings as _ef_settings
 
-ENDFIELD_CACHE_DIR = cfg.CACHE_DIR / "endfield"
-ENDFIELD_SETTINGS_PATH = ENDFIELD_CACHE_DIR / "endfield_settings.json"
-ENDFIELD_CATALOG_PATH = ENDFIELD_CACHE_DIR / "endfield_catalog.json"
-ENDFIELD_ICON_CACHE_DIR = ENDFIELD_CACHE_DIR / "icons"
-ENDFIELD_FAVS_PATH = ENDFIELD_CACHE_DIR / "endfield_favorites.json"
+ENDFIELD_CACHE_DIR = _ef_settings.ENDFIELD_CACHE_DIR
+ENDFIELD_SETTINGS_PATH = _ef_settings.ENDFIELD_SETTINGS_PATH
+ENDFIELD_CATALOG_PATH = _ef_settings.ENDFIELD_CATALOG_PATH
+ENDFIELD_ICON_CACHE_DIR = _ef_settings.ENDFIELD_ICON_CACHE_DIR
+ENDFIELD_FAVS_PATH = _ef_settings.ENDFIELD_FAVS_PATH
+auto_detect_endfield_game_root = _ef_settings.auto_detect_endfield_game_root
+scan_existing_endfield_installs = _ef_settings.scan_existing_endfield_installs
+resolve_endfield_files_root = _ef_settings.resolve_endfield_files_root
+_default_settings = _ef_settings._default_settings
 
 _3D_CATS = {"characters", "monsters", "npcs", "weapons", "factory", "interactives", "props", "maps"}
 
@@ -178,88 +182,31 @@ def _fmt_bytes(n: int) -> str:
     return f"{val:.1f} GB"
 
 
-def _atomic_write_json(path: Path, data: dict | list) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
-
-
-def _default_settings() -> dict:
-    return {
-        "source_mode": "local",
-        "game_root": "",
-        "export_dir": str(Path.home() / "OpenGacha_Output" / "Endfield"),
-        "cdn_platform": "android",
-        "cdn_region": "os",
-        "cdn_profile": "core",
-    }
-
-
 def load_endfield_settings() -> dict:
-    base = _default_settings()
-    try:
-        if ENDFIELD_SETTINGS_PATH.is_file():
-            doc = json.loads(ENDFIELD_SETTINGS_PATH.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(doc, dict):
-                base.update(doc)
-    except Exception:
-        pass
-    if not base.get("game_root"):
-        for cand in (
-            Path("/mnt/extra/Endfield_Android_1.7.2"),
-            Path.home() / "Games" / "Endfield",
-            Path.home() / "Endfield",
-        ):
-            if (cand / "VFS").is_dir():
-                base["game_root"] = str(cand)
-                break
-    return base
+    return _ef_settings.load_endfield_settings(ENDFIELD_SETTINGS_PATH)
 
 
 def save_endfield_settings(settings: dict) -> None:
-    _atomic_write_json(ENDFIELD_SETTINGS_PATH, dict(settings))
+    _ef_settings.save_endfield_settings(settings, ENDFIELD_SETTINGS_PATH)
 
 
 def _load_favorites() -> set[str]:
-    try:
-        if ENDFIELD_FAVS_PATH.is_file():
-            doc = json.loads(ENDFIELD_FAVS_PATH.read_text(encoding="utf-8"))
-            if isinstance(doc, list):
-                return {str(x) for x in doc}
-    except Exception:
-        pass
-    return set()
+    return _ef_settings.load_endfield_favorites(ENDFIELD_FAVS_PATH)
 
 
 def _save_favorites(favs: set[str]) -> None:
-    _atomic_write_json(ENDFIELD_FAVS_PATH, sorted(favs))
+    _ef_settings.save_endfield_favorites(favs, ENDFIELD_FAVS_PATH)
 
 
 def load_endfield_catalog() -> dict | None:
-    try:
-        if ENDFIELD_CATALOG_PATH.is_file():
-            doc = json.loads(ENDFIELD_CATALOG_PATH.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(doc, dict) and isinstance(doc.get("entries"), list):
-                return doc
-    except Exception:
-        pass
-    return None
+    return _ef_settings.load_endfield_catalog(ENDFIELD_CATALOG_PATH)
 
 
-def resolve_endfield_files_root(game_root: Path) -> Path:
-    for cand in (
-        game_root / "Endfield_Data" / "StreamingAssets",
-        game_root / "com.gryphline.endfieldg" / "files",
-        game_root / "com.hypergryph.endfield" / "files",
-        game_root,
-    ):
-        if (cand / "VFS").is_dir():
-            return cand
-    return game_root
-
-
-def _run_rs(args: list[str], log_cb: Callable[[str], None] | None = None) -> tuple[int, str]:
+def _run_rs(
+    args: list[str],
+    log_cb: Callable[[str], None] | None = None,
+    cancel_ev: threading.Event | None = None,
+) -> tuple[int, str]:
     rs_bin = rust_bridge.find_rust_bin()
     if rs_bin is None:
         msg = "opengacha-rs binary not found. Install the OpenGacha Native Engine in the launcher."
@@ -275,17 +222,42 @@ def _run_rs(args: list[str], log_cb: Callable[[str], None] | None = None) -> tup
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
         errors="replace",
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if cfg.is_windows() else 0,
+        **cfg.subprocess_no_window_kwargs(),
     )
     assert proc.stdout is not None
-    for line in proc.stdout:
-        ln = line.rstrip()
-        if ln:
-            out_lines.append(ln)
-            if log_cb:
-                log_cb(ln)
+    cancelled = False
+
+    def _reader() -> None:
+        for line in proc.stdout:
+            ln = line.rstrip()
+            if ln:
+                out_lines.append(ln)
+                if log_cb:
+                    log_cb(ln)
+
+    rt = threading.Thread(target=_reader, daemon=True)
+    rt.start()
+    while proc.poll() is None:
+        if cancel_ev is not None and cancel_ev.is_set():
+            cancelled = True
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            break
+        time.sleep(0.05)
+    rt.join(timeout=2.0)
     rc = proc.wait()
+    if cancelled:
+        if log_cb:
+            log_cb("[CANCELLED] opengacha-rs terminated by user.")
+        return 130, "\n".join(out_lines)
     return rc, "\n".join(out_lines)
 
 
@@ -362,11 +334,12 @@ class EndfieldPortraitCatalog:
 
 
 class EndfieldPortraitStore:
-    """Lazy icon extractor duck-typing ZZZ/HSR `PortraitStore`, powered solely by `opengacha-rs`."""
+    """Lazy icon extractor backed by in-process `EndfieldFfiSession` (CLI fallback)."""
 
     def __init__(self, catalog_provider: Callable[[], dict | None]):
         self._catalog_provider = catalog_provider
         self._game_root: Path | None = None
+        self._ffi_session: rust_bridge.EndfieldFfiSession | None = None
         self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ef-icon")
         self._lock = threading.Lock()
         self._inflight: set[str] = set()
@@ -374,7 +347,28 @@ class EndfieldPortraitStore:
         self.cache_dir = ENDFIELD_ICON_CACHE_DIR
 
     def set_game_root(self, game_root: Path | None) -> None:
-        self._game_root = Path(game_root) if game_root else None
+        new_root = Path(game_root) if game_root else None
+        with self._lock:
+            if new_root == self._game_root:
+                return
+            old = self._ffi_session
+            self._ffi_session = None
+            self._game_root = new_root
+            self._failed.clear()
+        if old is not None:
+            old.close()
+
+    def _get_ffi_session(self, groot: Path) -> rust_bridge.EndfieldFfiSession | None:
+        with self._lock:
+            if self._game_root != groot:
+                return None
+            if self._ffi_session is None:
+                sess = rust_bridge.EndfieldFfiSession(groot)
+                if sess.is_open:
+                    self._ffi_session = sess
+                else:
+                    return None
+            return self._ffi_session
 
     def _build_cat(self) -> EndfieldPortraitCatalog:
         doc = self._catalog_provider()
@@ -427,6 +421,17 @@ class EndfieldPortraitStore:
             dst = self.cache_dir / f"{eid}.png"
             try:
                 dst.parent.mkdir(parents=True, exist_ok=True)
+                ffi_sess = self._get_ffi_session(groot)
+                if ffi_sess is not None:
+                    res = ffi_sess.extract_portrait(bname, icon_name, dst)
+                    if res is True and dst.is_file() and dst.stat().st_size > 0:
+                        if on_ready is not None:
+                            on_ready(url, str(dst))
+                        return
+                    if res is False:
+                        with self._lock:
+                            self._failed.add(eid)
+                        return
                 cmd = [
                     "endfield-export",
                     "--root", str(groot),
@@ -472,8 +477,20 @@ def _open_endfield_settings_dialog(cur: dict, parent=None) -> dict | None:
             root_edit.setText(d)
 
     btn_browse.clicked.connect(_pick_root)
+    btn_detect = QPushButton("Auto-Detect")
+
+    def _auto_detect() -> None:
+        hit = auto_detect_endfield_game_root()
+        if hit is not None:
+            root_edit.setText(str(hit))
+            log_view.append(f"Detected Endfield install: {hit}")
+        else:
+            log_view.append("No local Endfield install found automatically.")
+
+    btn_detect.clicked.connect(_auto_detect)
     row_root = QHBoxLayout()
     row_root.addWidget(root_edit, 1)
+    row_root.addWidget(btn_detect)
     row_root.addWidget(btn_browse)
     form.addRow("Game Root:", row_root)
 
@@ -544,21 +561,87 @@ def _open_endfield_settings_dialog(cur: dict, parent=None) -> dict | None:
 
 
 def _open_endfield_catalog_dialog(game_root: Path | None, parent=None) -> bool:
-    from PySide6.QtWidgets import QMessageBox
+    from PySide6.QtCore import QThread, Signal
+    from PySide6.QtWidgets import (
+        QDialog, QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton, QTextEdit, QVBoxLayout,
+    )
 
     if game_root is None or not game_root.is_dir():
         QMessageBox.warning(parent, "Endfield Catalog", "Select a valid Endfield directory first.")
         return False
-    rc, out = _run_rs([
-        "endfield-catalog",
-        "--root", str(game_root),
-        "--out", str(ENDFIELD_CATALOG_PATH),
-        "--json",
-    ])
-    if rc != 0:
-        QMessageBox.warning(parent, "Endfield Catalog Error", out[-600:] or f"opengacha-rs exited {rc}")
-        return False
-    return True
+
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("Building Arknights: Endfield Catalog")
+    dlg.resize(580, 320)
+    lay = QVBoxLayout(dlg)
+    status_lbl = QLabel(f"Scanning {game_root} with opengacha-rs...")
+    lay.addWidget(status_lbl)
+
+    pbar = QProgressBar()
+    pbar.setRange(0, 0)
+    lay.addWidget(pbar)
+
+    log_view = QTextEdit()
+    log_view.setReadOnly(True)
+    lay.addWidget(log_view, 1)
+
+    btn_cancel = QPushButton("Cancel")
+    btn_row = QHBoxLayout()
+    btn_row.addStretch(1)
+    btn_row.addWidget(btn_cancel)
+    lay.addLayout(btn_row)
+
+    cancel_ev = threading.Event()
+    result: dict = {"rc": 1, "out": ""}
+
+    class _CatalogWorker(QThread):
+        line = Signal(str)
+        done = Signal(int, str)
+
+        def run(self) -> None:
+            rc, out = _run_rs(
+                [
+                    "endfield-catalog",
+                    "--root", str(game_root),
+                    "--out", str(ENDFIELD_CATALOG_PATH),
+                ],
+                log_cb=self.line.emit,
+                cancel_ev=cancel_ev,
+            )
+            self.done.emit(rc, out)
+
+    worker = _CatalogWorker()
+
+    def _on_cancel() -> None:
+        cancel_ev.set()
+        btn_cancel.setEnabled(False)
+        status_lbl.setText("Cancelling catalog build...")
+
+    def _on_done(rc: int, out: str) -> None:
+        result["rc"] = rc
+        result["out"] = out
+        if rc == 0:
+            dlg.accept()
+        elif rc == 130:
+            dlg.reject()
+        else:
+            pbar.setRange(0, 100)
+            pbar.setValue(0)
+            status_lbl.setText(f"Catalog build failed (exit {rc}).")
+            btn_cancel.setText("Close")
+            btn_cancel.setEnabled(True)
+            btn_cancel.clicked.disconnect()
+            btn_cancel.clicked.connect(dlg.reject)
+
+    btn_cancel.clicked.connect(_on_cancel)
+    worker.line.connect(log_view.append)
+    worker.done.connect(_on_done)
+    worker.start()
+    dlg.exec()
+    if worker.isRunning():
+        cancel_ev.set()
+        worker.wait(3000)
+    return result["rc"] == 0
 
 
 def make_endfield_backend(initial_root: Path | None = None) -> StudioGameBackend:
@@ -1236,7 +1319,7 @@ def make_endfield_backend(initial_root: Path | None = None) -> StudioGameBackend
                 "--out", str(dest), "--scene-out", str(glb_out),
             ]
             if anims:
-                args.extend(["--anim-bundles", ",".join(anims[:1])])
+                args.extend(["--anim-bundles", ",".join(anims)])
             return (f"{title_prefix}: {name}", lambda cb, a=args: _run_rs(a, log_cb=cb)[0])
         args = ["endfield-export", "--root", str(groot), "--bundles", ",".join(bundles), "--textures", "--out", str(dest)]
         return (f"{title_prefix}: {name}", lambda cb, a=args: _run_rs(a, log_cb=cb)[0])

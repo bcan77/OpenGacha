@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::ptr;
 use std::slice;
 
 use og_core::anim_parse::parse_unity_anim_file;
@@ -777,4 +778,246 @@ pub unsafe extern "C" fn og_parse_akpk_file(
         }
     }))
     .unwrap_or(-99)
+}
+
+// ---------- Phase 21: Zero-Subprocess In-Process Endfield, HSR & Wwise FFI ----------
+
+#[no_mangle]
+pub unsafe extern "C" fn og_endfield_open(
+    root: *const u8,
+    root_len: usize,
+) -> *mut std::ffi::c_void {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(rstr) = str_from_raw(root, root_len) else {
+            return ptr::null_mut();
+        };
+        let sess = match og_core::games::endfield::portrait::EndfieldVfsSession::open(Path::new(rstr))
+        {
+            Ok(s) => s,
+            Err(_) => return ptr::null_mut(),
+        };
+        Box::into_raw(Box::new(sess)) as *mut std::ffi::c_void
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn og_endfield_close(handle: *mut std::ffi::c_void) {
+    if !handle.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(Box::from_raw(
+                handle as *mut og_core::games::endfield::portrait::EndfieldVfsSession,
+            ));
+        }));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn og_endfield_extract_portrait(
+    handle: *mut std::ffi::c_void,
+    bundle: *const u8,
+    bundle_len: usize,
+    name: *const u8,
+    name_len: usize,
+    out_path: *const u8,
+    out_path_len: usize,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let sess = &*(handle as *const og_core::games::endfield::portrait::EndfieldVfsSession);
+        let Some(bstr) = str_from_raw(bundle, bundle_len) else {
+            return -1;
+        };
+        let Some(ostr) = str_from_raw(out_path, out_path_len) else {
+            return -1;
+        };
+        let pname = if name.is_null() || name_len == 0 {
+            None
+        } else {
+            str_from_raw(name, name_len)
+        };
+        match sess.extract_portrait(bstr, pname, Path::new(ostr)) {
+            Ok(true) => 1,
+            Ok(false) => 0,
+            Err(_) => -2,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn og_hsr_classify_path(
+    path: *const u8,
+    path_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(pstr) = str_from_raw(path, path_len) else {
+            return -1;
+        };
+        let (cat, gkey, disp, meta) =
+            og_core::games::hsr::map::classify_hsr_path_detailed(pstr);
+        let stage_meta = meta.map(|m| {
+            json!({
+                "world_id": m.world_id,
+                "world_label": m.world_label,
+                "world_order": m.world_order,
+                "zone_id": m.zone_id,
+                "map_kind": m.map_kind,
+                "curated": m.curated,
+                "filter": m.filter,
+            })
+        });
+        let obj = json!({
+            "category": cat,
+            "group_key": gkey,
+            "display_name": disp,
+            "stage_meta": stage_meta,
+        });
+        match serde_json::to_vec(&obj) {
+            Ok(buf) => write_out_buf(buf, out_ptr, out_len),
+            Err(_) => -3,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn og_parse_bnk_file(
+    path: *const u8,
+    path_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(pstr) = str_from_raw(path, path_len) else {
+            return -1;
+        };
+        let raw = match std::fs::read(Path::new(pstr)) {
+            Ok(b) => b,
+            Err(_) => return -2,
+        };
+        let parsed = match og_core::containers::parse_bnk(&raw) {
+            Ok(v) => v,
+            Err(_) => return -3,
+        };
+        let entries: Vec<_> = parsed
+            .entries
+            .iter()
+            .map(|e| {
+                json!({
+                    "type": "Wwise BNK WEM",
+                    "name": e.name,
+                    "id": e.id.to_string(),
+                    "offset": e.offset,
+                    "size": e.size,
+                    "lang_id": 0,
+                })
+            })
+            .collect();
+        let obj = json!({
+            "version": parsed.version,
+            "bank_id": parsed.bank_id,
+            "chunks": parsed.chunks,
+            "entries": entries,
+        });
+        match serde_json::to_vec(&obj) {
+            Ok(buf) => write_out_buf(buf, out_ptr, out_len),
+            Err(_) => -4,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn og_decode_wem_bytes(
+    data: *const u8,
+    data_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(slice) = slice_from_raw(data, data_len) else {
+            return -1;
+        };
+        match og_core::audio_decode::decode_wem_to_wav(slice) {
+            Ok(wav) => write_out_buf(wav, out_ptr, out_len),
+            Err(_) => -2,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase21_hsr_classify_and_invalid_endfield_handle() {
+        let sample = b"assets/asbres/characters/avatar/firefly/avatar_00/foo.prefab";
+        let mut out_p: *mut u8 = ptr::null_mut();
+        let mut out_l: usize = 0;
+        let rc = unsafe { og_hsr_classify_path(sample.as_ptr(), sample.len(), &mut out_p, &mut out_l) };
+        assert_eq!(rc, 0);
+        let bytes = unsafe { std::slice::from_raw_parts(out_p, out_l).to_vec() };
+        unsafe { og_free_buf(out_p, out_l) };
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["category"], "Characters");
+        assert_eq!(val["display_name"], "Firefly");
+
+        let bad_root = b"/nonexistent_endfield_root_xyz";
+        let h = unsafe { og_endfield_open(bad_root.as_ptr(), bad_root.len()) };
+        assert!(h.is_null());
+        unsafe { og_endfield_close(h) };
+    }
+
+    #[test]
+    fn phase21_parse_bnk_and_decode_wem_errors_safely() {
+        let mut out_p: *mut u8 = ptr::null_mut();
+        let mut out_l: usize = 0;
+        let bad_path = b"/nonexistent_file_xyz.bnk";
+        assert_eq!(
+            unsafe { og_parse_bnk_file(bad_path.as_ptr(), bad_path.len(), &mut out_p, &mut out_l) },
+            -2
+        );
+        let bad_wem = b"NOT_A_WEM";
+        assert_eq!(
+            unsafe { og_decode_wem_bytes(bad_wem.as_ptr(), bad_wem.len(), &mut out_p, &mut out_l) },
+            -2
+        );
+    }
+
+    #[test]
+    fn phase21_decode_pcm16_wem_bytes_roundtrip() {
+        // Minimal valid RIFF/WAVE PCM16 mono 8kHz WEM (4 samples)
+        let mut wem = Vec::new();
+        let pcm = [0i16, 1000, -1000, 0];
+        let data_sz = (pcm.len() * 2) as u32;
+        wem.extend_from_slice(b"RIFF");
+        wem.extend_from_slice(&(36u32 + data_sz).to_le_bytes());
+        wem.extend_from_slice(b"WAVEfmt ");
+        wem.extend_from_slice(&16u32.to_le_bytes());
+        wem.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wem.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wem.extend_from_slice(&8000u32.to_le_bytes());
+        wem.extend_from_slice(&16000u32.to_le_bytes());
+        wem.extend_from_slice(&2u16.to_le_bytes());
+        wem.extend_from_slice(&16u16.to_le_bytes());
+        wem.extend_from_slice(b"data");
+        wem.extend_from_slice(&data_sz.to_le_bytes());
+        for s in pcm {
+            wem.extend_from_slice(&s.to_le_bytes());
+        }
+        let mut out_p: *mut u8 = ptr::null_mut();
+        let mut out_l: usize = 0;
+        let rc = unsafe { og_decode_wem_bytes(wem.as_ptr(), wem.len(), &mut out_p, &mut out_l) };
+        assert_eq!(rc, 0);
+        assert!(out_l >= 44 + data_sz as usize);
+        let head = unsafe { std::slice::from_raw_parts(out_p, 4) };
+        assert_eq!(head, b"RIFF");
+        unsafe { og_free_buf(out_p, out_l) };
+    }
 }

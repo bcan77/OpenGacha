@@ -40,6 +40,7 @@ fn main() {
     let compiler = build.get_compiler();
     if compiler.is_like_msvc() {
         build.flag("/EHsc");
+        build.static_crt(true);
     } else {
         build.flag("-fexceptions");
     }
@@ -62,6 +63,7 @@ fn main() {
     let sr_compiler = sr_build.get_compiler();
     if sr_compiler.is_like_msvc() {
         sr_build.flag("/EHsc");
+        sr_build.static_crt(true);
     } else {
         sr_build
             .flag("-fexceptions")

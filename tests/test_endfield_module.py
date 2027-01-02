@@ -37,7 +37,7 @@ class EndfieldModuleTests(unittest.TestCase):
             tools_dir = base / "tools"
             cache_dir = base / "cache"
             fake_rs = base / ("opengacha-rs.exe" if cfg.is_windows() else "opengacha-rs")
-            fake_rs.write_bytes(b"#!/bin/sh\necho opengacha-rs 2.6.2\n")
+            fake_rs.write_bytes(b"#!/bin/sh\necho opengacha-rs 2.7.0\n")
             if not cfg.is_windows():
                 fake_rs.chmod(0o755)
 

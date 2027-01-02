@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "project": "OpenGacha",
-  "version": "2.6.2",
+  "version": "2.7.0",
   "branches": {
     "MainLauncher": {
       "role": "Primary unified branch: OpenIV-style hub, Endfield theme, shared StudioGameBackend UI, packaging, CI, and multi-game Rust engine (ZZZ, HSR, and pure-Rust Arknights: Endfield).",
@@ -10,6 +10,7 @@
         "opengacha/",
         "Cargo.toml",
         "Cargo.lock",
+        ".cargo/config.toml",
         "crates/og-acl/",
         "crates/og-core/src/lib.rs",
         "crates/og-core/src/anim.rs",

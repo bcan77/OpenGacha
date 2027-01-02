@@ -52,6 +52,14 @@ if [ -n "$RS_EXE" ]; then
     if command -v "$OBJDUMP" >/dev/null 2>&1; then
         IMPORTED_DLLS="$("$OBJDUMP" -p "$RS_EXE" 2>/dev/null | sed -n 's/.*DLL Name: //p' | tr -d '\r')"
     fi
+    if [ -n "$IMPORTED_DLLS" ]; then
+        for _bad in vcruntime140 msvcp140; do
+            if printf '%s\n' "$IMPORTED_DLLS" | grep -iq "$_bad"; then
+                echo "[build_windows_exe] ERROR: opengacha-rs.exe unexpectedly imports VC++ runtime DLL matching $_bad" >&2
+                exit 1
+            fi
+        done
+    fi
     _prog_dirs="$("$CXX" -print-search-dirs 2>/dev/null | sed -n 's/^programs: =//p')"
     _lib_dirs="$("$CXX" -print-search-dirs 2>/dev/null | sed -n 's/^libraries: =//p')"
     IFS=':' read -r -a _search_arr <<< "${MINGW_RUNTIME_DIR:-}:${_prog_dirs}:${_lib_dirs}:/usr/x86_64-w64-mingw32/bin:/usr/local/x86_64-w64-mingw32/bin:/usr/x86_64-w64-mingw32/lib"
@@ -94,6 +102,12 @@ if [ -n "$FFI_DLL" ]; then
         for _dll in libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll; do
             if printf '%s\n' "$_ffi_dlls" | grep -iqx "$_dll"; then
                 echo "[build_windows_exe] ERROR: opengacha_ffi.dll unexpectedly imports MinGW DLL: $_dll" >&2
+                exit 1
+            fi
+        done
+        for _bad in vcruntime140 msvcp140; do
+            if printf '%s\n' "$_ffi_dlls" | grep -iq "$_bad"; then
+                echo "[build_windows_exe] ERROR: opengacha_ffi.dll unexpectedly imports VC++ runtime DLL matching $_bad" >&2
                 exit 1
             fi
         done

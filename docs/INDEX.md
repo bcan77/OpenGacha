@@ -1,6 +1,6 @@
 # OpenGacha Documentation
 
-Welcome to the OpenGacha documentation hub (**v2.6.1**). OpenGacha is a multi-game asset explorer, native OpenGL 3D viewer, and batch exporter powered by the shared pure-Rust engine `opengacha-rs`.
+Welcome to the OpenGacha documentation hub (**v2.7.0**). OpenGacha is a multi-game asset explorer, native OpenGL 3D viewer, and batch exporter powered by the shared pure-Rust engine `opengacha-rs`.
 
 ## Guides
 - [User Guide](USER_GUIDE.md) — installation, first-run setup, local/CDN/ADB sources, 3D viewer controls, troubleshooting
@@ -10,8 +10,8 @@ Welcome to the OpenGacha documentation hub (**v2.6.1**). OpenGacha is a multi-ga
 - [Windows Code Signing](WINDOWS_CODE_SIGNING.md) — Authenticode packaging notes
 
 ## Releases
-- Latest: [PATCH_NOTES_v2.6.1.md](changelogs/PATCH_NOTES_v2.6.1.md)
-- Previous: [PATCH_NOTES_v2.6.0.md](changelogs/PATCH_NOTES_v2.6.0.md)
+- Latest: [PATCH_NOTES_v2.7.0.md](changelogs/PATCH_NOTES_v2.7.0.md)
+- Previous: [PATCH_NOTES_v2.6.2.md](changelogs/PATCH_NOTES_v2.6.2.md)
 - All changelogs: [`docs/changelogs/`](changelogs/)
 
 ## Website
