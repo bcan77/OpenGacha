@@ -15,3 +15,6 @@ og-core = { path = "../og-core", features = ["cdn"] }
 rayon = "1"
 regex = "1"
 serde_json = "1"
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"

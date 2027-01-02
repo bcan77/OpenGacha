@@ -52,7 +52,30 @@ jobs:
           name: opengacha-linux
           path: dist/OpenGacha-*.AppImage
 
+  build-windows-rust:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build opengacha-rs.exe & opengacha_ffi.dll (MSVC)
+        run: cargo build --release --target x86_64-pc-windows-msvc -p og-cli -p og-ffi
+
+      - name: Upload MSVC Rust binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: opengacha-windows-rust-msvc
+          path: |
+            target/x86_64-pc-windows-msvc/release/opengacha-rs.exe
+            target/x86_64-pc-windows-msvc/release/opengacha_ffi.dll
+
   build-windows:
+    needs: build-windows-rust
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.ver.outputs.version }}
@@ -76,13 +99,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y mingw-w64 gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 osslsigncode python3-pil
 
-      - name: Install Rust toolchain (x86_64-pc-windows-gnu)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Download MSVC Rust binaries
+        uses: actions/download-artifact@v4
         with:
-          targets: x86_64-pc-windows-gnu
-
-      - name: Build opengacha-rs.exe & opengacha_ffi.dll (Windows)
-        run: cargo build --release --target x86_64-pc-windows-gnu -p og-cli -p og-ffi
+          name: opengacha-windows-rust-msvc
+          path: target/x86_64-pc-windows-msvc/release
 
       - name: Build Windows launcher executable (Authenticode-safe RCDATA)
         run: bash packaging/build_windows_exe.sh "${{ steps.ver.outputs.version }}"

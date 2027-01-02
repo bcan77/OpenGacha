@@ -1,9 +1,15 @@
 fn main() {
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    if target_os == "windows" && target_env == "gnu" {
-        // og-acl already probes and static-links libstdc++.a & libwinpthread.a;
-        // ensure libgcc is also linked statically for a zero-MinGW-DLL cdylib.
-        println!("cargo:rustc-cdylib-link-arg=-static-libgcc");
+    #[cfg(target_os = "windows")]
+    {
+        let mut res = winres::WindowsResource::new();
+        res.set("ProductName", "OpenGacha");
+        res.set("FileDescription", "OpenGacha Native Acceleration Library (C-ABI FFI)");
+        res.set("CompanyName", "OpenGacha Contributors");
+        res.set("LegalCopyright", "Copyright (c) OpenGacha Contributors (Apache-2.0)");
+        res.set("OriginalFilename", "opengacha_ffi.dll");
+        res.set("InternalName", "opengacha_ffi");
+        if let Err(err) = res.compile() {
+            println!("cargo:warning=winres failed for og-ffi: {err}");
+        }
     }
 }
