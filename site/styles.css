@@ -354,6 +354,24 @@ code {
   margin-left: 14px;
 }
 
+.spec-strip strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.spec-strip .spec-primary strong {
+  color: var(--accent);
+}
+
+.spec-strip .spec-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 8px rgba(245, 216, 0, 0.55);
+  flex-shrink: 0;
+}
+
 /* ---------- Signature Tilted 3D UI Stage ---------- */
 .showcase-container {
   margin-top: 32px;

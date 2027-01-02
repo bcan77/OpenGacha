@@ -560,20 +560,53 @@
     }
   );
 
-  // Best-effort evergreen release sync (silent fallback on offline/rate-limit)
+  // Best-effort evergreen release & live download count sync (silent fallback on offline/rate-limit)
+  const totalDlEl = document.querySelector("[data-downloads-total]");
+  const winDlEl = document.querySelector("[data-downloads-win]");
+  const linuxDlEl = document.querySelector("[data-downloads-linux]");
+  const releasesCountEl = document.querySelector("[data-releases-count]");
   const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : 0;
-  fetch("https://api.github.com/repos/bcan77/OpenGacha/releases/latest", {
+  fetch("https://api.github.com/repos/bcan77/OpenGacha/releases?per_page=100", {
     headers: { Accept: "application/vnd.github+json" },
     signal: ctrl?.signal,
   })
     .then((r) => (r.ok ? r.json() : null))
-    .then((data) => {
-      if (!data || !data.tag_name || !Array.isArray(data.assets)) return;
-      const win = data.assets.find((a) => a.name.endsWith(".exe"));
-      const linux = data.assets.find((a) => a.name.endsWith(".AppImage"));
-      const sha = data.assets.find((a) => a.name === "SHA256SUMS.txt");
-      applyReleaseLinks(data.tag_name, win, linux, sha);
+    .then((releases) => {
+      if (!Array.isArray(releases)) return;
+      const published = releases.filter((r) => r && !r.draft);
+      const latest = published.find((r) => !r.prerelease) || published[0];
+      if (latest && latest.tag_name && Array.isArray(latest.assets)) {
+        const win = latest.assets.find((a) => a.name.endsWith(".exe"));
+        const linux = latest.assets.find((a) => a.name.endsWith(".AppImage"));
+        const sha = latest.assets.find((a) => a.name === "SHA256SUMS.txt");
+        applyReleaseLinks(latest.tag_name, win, linux, sha);
+      }
+
+      let totalDownloads = 0;
+      let winDownloads = 0;
+      let linuxDownloads = 0;
+      const binRe = /\.(exe|appimage|zip|tar\.gz|msi|msix)$/i;
+      const winRe = /\.(exe|msi|msix)$/i;
+      const linuxRe = /\.appimage$/i;
+      for (const rel of published) {
+        if (!Array.isArray(rel.assets)) continue;
+        for (const asset of rel.assets) {
+          if (!asset || typeof asset.name !== "string") continue;
+          const count = Number(asset.download_count) || 0;
+          if (!binRe.test(asset.name)) continue;
+          totalDownloads += count;
+          if (winRe.test(asset.name)) winDownloads += count;
+          else if (linuxRe.test(asset.name)) linuxDownloads += count;
+        }
+      }
+
+      if (totalDownloads > 0) {
+        if (totalDlEl) totalDlEl.textContent = totalDownloads.toLocaleString("en-US");
+        if (winDlEl) winDlEl.textContent = winDownloads.toLocaleString("en-US");
+        if (linuxDlEl) linuxDlEl.textContent = linuxDownloads.toLocaleString("en-US");
+        if (releasesCountEl) releasesCountEl.textContent = published.length.toLocaleString("en-US");
+      }
     })
     .catch(() => {})
     .finally(() => {
