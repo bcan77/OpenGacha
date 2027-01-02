@@ -52,83 +52,8 @@ jobs:
           name: opengacha-linux
           path: dist/OpenGacha-*.AppImage
 
-  build-windows-rust:
-    runs-on: windows-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain (x86_64-pc-windows-msvc)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Build opengacha-rs.exe & opengacha_ffi.dll (MSVC)
-        run: cargo build --release --target x86_64-pc-windows-msvc -p og-cli -p og-ffi
-
-      - name: Verify zero CRT/MinGW runtime DLL imports (MSVC static CRT)
-        shell: python
-        run: |
-          import pathlib, struct, sys
-
-          def read_pe_imports(path: pathlib.Path) -> list[str]:
-              data = path.read_bytes()
-              pe_off = struct.unpack_from("<I", data, 0x3C)[0]
-              assert data[pe_off:pe_off+4] == b"PE\x00\x00", f"Not a PE file: {path}"
-              num_sec = struct.unpack_from("<H", data, pe_off + 6)[0]
-              opt_sz = struct.unpack_from("<H", data, pe_off + 20)[0]
-              opt_off = pe_off + 24
-              magic = struct.unpack_from("<H", data, opt_off)[0]
-              assert magic == 0x20B, f"Expected PE32+ (0x20B), got {magic:#x} for {path}"
-              imp_rva, imp_sz = struct.unpack_from("<II", data, opt_off + 112 + 8)
-              if imp_rva == 0 or imp_sz == 0:
-                  return []
-              sec_off = opt_off + opt_sz
-              sections = []
-              for i in range(num_sec):
-                  o = sec_off + i * 40
-                  vsz, va, rsz, raw = struct.unpack_from("<IIII", data, o + 8)
-                  sections.append((va, max(vsz, rsz), raw))
-              def rva_to_off(rva: int) -> int:
-                  for va, sz, raw in sections:
-                      if va <= rva < va + sz:
-                          return raw + (rva - va)
-                  raise ValueError(f"Unmapped RVA {rva:#x} in {path}")
-              dlls = []
-              pos = rva_to_off(imp_rva)
-              while True:
-                  orig_ft, ts, fwd, name_rva, ft = struct.unpack_from("<IIIII", data, pos)
-                  if orig_ft == 0 and name_rva == 0 and ft == 0:
-                      break
-                  no = rva_to_off(name_rva)
-                  end = data.index(b"\x00", no)
-                  dlls.append(data[no:end].decode("ascii", "replace"))
-                  pos += 20
-              return dlls
-
-          forbidden = ("vcruntime140", "msvcp140", "libstdc++", "libgcc", "libwinpthread")
-          for rel in (
-              "target/x86_64-pc-windows-msvc/release/opengacha-rs.exe",
-              "target/x86_64-pc-windows-msvc/release/opengacha_ffi.dll",
-          ):
-              p = pathlib.Path(rel)
-              imports = read_pe_imports(p)
-              print(f"{p.name}: imports = {imports}")
-              bad = [d for d in imports if any(tok in d.lower() for tok in forbidden)]
-              if bad:
-                  sys.exit(f"ERROR: {p.name} has forbidden runtime DLL imports: {bad}")
-
-      - name: Upload MSVC Rust binaries
-        uses: actions/upload-artifact@v4
-        with:
-          name: opengacha-windows-rust-msvc
-          path: |
-            target/x86_64-pc-windows-msvc/release/opengacha-rs.exe
-            target/x86_64-pc-windows-msvc/release/opengacha_ffi.dll
-
   build-windows:
-    needs: build-windows-rust
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     outputs:
       version: ${{ steps.ver.outputs.version }}
       artifact-id: ${{ steps.upload_win.outputs.artifact-id }}
@@ -138,6 +63,7 @@ jobs:
 
       - name: Determine version
         id: ver
+        shell: bash
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             V="${{ github.event.inputs.version }}"
@@ -146,19 +72,48 @@ jobs:
           fi
           echo "version=$V" >> "$GITHUB_OUTPUT"
 
-      - name: Install MinGW-w64 & build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y mingw-w64 gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 osslsigncode python3-pil
-
-      - name: Download MSVC Rust binaries
-        uses: actions/download-artifact@v4
+      - name: Set up MSVC x64 Developer Prompt
+        uses: ilammy/msvc-dev-cmd@v1
         with:
-          name: opengacha-windows-rust-msvc
-          path: target/x86_64-pc-windows-msvc/release
+          arch: x64
 
-      - name: Build Windows launcher executable (Authenticode-safe RCDATA)
-        run: bash packaging/build_windows_exe.sh "${{ steps.ver.outputs.version }}"
+      - name: Install Rust toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build opengacha-rs.exe & opengacha_ffi.dll (MSVC static CRT)
+        run: cargo build --release --target x86_64-pc-windows-msvc -p og-cli -p og-ffi
+
+      - name: Set up Python 3.12 & Pillow
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Pillow for icon generation
+        run: python -m pip install --quiet pillow
+
+      - name: Build native MSVC OpenGacha.exe & Inno Setup 6 installer
+        shell: pwsh
+        run: pwsh -File packaging/build_windows_exe.ps1 -Version "${{ steps.ver.outputs.version }}"
+
+      - name: Smoke test silent install & uninstall
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $installer = "dist\OpenGacha-$ver-x86_64.exe"
+          $smokeDir = Join-Path $env:RUNNER_TEMP "og_smoke"
+          if (Test-Path $smokeDir) { Remove-Item $smokeDir -Recurse -Force }
+          $p = Start-Process -FilePath $installer -ArgumentList "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES", "/DIR=$smokeDir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Silent install failed with exit code $($p.ExitCode)" }
+          foreach ($rel in @("OpenGacha.exe", "bin\opengacha-rs.exe", "bin\opengacha_ffi.dll", "unins000.exe")) {
+            $fp = Join-Path $smokeDir $rel
+            if (-not (Test-Path $fp)) { throw "Missing installed file: $fp" }
+          }
+          & (Join-Path $smokeDir "bin\opengacha-rs.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "opengacha-rs.exe --version failed" }
+          $u = Start-Process -FilePath (Join-Path $smokeDir "unins000.exe") -ArgumentList "/VERYSILENT", "/NORESTART" -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "Silent uninstall failed with exit code $($u.ExitCode)" }
 
       - name: Upload unsigned Windows artifact
         id: upload_win

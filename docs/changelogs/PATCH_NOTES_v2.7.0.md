@@ -6,9 +6,11 @@
 - **In-Process Wwise Audio Parsing & Decoding** (`og_parse_bnk_file`, `og_decode_wem_bytes`): `rust_bridge.parse_bnk_fast` and `decode_wem_to_wav_fast` now execute in-process via `og-ffi` first with CLI fallback.
 
 ## Windows Packaging & CI Reliability
-- **MSVC Static CRT Builds** (`.cargo/config.toml`, `crates/og-acl/build.rs`): Windows `x86_64-pc-windows-msvc` builds enable `+crt-static` and `static_crt(true)` so binaries run without installing external VC++ or MinGW runtime DLLs.
+- **Native MSVC Launcher + Inno Setup 6 Installer** (`packaging/build_windows_exe.ps1`, `packaging/opengacha.iss`): Replaced the unstripped MinGW self-extracting wrapper (which embedded a 20 MB ZIP inside `.rsrc` and triggered ML false positives) with a natively compiled MSVC `/O2 /MT` `OpenGacha.exe` launcher packaged in a clean user-scope Inno Setup 6 installer (`%LOCALAPPDATA%\Programs\OpenGacha`, Start Menu shortcut, clean uninstaller).
+- **MSVC Static CRT Rust Builds** (`.cargo/config.toml`, `crates/og-acl/build.rs`): Windows `x86_64-pc-windows-msvc` builds enable `+crt-static` and `static_crt(true)` so binaries run without installing external VC++ or MinGW runtime DLLs.
 - **Embedded PE `VERSIONINFO` Resources** (`crates/og-cli/build.rs`, `crates/og-ffi/build.rs`): Added product metadata to `opengacha-rs.exe` and `opengacha_ffi.dll`.
-- **Automated PE/DLL Import Gates** (`.github/workflows/release.yml`, `packaging/build_windows_exe.sh`): Release builds reject any import matching `vcruntime140`, `msvcp140`, `libstdc++`, `libgcc`, or `libwinpthread`.
+- **Automated PE/Section/Overlay Gates** (`packaging/build_windows_exe.ps1`): Release builds reject any import matching `vcruntime140`, `msvcp140`, `libstdc++`, `libgcc`, or `libwinpthread`, plus GNU debug sections and trailing overlays on `OpenGacha.exe`, and run a silent install/uninstall smoke test.
+- **`run.bat` CRLF & Comment Fix**: Normalized packaged `run.bat` to Windows CRLF line endings and replaced an unescaped `&` in a `rem` comment that caused `cmd.exe` misparsing.
 - **VirusTotal v3 Scanning & CI Verification** (`.github/workflows/release.yml`, `.github/workflows/ci.yml`): Automated VirusTotal report links appended to releases and added a `rust-verify` (`cargo test --workspace`) CI job.
 
 ## Endfield & Studio QoL
@@ -23,5 +25,5 @@
 
 ## Downloads
 - `OpenGacha-2.7.0-x86_64.AppImage` (Linux x86_64)
-- `OpenGacha-2.7.0-x86_64.exe` (Windows x86_64, MSVC `+crt-static`, PE `VERSIONINFO`, Authenticode-safe `RT_RCDATA`, 0 external CRT/MinGW runtime DLLs)
+- `OpenGacha-2.7.0-x86_64.exe` (Windows x86_64 user-scope Inno Setup 6 installer, native MSVC `/MT` `OpenGacha.exe` + static-CRT Rust binaries, PE `VERSIONINFO`, 0 external CRT/MinGW runtime DLLs)
 - `SHA256SUMS.txt`

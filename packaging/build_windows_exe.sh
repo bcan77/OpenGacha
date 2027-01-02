@@ -25,6 +25,13 @@ PDIR="$BUILD_DIR/payload"
 cp "$ROOT_DIR/opengacha.py" "$PDIR/"
 cp "$ROOT_DIR/openzenless.py" "$PDIR/"
 cp "$ROOT_DIR/run.bat" "$PDIR/"
+python3 - "$PDIR/run.bat" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+txt = p.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n").replace(b"\n", b"\r\n")
+p.write_bytes(txt)
+PY
 cp "$ROOT_DIR/requirements.txt" "$PDIR/"
 cp "$ROOT_DIR/texture_sections_index.json" "$PDIR/"
 cp "$ROOT_DIR/README.md" "$PDIR/"
@@ -220,7 +227,7 @@ cp "$ROOT_DIR/packaging/win_launcher.manifest" "$BUILD_DIR/win_launcher.manifest
 
 # 3. Compile & link directly into final PE (zero trailing EOF overlay -> clean Authenticode signing)
 OUT_EXE="$OUT_DIR/OpenGacha-${VERSION}-x86_64.exe"
-"$CXX" -std=c++17 -O2 -municode -mwindows \
+"$CXX" -std=c++17 -O2 -s -municode -mwindows \
     "$ROOT_DIR/packaging/win_launcher.cpp" \
     "$BUILD_DIR/opengacha.res" \
     -o "$OUT_EXE" \

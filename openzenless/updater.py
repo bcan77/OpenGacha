@@ -424,8 +424,19 @@ def download_update(
     }
 
 
+def _is_inno_setup_installer(path: Path) -> bool:
+    if path.suffix.lower() != ".exe":
+        return False
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(512 * 1024)
+        return b"Inno Setup" in head
+    except OSError:
+        return False
+
+
 def install_downloaded_update(download: dict | str | Path, info: dict | None = None) -> dict:
-    """Stage a downloaded update so the detached helper can replace the launcher/AppImage after exit."""
+    """Stage a downloaded update so the detached helper can replace the launcher/AppImage or run Inno Setup after exit."""
     path = Path(download.get("path") if isinstance(download, dict) else download).expanduser()
     target = current_update_target()
     if target is None:
@@ -435,13 +446,19 @@ def install_downloaded_update(download: dict | str | Path, info: dict | None = N
         )
     if not path.is_file() or path.stat().st_size <= 0:
         raise ValueError(f"Downloaded update file is missing or empty: {path}")
-    if not _directory_writable(target.parent):
-        raise RuntimeError(f"The update cannot be installed because this folder is not writable:\n{target.parent}")
     expected = ""
     if isinstance(info, dict):
         expected = fetch_expected_sha256(info, timeout=10.0)
     if expected and sha256_file(path) != expected:
         raise ValueError("Downloaded update failed SHA-256 verification before install.")
+    if cfg.is_windows() and _is_inno_setup_installer(path):
+        result = relaunch.restart_after_exit(
+            [str(path), "/SILENT", "/CLOSEAPPLICATIONS", "/NORESTART"]
+        )
+        result.update({"target": str(target), "new_file": str(path), "backup": "", "installer_mode": "inno"})
+        return result
+    if not _directory_writable(target.parent):
+        raise RuntimeError(f"The update cannot be installed because this folder is not writable:\n{target.parent}")
     backup = target.with_name(target.name + ".previous")
     result = relaunch.replace_after_exit(target, path, backup=backup, command=[str(target)])
     result.update({"target": str(target), "new_file": str(path), "backup": str(backup)})

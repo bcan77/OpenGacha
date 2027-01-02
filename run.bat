@@ -77,7 +77,7 @@ if "!REPAIR_MODE!"=="1" (
     if exist "!VENV_DIR!" rmdir /s /q "!VENV_DIR!" 2>nul
 )
 
-rem Check Visual C++ 2015-2022 Redistributable (required by PySide6 & Python 3.12+ C extensions)
+rem Check Visual C++ 2015-2022 Redistributable (required by PySide6 and Python 3.12+ C extensions)
 set "NEED_VCREDIST=0"
 if not exist "!SYS32!\vcruntime140.dll" set "NEED_VCREDIST=1"
 if not exist "!SYS32!\msvcp140.dll" set "NEED_VCREDIST=1"

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <functional>
 #include <string>
 #include <vector>
@@ -1099,16 +1100,20 @@ private:
         auto* ctx = static_cast<SetupContext*>(param);
         HWND hwnd = ctx->hwnd;
 
-        PostProgress(hwnd, 10, L"EXTRACTING APPLICATION PAYLOAD", L"Unpacking OpenGacha runtime files...");
-        LogLineW(ctx->launch_log, "[launcher] Extracting payload inside SetupWindow...");
-        ctx->payload_ok = ReadFooterAndExtractZip(ctx->exe_path, ctx->data_dir, ctx->flag_repair, ctx->app_dir, ctx->app_ver);
-        if (!ctx->payload_ok) {
-            size_t sl = ctx->exe_path.find_last_of(L"\\/");
-            std::wstring parent_dir = (sl != std::wstring::npos) ? ctx->exe_path.substr(0, sl) : L".";
-            if (CoreFilesPresentW(parent_dir)) {
-                ctx->app_dir = parent_dir;
-                ctx->payload_ok = true;
-            } else {
+        size_t sl_inst = ctx->exe_path.find_last_of(L"\\/");
+        std::wstring parent_dir = (sl_inst != std::wstring::npos) ? ctx->exe_path.substr(0, sl_inst) : L".";
+        if (CoreFilesPresentW(parent_dir)) {
+            ctx->app_dir = parent_dir;
+            std::wstring emb_ver = ReadEmbeddedVersionW();
+            ctx->app_ver = emb_ver.empty() ? L"dev" : emb_ver;
+            ctx->payload_ok = true;
+            PostProgress(hwnd, 18, L"VERIFYING APPLICATION FILES", L"Using installed OpenGacha directory...");
+            LogLineW(ctx->launch_log, "[launcher] Using installed directory inside SetupWindow: " + WideToUtf8(ctx->app_dir));
+        } else {
+            PostProgress(hwnd, 10, L"EXTRACTING APPLICATION PAYLOAD", L"Unpacking OpenGacha runtime files...");
+            LogLineW(ctx->launch_log, "[launcher] Extracting payload inside SetupWindow...");
+            ctx->payload_ok = ReadFooterAndExtractZip(ctx->exe_path, ctx->data_dir, ctx->flag_repair, ctx->app_dir, ctx->app_ver);
+            if (!ctx->payload_ok) {
                 ctx->error_msg = L"Failed to extract embedded OpenGacha runtime payload.";
                 PostMessageW(hwnd, WM_SETUP_DONE, 0, 0);
                 return 1;
@@ -1492,28 +1497,28 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
     // Explicit CLI / setup-only / --console modes preserve terminal behavior.
     if (flag_setup_only || has_subcmd_args || flag_console) {
-        if (!ReadFooterAndExtractZip(exe_path, data_dir, flag_repair, app_dir, app_ver)) {
-            size_t sl = exe_path.find_last_of(L"\\/");
-            std::wstring parent_dir = (sl != std::wstring::npos) ? exe_path.substr(0, sl) : L".";
-            if (CoreFilesPresentW(parent_dir)) {
-                app_dir = parent_dir;
-            } else {
-                LogLineW(launch_log, "[launcher] ERROR: Failed to extract embedded payload.");
-                WriteLauncherCrashReportW(
-                    data_dir, app_ver,
-                    L"Launcher payload extraction failed",
-                    L"Failed to extract embedded OpenGacha runtime payload.",
-                    L"Ensure antivirus is not blocking extraction to " + data_dir + L"\\app.\nExecutable: " + exe_path
-                );
-                MessageBoxW(
-                    nullptr,
-                    L"Failed to extract embedded OpenGacha runtime payload.\n"
-                    L"Ensure antivirus is not blocking extraction to %LOCALAPPDATA%\\OpenGacha.",
-                    L"OpenGacha Error",
-                    MB_OK | MB_ICONERROR
-                );
-                return 1;
-            }
+        size_t sl_cli = exe_path.find_last_of(L"\\/");
+        std::wstring parent_dir = (sl_cli != std::wstring::npos) ? exe_path.substr(0, sl_cli) : L".";
+        if (CoreFilesPresentW(parent_dir)) {
+            app_dir = parent_dir;
+            std::wstring emb_ver = ReadEmbeddedVersionW();
+            app_ver = emb_ver.empty() ? L"dev" : emb_ver;
+        } else if (!ReadFooterAndExtractZip(exe_path, data_dir, flag_repair, app_dir, app_ver)) {
+            LogLineW(launch_log, "[launcher] ERROR: Failed to extract embedded payload.");
+            WriteLauncherCrashReportW(
+                data_dir, app_ver,
+                L"Launcher payload extraction failed",
+                L"Failed to extract embedded OpenGacha runtime payload.",
+                L"Ensure antivirus is not blocking extraction to " + data_dir + L"\\app.\nExecutable: " + exe_path
+            );
+            MessageBoxW(
+                nullptr,
+                L"Failed to extract embedded OpenGacha runtime payload.\n"
+                L"Ensure antivirus is not blocking extraction to %LOCALAPPDATA%\\OpenGacha.",
+                L"OpenGacha Error",
+                MB_OK | MB_ICONERROR
+            );
+            return 1;
         }
         std::wstring run_bat = app_dir + L"\\run.bat";
         std::wstring main_py = FileExistsW(app_dir + L"\\opengacha.py")
@@ -1555,12 +1560,24 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     // Default GUI launch: check fast path silently (no terminal, no setup window flash!).
     bool fast_ready = false;
     if (!flag_repair && !flag_console) {
-        std::wstring peek_ver;
-        if (PeekVersionFromPayload(exe_path, peek_ver) && IsPayloadReadyW(data_dir, peek_ver, app_dir)) {
-            app_ver = peek_ver;
+        size_t sl_fast = exe_path.find_last_of(L"\\/");
+        std::wstring parent_dir = (sl_fast != std::wstring::npos) ? exe_path.substr(0, sl_fast) : L".";
+        if (CoreFilesPresentW(parent_dir)) {
+            app_dir = parent_dir;
+            std::wstring emb_ver = ReadEmbeddedVersionW();
+            app_ver = emb_ver.empty() ? L"dev" : emb_ver;
             std::wstring venv_ready_marker = venv_dir + L"\\.oz_ready_" + app_ver;
             if (FileExistsW(venv_py) && FileExistsW(venv_pyw) && FileExistsW(venv_ready_marker)) {
                 fast_ready = true;
+            }
+        } else {
+            std::wstring peek_ver;
+            if (PeekVersionFromPayload(exe_path, peek_ver) && IsPayloadReadyW(data_dir, peek_ver, app_dir)) {
+                app_ver = peek_ver;
+                std::wstring venv_ready_marker = venv_dir + L"\\.oz_ready_" + app_ver;
+                if (FileExistsW(venv_py) && FileExistsW(venv_pyw) && FileExistsW(venv_ready_marker)) {
+                    fast_ready = true;
+                }
             }
         }
     }
