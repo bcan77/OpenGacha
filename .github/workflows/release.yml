@@ -236,6 +236,62 @@ jobs:
           (cd final && sha256sum OpenGacha-* > SHA256SUMS.txt)
           ls -lh final/
 
+      - name: Scan release binaries on VirusTotal
+        env:
+          VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, pathlib, urllib.error, urllib.request
+
+          api_key = os.environ.get("VIRUSTOTAL_API_KEY", "").strip()
+          out_md = pathlib.Path("vt_report.md")
+          if not api_key:
+              out_md.write_text("", encoding="utf-8")
+              raise SystemExit(0)
+
+          rows = []
+          for fp in sorted(pathlib.Path("final").glob("OpenGacha-*")):
+              data = fp.read_bytes()
+              sha = hashlib.sha256(data).hexdigest()
+              vt_url = f"https://www.virustotal.com/gui/file/{sha}"
+              status = "link ready"
+              try:
+                  boundary = "----OpenGachaVTBoundary"
+                  body = (
+                      f"--{boundary}\r\n"
+                      f'Content-Disposition: form-data; name="file"; filename="{fp.name}"\r\n'
+                      "Content-Type: application/octet-stream\r\n\r\n"
+                  ).encode() + data + f"\r\n--{boundary}--\r\n".encode()
+                  req = urllib.request.Request(
+                      "https://www.virustotal.com/api/v3/files",
+                      data=body,
+                      method="POST",
+                      headers={
+                          "x-apikey": api_key,
+                          "Content-Type": f"multipart/form-data; boundary={boundary}",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      status = f"submitted ({resp.status})"
+              except urllib.error.HTTPError as e:
+                  status = f"HTTP {e.code} (check link)"
+              except Exception as e:
+                  status = f"skipped ({type(e).__name__})"
+              rows.append(f"| `{fp.name}` | `{sha[:12]}…` | [{status}]({vt_url}) |")
+
+          if rows:
+              md = (
+                  "\n## VirusTotal Scan\n"
+                  "| File | SHA-256 | Report |\n"
+                  "| :--- | :--- | :--- |\n"
+                  + "\n".join(rows)
+                  + "\n"
+              )
+              out_md.write_text(md, encoding="utf-8")
+          else:
+              out_md.write_text("", encoding="utf-8")
+          PY
+
       - name: Prepare release metadata
         id: meta
         run: |
@@ -243,7 +299,13 @@ jobs:
           NOTES="docs/changelogs/PATCH_NOTES_v${VER}.md"
           echo "name=OpenGacha v${VER}" >> "$GITHUB_OUTPUT"
           if [ -f "$NOTES" ]; then
-            echo "notes_file=$NOTES" >> "$GITHUB_OUTPUT"
+            cp "$NOTES" release_notes.md
+            cat vt_report.md >> release_notes.md
+            echo "notes_file=release_notes.md" >> "$GITHUB_OUTPUT"
+            echo "use_notes=true" >> "$GITHUB_OUTPUT"
+          elif [ -s vt_report.md ]; then
+            cp vt_report.md release_notes.md
+            echo "notes_file=release_notes.md" >> "$GITHUB_OUTPUT"
             echo "use_notes=true" >> "$GITHUB_OUTPUT"
           else
             echo "use_notes=false" >> "$GITHUB_OUTPUT"
